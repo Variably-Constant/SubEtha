@@ -8,7 +8,7 @@ use pwrs::prelude::*;
 
 use subetha_cxc::mpmc_ring::{MpmcConsumer as SubethaMpmcConsumer, MpmcProducer as SubethaMpmcProducer, SharedRingMpmc};
 use subetha_cxc::mpsc_ring::{MpscConsumer as SubethaMpscConsumer, MpscProducer as SubethaMpscProducer, SharedRingMpsc};
-use subetha_cxc::raw_btree_map::RawBTreeMap;
+use subetha_cxc::raw_concurrent_btree_map::RawConcurrentBTreeMap;
 use subetha_cxc::raw_hash_map::RawHashMap;
 use subetha_cxc::raw_linked_list::RawLinkedList;
 use subetha_cxc::raw_slab::RawSlab;
@@ -561,6 +561,11 @@ pub struct Pair {
 /// An ordered map in a mapped file, sorted by unsigned byte comparison
 /// of the key so every language agrees on the order without a
 /// comparator crossing the boundary.
+///
+/// Any number of runspaces and processes may write it at once without
+/// losing an insert. It shares its file layout with Python's `BTreeMap`;
+/// the C ABI's map is the single-writer layout, and the two do not open
+/// each other's files.
 #[psclass(name = "SubEtha.BTreeMap", mode = proxy)]
 pub struct BTreeMap {
     /// The file the map lives in.
@@ -572,7 +577,7 @@ pub struct BTreeMap {
     /// The bytes one value holds.
     pub value_size: u64,
     #[psfield(skip)]
-    inner: RawBTreeMap,
+    inner: RawConcurrentBTreeMap,
 }
 
 impl BTreeMap {
@@ -581,7 +586,7 @@ impl BTreeMap {
         let ks = size(key_size, "the key size")?;
         let vs = size(value_size, "the value size")?;
         let tag = tag.unwrap_or(0);
-        let inner = if open { RawBTreeMap::open(&path, cap, ks, vs, tag) } else { RawBTreeMap::create(&path, cap, ks, vs, tag) }
+        let inner = if open { RawConcurrentBTreeMap::open(&path, cap, ks, vs, tag) } else { RawConcurrentBTreeMap::create(&path, cap, ks, vs, tag) }
             .map_err(|e| open_err("the map", &path, e))?;
         Ok(Self { path, capacity, key_size, value_size, inner })
     }

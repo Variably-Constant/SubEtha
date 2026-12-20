@@ -22,7 +22,8 @@ use subetha_cxc::shared_versioned_chain::SharedVersionedChain;
 use subetha_cxc::raw_shared_versioned_index::RawSharedVersionedIndex;
 use subetha_cxc::shared_versioned_index::{IndexError, SharedVersionedIndex, DEFAULT_CHUNK_BITS};
 use subetha_cxc::shared_versioned_slab::SharedVersionedSlab;
-use subetha_cxc::versioned_btree_map::{VersionedBTreeMap, VersionedError};
+use subetha_cxc::versioned_btree_map::{Versioned as VersionedEntry, VersionedBTreeMap, VersionedError};
+use subetha_cxc::concurrent_btree_map::ConcurrentBTreeMap;
 
 use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, size, unlinked, ItemBytes, LeaseValue, SlotValue, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
 use crate::sidecar::{observe, Registration};
@@ -996,6 +997,10 @@ fn bound_of(key: &Option<u64>) -> Bound<&u64> {
 /// marks it as no longer current, so a reader pinned earlier still sees
 /// it. Sweep is what takes the marked ones away once nothing can reach
 /// them.
+///
+/// Any number of runspaces and processes may write it at once: each write
+/// lands only on the entry it read, and goes round again when another
+/// landed first, so no insert is lost.
 #[psclass(name = "SubEtha.VersionedMap", mode = proxy)]
 pub struct VersionedMap {
     /// The file the map lives in.
@@ -1004,14 +1009,19 @@ pub struct VersionedMap {
     /// longer current.
     pub capacity: u64,
     #[psfield(skip)]
-    inner: Arc<VersionedBTreeMap<u64, u64>>,
+    inner: Arc<ConcurrentVersionedMap>,
 }
+
+/// The map behind `VersionedMap`, on the tree built for concurrent
+/// writers. Python's `VersionedMap` is the same type, so the two open
+/// each other's files.
+type ConcurrentVersionedMap = VersionedBTreeMap<u64, u64, ConcurrentBTreeMap<u64, VersionedEntry<u64>>>;
 
 impl VersionedMap {
     fn obtain(path: String, capacity: u64, epochs_path: String, max_pins: u64, open: bool) -> PsResult<Self> {
         let cap = size(capacity, "the capacity")?;
         let pins = size(max_pins, "the pin count")?;
-        let inner = if open { VersionedBTreeMap::open(&path, cap, &epochs_path, pins) } else { VersionedBTreeMap::create(&path, cap, &epochs_path, pins) }
+        let inner = if open { ConcurrentVersionedMap::open(&path, cap, &epochs_path, pins) } else { ConcurrentVersionedMap::create(&path, cap, &epochs_path, pins) }
             .map_err(|e| open_err("the map", &path, e))?;
         Ok(Self { path, capacity, inner: Arc::new(inner) })
     }
@@ -1080,7 +1090,7 @@ impl VersionedMap {
         // The map lives on the heap behind the shared handle, so its
         // address does not change for as long as any handle lives, and
         // the pin holds one.
-        let borrowed: &'static VersionedBTreeMap<u64, u64> = unsafe { &*Arc::as_ptr(&map) };
+        let borrowed: &'static ConcurrentVersionedMap = unsafe { &*Arc::as_ptr(&map) };
         let guard = borrowed.pin().map_err(|e| op_err("taking a pin", e))?;
         Ok(MapPin { guard: Some(guard), map })
     }
@@ -1188,7 +1198,7 @@ pub struct MapPin {
     #[psfield(skip)]
     guard: Option<SubethaPinGuard<'static>>,
     #[psfield(skip)]
-    map: Arc<VersionedBTreeMap<u64, u64>>,
+    map: Arc<ConcurrentVersionedMap>,
 }
 
 impl MapPin {

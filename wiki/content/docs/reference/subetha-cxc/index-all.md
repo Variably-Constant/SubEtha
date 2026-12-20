@@ -19,6 +19,11 @@ links to.
   [Background Scheduler](coordination-types/scheduler/)
   (see [coordination.md](coordination.md#backgroundscheduler))
 
+## C
+
+- `ConcurrentBTreeMap<K, V>` / `RawConcurrentBTreeMap` -
+  [Concurrent B-Tree Map](maps/concurrent-btree-map/)
+
 ## E
 
 - `EpochBarrier` -

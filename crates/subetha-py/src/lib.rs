@@ -120,7 +120,8 @@ use subetha_cxc::shared_versioned_slab::{SharedVersionedSlab, VersionedSlabError
 use subetha_cxc::laned_versioned_map::{
     LanedError, LanedVersionedMap, LaneGuard as SubethaLaneGuard,
 };
-use subetha_cxc::versioned_btree_map::{VersionedBTreeMap, VersionedError};
+use subetha_cxc::versioned_btree_map::{Versioned, VersionedBTreeMap, VersionedError};
+use subetha_cxc::concurrent_btree_map::ConcurrentBTreeMap;
 use subetha_cxc::shared_time_point::{SharedTimePointTile, TILE_CAP as SUBETHA_TILE_CAP};
 use subetha_cxc::reorder::{
     AdaptiveOrderedReceiver, ReorderBuffer, DEFAULT_CAP as REORDER_DEFAULT_CAP,
@@ -128,7 +129,7 @@ use subetha_cxc::reorder::{
 };
 use subetha_cxc::frame_region::FrameRegion as SubetnaFrameRegion;
 use subetha_cxc::protocol_pubsub::{PubSubReadError, PubSubRing, PUBSUB_PAYLOAD_BYTES};
-use subetha_cxc::raw_btree_map::RawBTreeMap;
+use subetha_cxc::raw_concurrent_btree_map::RawConcurrentBTreeMap;
 use subetha_cxc::raw_cell::RawCell;
 use subetha_cxc::raw_hash_map::RawHashMap;
 use subetha_cxc::raw_linked_list::RawLinkedList;
@@ -7244,10 +7245,19 @@ impl SlabPin {
 /// Removing does not take an entry away; it marks it as no longer
 /// current, so a reader pinned earlier still sees it. `sweep` is what
 /// takes the marked ones away once nothing can reach them.
+///
+/// Any number of threads and processes may write it at once: each write
+/// lands only on the entry it read, and goes round again when another
+/// landed first, so no insert is lost.
 #[pyclass(module = "subetha")]
 struct VersionedMap {
-    inner: Box<VersionedBTreeMap<u64, u64>>,
+    inner: Box<ConcurrentVersionedMap>,
 }
+
+/// The map behind `VersionedMap`, on the tree built for concurrent
+/// writers. PowerShell's `VersionedMap` is the same type, so the two
+/// open each other's files.
+type ConcurrentVersionedMap = VersionedBTreeMap<u64, u64, ConcurrentBTreeMap<u64, Versioned<u64>>>;
 
 #[pymethods]
 impl VersionedMap {
@@ -7264,7 +7274,7 @@ impl VersionedMap {
         if max_pins < 1 {
             return Err(PyValueError::new_err("at least one reader must be able to pin"));
         }
-        VersionedBTreeMap::create(path, capacity, epochs_path, max_pins)
+        ConcurrentVersionedMap::create(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
             .map_err(|e| {
                 let file = if matches!(e, VersionedError::Epochs(_)) { epochs_path } else { path };
@@ -7277,7 +7287,7 @@ impl VersionedMap {
     #[staticmethod]
     #[pyo3(signature = (path, capacity, epochs_path, max_pins = 16))]
     fn open(path: &str, capacity: usize, epochs_path: &str, max_pins: usize) -> PyResult<Self> {
-        VersionedBTreeMap::open(path, capacity, epochs_path, max_pins)
+        ConcurrentVersionedMap::open(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
             .map_err(|e| {
                 let file = if matches!(e, VersionedError::Epochs(_)) { epochs_path } else { path };
@@ -7348,7 +7358,7 @@ impl VersionedMap {
         // not change while the object lives, and the handle held here
         // keeps it alive at least as long as the pin.
         let held = slf.borrow();
-        let map: *const VersionedBTreeMap<u64, u64> = &*held.inner;
+        let map: *const ConcurrentVersionedMap = &*held.inner;
         let map = unsafe { &*map };
         drop(held);
         let guard = map.pin().map_err(|e| os_err("taking a pin", e))?;
@@ -7439,7 +7449,7 @@ struct MapPin {
     /// Declared first so it is dropped first, for the reason `SlabPin`
     /// gives.
     guard: Option<SubethaPinGuard<'static>>,
-    map: &'static VersionedBTreeMap<u64, u64>,
+    map: &'static ConcurrentVersionedMap,
     /// The map this came from, kept alive for as long as the pin is.
     _owner: Py<VersionedMap>,
 }
@@ -12966,9 +12976,14 @@ impl Slab {
 /// An ordered map in a mapped file, sorted by unsigned byte comparison
 /// of the key so every language agrees on the order without a comparator
 /// crossing the boundary.
+///
+/// Any number of threads and processes may write it at once without
+/// losing an insert. It shares its file layout with PowerShell's
+/// `BTreeMap`; the C ABI's map is the single-writer layout, and the two
+/// do not open each other's files.
 #[pyclass(module = "subetha", name = "BTreeMap")]
 struct BTreeMap_ {
-    inner: Box<RawBTreeMap>,
+    inner: Box<RawConcurrentBTreeMap>,
 }
 
 #[pymethods]
@@ -12987,7 +13002,7 @@ impl BTreeMap_ {
         if capacity < 1 {
             return Err(PyValueError::new_err("a map needs a capacity of at least one"));
         }
-        RawBTreeMap::create(path, capacity, key_size, value_size, tag)
+        RawConcurrentBTreeMap::create(path, capacity, key_size, value_size, tag)
             .map(|inner| Self { inner: Box::new(inner) })
             .map_err(|e| open_err("opening the map", path, e))
     }
@@ -12998,7 +13013,7 @@ impl BTreeMap_ {
     #[staticmethod]
     #[pyo3(signature = (path, capacity, key_size, value_size, tag = 0))]
     fn open(path: &str, capacity: usize, key_size: usize, value_size: usize, tag: u64) -> PyResult<Self> {
-        RawBTreeMap::open(path, capacity, key_size, value_size, tag)
+        RawConcurrentBTreeMap::open(path, capacity, key_size, value_size, tag)
             .map(|inner| Self { inner: Box::new(inner) })
             .map_err(|e| open_err("attaching to the map", path, e))
     }

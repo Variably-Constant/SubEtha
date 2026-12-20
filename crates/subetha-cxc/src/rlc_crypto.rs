@@ -18,7 +18,8 @@
 //! only QUIC's handshake-packet confidentiality is not reproduced.
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::quic::{ClientConnection, Connection, KeyChange, PacketKey, ServerConnection, Version};
+use rustls::quic::{ClientConnection, Connection, KeyChange, PacketKey, ServerConnection, Space, Version};
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,12 +31,12 @@ const ALPN: &[u8] = b"subetha-rlc";
 /// pair serves both transports.
 pub const SNI: &str = "subetha-lan";
 
-/// Install the ring crypto provider as the process default, so the rustls
-/// config builders have a provider. Safe to call repeatedly: a second call
-/// finds a provider already installed, which is the state this call exists to
-/// establish.
+/// Install the aws-lc-rs crypto provider as the process default, so the
+/// rustls config builders have a provider. Safe to call repeatedly: a second
+/// call finds a provider already installed, which is the state this call
+/// exists to establish.
 pub fn install_provider() {
-    match rustls::crypto::ring::default_provider().install_default() {
+    match rustls::crypto::aws_lc_rs::default_provider().install_default() {
         Ok(()) => {}
         // The Err carries the provider that is already the process default,
         // installed by an earlier call here or by the embedding program.
@@ -43,6 +44,16 @@ pub fn install_provider() {
             !already_installed.cipher_suites.is_empty(),
             "a provider with no cipher suites is the process default"
         ),
+    }
+}
+
+/// The process-default crypto provider, which is aws-lc-rs unless the
+/// caller installed another before [`install_provider`] ran.
+fn provider() -> Result<Arc<CryptoProvider>, String> {
+    install_provider();
+    match CryptoProvider::get_default() {
+        Some(installed) => Ok(Arc::clone(installed)),
+        None => Err("no crypto provider is installed".to_string()),
     }
 }
 
@@ -64,12 +75,15 @@ pub fn self_signed_cert_for(names: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String
     Ok((ck.cert.der().to_vec(), ck.signing_key.serialize_der()))
 }
 
-/// Build a TLS server config (TLS 1.3, ring, RLC ALPN) from a cert + key DER.
+/// Build a TLS server config (TLS 1.3, aws-lc-rs, RLC ALPN) from a cert + key
+/// DER.
 pub fn server_config(cert_der: &[u8], key_der: &[u8]) -> Result<Arc<ServerConfig>, String> {
-    install_provider();
+    let provider = provider()?;
     let cert = CertificateDer::from(cert_der.to_vec());
     let key = PrivateKeyDer::Pkcs8(key_der.to_vec().into());
-    let mut cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
         .map_err(|e| e.to_string())?;
@@ -77,17 +91,18 @@ pub fn server_config(cert_der: &[u8], key_der: &[u8]) -> Result<Arc<ServerConfig
     Ok(Arc::new(cfg))
 }
 
-/// Build a TLS client config trusting exactly the given cert DER (TLS 1.3, ring,
-/// RLC ALPN). The cert is shared out-of-band, like the QUIC bridge's DER files.
+/// Build a TLS client config trusting exactly the given cert DER (TLS 1.3,
+/// aws-lc-rs, RLC ALPN). The cert is shared out-of-band, like the QUIC bridge's
+/// DER files.
 pub fn client_config(cert_der: &[u8]) -> Result<Arc<ClientConfig>, String> {
     client_config_trusting(&[cert_der])
 }
 
-/// Build a TLS client config trusting every DER in `roots` (TLS 1.3, ring, RLC
-/// ALPN). A CA root goes here to accept any leaf it signed, or several leaf
+/// Build a TLS client config trusting every DER in `roots` (TLS 1.3, aws-lc-rs,
+/// RLC ALPN). A CA root goes here to accept any leaf it signed, or several leaf
 /// certs to accept exactly those; [`client_config`] is the one-leaf case.
 pub fn client_config_trusting(roots: &[&[u8]]) -> Result<Arc<ClientConfig>, String> {
-    install_provider();
+    let provider = provider()?;
     if roots.is_empty() {
         return Err("a client config needs at least one trusted root".to_string());
     }
@@ -97,7 +112,9 @@ pub fn client_config_trusting(roots: &[&[u8]]) -> Result<Arc<ClientConfig>, Stri
             .add(CertificateDer::from(der.to_vec()))
             .map_err(|e| e.to_string())?;
     }
-    let mut cfg = ClientConfig::builder()
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
         .with_root_certificates(store)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![ALPN.to_vec()];
@@ -140,8 +157,19 @@ impl CryptoState {
     }
 
     /// Feed one received handshake flight (one encryption level) to the TLS state.
+    ///
+    /// An RLC crypto packet does not carry the level, so it is read from the
+    /// handshake's progress: Initial until a cipher suite is negotiated,
+    /// Handshake while still handshaking, application data after.
     pub fn read_handshake(&mut self, flight: &[u8]) -> Result<(), String> {
-        self.conn.read_hs(flight).map_err(|e| e.to_string())
+        let space = if !self.conn.is_handshaking() {
+            Space::ApplicationData
+        } else if self.conn.negotiated_cipher_suite().is_some() {
+            Space::Handshake
+        } else {
+            Space::Initial
+        };
+        self.conn.read_hs_in_space(flight, space).map_err(|e| e.to_string())
     }
 
     /// Drain all pending handshake output as a sequence of per-level flights to

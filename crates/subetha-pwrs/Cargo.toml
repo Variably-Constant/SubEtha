@@ -43,17 +43,14 @@ license-uri = "https://github.com/Variably-Constant/SubEtha/blob/main/LICENSE-MI
 icon-uri = "https://raw.githubusercontent.com/Variably-Constant/SubEtha/main/assets/icon.png"
 copyright = "Copyright (c) 2026 Mark Newton"
 company = "Variably Constant"
-release-notes = """0.7.0 changes what some cmdlets and objects do; the PowerShell \
-section of https://github.com/Variably-Constant/SubEtha/blob/main/CHANGELOG.md \
-lists each change. SubEtha.Cell takes any number of writers at once, none waiting \
-on another; SubEtha.Universal's Insert returns whether the value was new; \
-SubEtha.HashMap is a .NET IDictionary; and the lock and semaphore cmdlets are \
-gone, a role one process holds at a time being claimed through the leader \
-election. New are the fork arena, the versioned index, the 32-bit and bool \
-atomics, SendFor and RecvFor, RecvAny and RecvPacked on rings, and \
-Remove-SubEthaUniversal. On Linux and macOS a structure built on a mapped file or \
-in named shared memory closes its descriptor once it is mapped, so a session \
-holding many of them no longer runs out of descriptors. The module is built with \
+release-notes = """0.7.1: SubEtha.VersionedMap and SubEtha.BTreeMap keep every \
+insert when runspaces or processes write one at once, where an insert could be \
+lost. They keep their files in a new layout, so a file an earlier module made \
+does not open in 0.7.1, and a SubEtha.BTreeMap file no longer opens through the C \
+ABI's B-tree map. The QUIC and TLS transports use the aws-lc-rs crypto provider, \
+offering a post-quantum hybrid key exchange first. The PowerShell section of \
+https://github.com/Variably-Constant/SubEtha/blob/main/CHANGELOG.md lists each \
+change. The module is built with \
 PoWerRuSt and cargo-pwrs 1.2.0: in Windows PowerShell 5.1, where the first PWRS \
 module a session imports serves every later one, import it before a module built \
 by cargo-pwrs 1.1.0 or 1.0.0, and not in a session with one built by 0.8.0 or \

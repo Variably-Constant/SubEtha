@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -28,11 +28,11 @@ categories = ["concurrency", "asynchronous"]
 readme = "README.md"
 
 [workspace.dependencies]
-subetha-core = { path = "crates/subetha-core", version = "0.7.0" }
-subetha-sidecar = { path = "crates/subetha-sidecar", version = "0.7.0" }
-subetha-pointers = { path = "crates/subetha-pointers", version = "0.7.0" }
-subetha-cxc = { path = "crates/subetha-cxc", version = "0.7.0" }
-subetha-ffi = { path = "crates/subetha-ffi", version = "0.7.0" }
+subetha-core = { path = "crates/subetha-core", version = "0.7.1" }
+subetha-sidecar = { path = "crates/subetha-sidecar", version = "0.7.1" }
+subetha-pointers = { path = "crates/subetha-pointers", version = "0.7.1" }
+subetha-cxc = { path = "crates/subetha-cxc", version = "0.7.1" }
+subetha-ffi = { path = "crates/subetha-ffi", version = "0.7.1" }
 
 # Production dependencies.
 parking_lot = "0.13.0"
@@ -52,17 +52,16 @@ serde_json = "1.0.154"
 
 # QUIC bridge: subetha-cxc's optional `quic-bridge` feature (and `tls`,
 # `tcp-bridge`, `tcp-tls-bridge` for rustls and tokio). Crypto provider is
-# ring: bridge_lan loopback A/B against aws-lc-rs measured a tie
-# (627/685 vs 632/690 Mbit/s drain at 2M slots) on hosts without
-# VAES, and ring's build chain is lighter (no cmake/NASM). The
-# provider install is one caller-replaceable helper
-# (install_default_crypto_provider); hosts with VAES/AVX-512
-# AES-GCM kernels are where re-measuring aws-lc-rs makes sense.
-quinn = { version = "0.11.12", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-ring", "bloom"] }
-rcgen = "0.14.10"
+# aws-lc-rs, which offers the X25519MLKEM768 post-quantum hybrid key
+# exchange first; its NASM objects come prebuilt. bridge_lan loopback
+# measured ring and aws-lc-rs level on hosts without VAES (627/685 vs
+# 632/690 Mbit/s drain at 2M slots). The provider install is one
+# caller-replaceable helper (install_default_crypto_provider).
+quinn = { version = "0.11.12", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+tokio-rustls = { version = "0.26.5", default-features = false, features = ["aws_lc_rs"] }
 
 # Symbols are for debugging on the machine that built the thing, not for
 # the artifact that ships. Left in, they are carried by the binary on

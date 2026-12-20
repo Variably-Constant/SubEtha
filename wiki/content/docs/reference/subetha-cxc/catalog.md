@@ -36,6 +36,7 @@ Keyed lookup and ordered storage.
 |---|---|---|---|
 | [`SharedHashMap<K, V>`](shared-hash-map/) | Cross-process open-addressed hash map | Key-value with O(1) lookup; FNV-1a hashing for cross-process determinism | [Shared Hash Map](maps/shared-hash-map/) |
 | [`SharedBTreeMap<K, V>`](shared-hash-map/#sharedbtreemap) | Cross-process ordered map via B-tree | Key-value with **ordered** iteration; range queries needed | [Shared B-Tree Map](maps/shared-btree-map/) |
+| [`ConcurrentBTreeMap<K, V>`](maps/concurrent-btree-map/) | Cross-process ordered map any number of threads and processes write at once; `RawConcurrentBTreeMap` sizes keys and values at run time | Ordered iteration with more than one writer | [Concurrent B-Tree Map](maps/concurrent-btree-map/) |
 | [`SharedNamedValues`](maps/shared-named-values/) | Byte values of any size under case-insensitive names, over a raw hash map, a raw arena and an epoch table | Values too large for a map slot, named by strings, shared by every process of a user and outliving the session | [Shared Named Values](maps/shared-named-values/) |
 | [`SharedLinkedList<T>`](maps/shared-linked-list/) | Cross-process doubly-linked list | Need stable iterator positions across mutations; not random access | [Shared Linked List](maps/shared-linked-list/) |
 | `SharedVec<T>` | Cross-process bounded indexable sequence | Push/index/pop with a known capacity ceiling | [Shared Vec](specialized/shared-vec/) |

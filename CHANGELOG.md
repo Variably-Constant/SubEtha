@@ -16,6 +16,114 @@ Documentation holds changes to the documentation alone. Within each,
 changes are listed as Breaking, Added, Changed, Removed and Fixed. 0.6.0
 and earlier list their changes by kind alone.
 
+## [0.7.1] - 2026-12-20
+
+### Every surface
+
+#### Changed
+
+- The QUIC bridge, the TLS record layer of the Sens and RLC transport,
+  and the TCP+TLS bridge use the aws-lc-rs crypto provider where they
+  used ring, so a handshake offers the X25519MLKEM768 post-quantum hybrid
+  key exchange first. `quic_bridge::install_default_crypto_provider` and
+  `rlc_crypto::install_provider` install aws-lc-rs, and a config is built
+  with the provider the caller installed when there is one. Building the
+  `quic-bridge`, `tls` or `tcp-tls-bridge` feature builds aws-lc-sys,
+  which needs a C compiler; its NASM objects come prebuilt.
+
+#### Fixed
+
+- A notifier's wait keeps waiting when a signal handler runs on the
+  waiting thread, on Unix, where it returned as though it had timed out:
+  `poll` is never restarted after a handler, and an interrupted wait now
+  polls again for what is left of its timeout. A wait without a deadline
+  ended at the first such signal.
+
+### Rust
+
+#### Added
+
+- `ConcurrentBTreeMap<K, V>` and `RawConcurrentBTreeMap`, the ordered
+  maps of `SharedBTreeMap` and `RawBTreeMap` for any number of threads
+  and processes writing at once. A write one leaf can take lands in place
+  by one 16-byte compare-and-swap of the leaf's control pair; every other
+  write copies the nodes it changes and publishes the new tree by one
+  compare-and-swap on the root word. A search never waits, and a writer
+  that dies before it publishes leaves the tree as it was. `insert_if`
+  and `remove_if` write only while a test accepts what the key holds.
+  Against `SharedBTreeMap` on an AMD Zen 3 host under Linux a fresh
+  insert takes 1.77 times as long, a refused insert and an ascending walk
+  1.25 times, and a hit, a miss and a hit among 100,000 keys 0.86, 0.78
+  and 0.93 times. Their files carry their own magic, so neither type
+  opens the other's file, and they need a processor that swaps 16 bytes
+  without a lock. `SharedBTreeMap` and `RawBTreeMap` are unchanged.
+- `VersionedBTreeMap` takes its tree as a third type parameter,
+  `SharedBTreeMap<K, Versioned<V>>` by default, through the sealed
+  `VersionTree` trait. Over `ConcurrentBTreeMap<K, Versioned<V>>` every
+  insert, removal, sweep and void lands only on the entry it read and
+  goes round again when another write landed first, so any number of
+  writers keep every write. The default stays one writer at a time.
+- `cross_process_notifier::Notifier` implements `AsFd` on Unix and
+  `AsHandle` on Windows, lending the descriptor or event it polls. An
+  event loop that must own it duplicates it with `try_clone_to_owned`,
+  so a tokio consumer can wait on a notifier through
+  `tokio::net::unix::pipe::Receiver::from_owned_fd` with no `unsafe`.
+
+### Python
+
+#### Breaking
+
+- `VersionedMap` and `BTreeMap` keep their files in the concurrent maps'
+  layout. A file an earlier version made does not open in 0.7.1, nor the
+  reverse, and a `BTreeMap` file no longer opens through the C ABI's
+  B-tree map. PowerShell's `VersionedMap` and `BTreeMap` share the layout
+  and open these files.
+
+#### Fixed
+
+- `VersionedMap` and `BTreeMap` keep every insert when free-threaded
+  threads write one at once, where an insert could be lost; any number of
+  threads and processes write either. An insert takes longer, by the
+  ratios Rust's entry for `ConcurrentBTreeMap` gives.
+
+### PowerShell
+
+#### Breaking
+
+- `SubEtha.VersionedMap` and `SubEtha.BTreeMap` keep their files in the
+  concurrent maps' layout. A file an earlier module made does not open
+  in 0.7.1, nor the reverse, and a `SubEtha.BTreeMap` file no longer
+  opens through the C ABI's B-tree map. Python's `VersionedMap` and
+  `BTreeMap` share the layout and open these files.
+
+#### Fixed
+
+- `SubEtha.VersionedMap` and `SubEtha.BTreeMap` keep every insert when
+  runspaces or processes write one at once, where an insert could be
+  lost. An insert takes longer, by the ratios Rust's entry for
+  `ConcurrentBTreeMap` gives.
+
+### Documentation
+
+#### Added
+
+- A reference page for the Concurrent B-Tree Map. The Versioned BTree
+  Map page covers its tree parameter, and its test list names all 14.
+
+### Known issues
+
+- This release was tested on Windows, Linux and macOS arm64. On Windows
+  the release gate ran every crate with its features, the Python suite,
+  and Pester in pwsh 7.7.1 and Windows PowerShell 5.1. On Linux, on an
+  AMD Zen 3 host, `subetha-cxc`'s, `subetha-ffi`'s and the C ABI's
+  tests, workspace clippy, the Python suite and Pester in pwsh 7.6.6
+  ran; the other crates' feature passes ran on Windows only. On macOS
+  arm64 the Python suite ran on free-threaded and stable-ABI builds, and
+  Pester in pwsh 7.6.11. The vsock loopback check, which needs a vsock
+  host, was not run.
+- The PowerShell Gallery module carries no FreeBSD native, so FreeBSD's
+  PowerShell users stay on 0.6.1 for this version.
+
 ## [0.7.0] - 2026-12-19
 
 ### Every surface
@@ -2383,6 +2491,10 @@ and earlier list their changes by kind alone.
   consumer check, which needs cmake, were not run.
 - The PowerShell Gallery module carries no FreeBSD native, so FreeBSD's
   PowerShell users stay on 0.6.1 for this version.
+- Python's `VersionedMap` and `BTreeMap`, and PowerShell's
+  `SubEtha.VersionedMap` and `SubEtha.BTreeMap`, take one writer at a
+  time: two threads, runspaces or processes writing one at once can lose
+  an insert. 0.7.1 moves them onto multi-writer trees.
 - The lock-free `SharedSlab` and `SharedReservoirSampler` measured slower
   than 0.6.0's on an AMD Zen 3 host under Linux. A slab `get` takes 1.67
   times as long and a scattered `get` 2.42 times. A reservoir `record`
@@ -4952,6 +5064,7 @@ deployment.
 - `subetha`: the umbrella crate re-exporting the four.
 - The Hugo wiki and the measured six-platform performance record.
 
+[0.7.1]: https://github.com/Variably-Constant/SubEtha/compare/0.7.0...0.7.1
 [0.7.0]: https://github.com/Variably-Constant/SubEtha/compare/0.6.0...0.7.0
 [0.6.1]: https://www.powershellgallery.com/packages/SubEtha/0.6.1
 [0.6.0]: https://github.com/Variably-Constant/SubEtha/compare/0.5.1...0.6.0

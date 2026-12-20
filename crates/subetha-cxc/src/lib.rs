@@ -92,6 +92,7 @@ pub mod shared_bit_vec;
 pub mod shared_blocked_bloom_filter;
 pub mod shared_bloom_filter;
 pub mod shared_btree_map;
+pub mod concurrent_btree_map;
 pub mod shared_broadcast_ring;
 pub mod shared_cell;
 pub mod shared_count_min_sketch;
@@ -102,6 +103,7 @@ pub mod message_transport;
 pub mod mmf_dispatcher;
 pub mod cross_process_notifier;
 pub mod raw_btree_map;
+pub mod raw_concurrent_btree_map;
 pub mod raw_cell;
 pub mod raw_deque;
 pub mod raw_graph;
@@ -140,6 +142,9 @@ pub mod atomic_offset;
 /// Indexes from a bump counter below a limit, refused at the limit without
 /// a write.
 pub(crate) mod bump;
+/// The copy-on-write path the B-tree maps write through, each write
+/// published by one CAS on the root word.
+pub(crate) mod btree_cow;
 /// A process's pid and start stamp, so a holder whose pid the system handed
 /// to another process reads as gone.
 pub(crate) mod process_identity;
@@ -620,6 +625,8 @@ pub use laned_versioned_map::{
     lanes_file_size, LaneGuard, LanedError, LanedVersionedMap, LanesHeader, LANES_MAGIC,
 };
 pub use shared_btree_map::{BTreeError, SharedBTreeMap};
+pub use concurrent_btree_map::ConcurrentBTreeMap;
+pub use raw_concurrent_btree_map::RawConcurrentBTreeMap;
 pub use versioned_btree_map::{
     Versioned, VersionedBTreeMap, VersionedError, DIED_LIVE,
 };

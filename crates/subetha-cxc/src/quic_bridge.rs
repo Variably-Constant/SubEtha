@@ -385,6 +385,16 @@ pub fn make_server_config_from_der(
     Ok(server_config)
 }
 
+/// The process-default crypto provider when one is installed, else
+/// aws-lc-rs: the provider a config is built with when the caller chose
+/// none.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    match rustls::crypto::CryptoProvider::get_default() {
+        Some(installed) => Arc::clone(installed),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    }
+}
+
 /// Build a client config that trusts exactly the given DER cert.
 pub fn make_client_config_from_der(
     cert_der: &[u8],
@@ -393,7 +403,9 @@ pub fn make_client_config_from_der(
     roots
         .add(CertificateDer::from(cert_der.to_vec()))
         .map_err(|e| QuicBridgeError::Tls(e.to_string()))?;
-    let crypto = rustls::ClientConfig::builder()
+    let crypto = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| QuicBridgeError::Tls(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut client_config = ClientConfig::new(Arc::new(
@@ -422,12 +434,11 @@ pub fn make_self_signed_pair(
 /// One-shot rustls crypto provider install. Safe to call multiple
 /// times; only the first call has effect. The substrate does not
 /// install a provider by default because the choice of crypto
-/// backend belongs to the caller; this helper sets a sensible
-/// default (ring - measured equal to aws-lc-rs on hosts without
-/// VAES, with a lighter build chain) so example binaries work out
-/// of the box.
+/// backend belongs to the caller; this helper sets aws-lc-rs, which
+/// offers a post-quantum hybrid key exchange first, so example
+/// binaries work out of the box.
 pub fn install_default_crypto_provider() {
-    match rustls::crypto::ring::default_provider().install_default() {
+    match rustls::crypto::aws_lc_rs::default_provider().install_default() {
         Ok(()) => {}
         // The Err carries the provider that is already the process default,
         // installed by an earlier call here or by the embedding program.

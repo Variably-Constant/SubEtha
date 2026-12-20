@@ -670,22 +670,25 @@ impl Notifier {
         self.index
     }
 
-    /// The native object: a file descriptor on Unix, an event `HANDLE` on
-    /// Windows, as an integer.
-    pub fn native(&self) -> u64 {
+    /// What this notifier polls, anonymous or named.
+    fn read(&self) -> &NativeRead {
         match &self.inner {
-            NotifierInner::Anon { read, .. } => read.native(),
-            NotifierInner::Named(named) => named.read.native(),
+            NotifierInner::Anon { read, .. } => read,
+            NotifierInner::Named(named) => &named.read,
         }
+    }
+
+    /// The native object: a file descriptor on Unix, an event `HANDLE` on
+    /// Windows, as an integer. `AsFd` on Unix and `AsHandle` on Windows lend
+    /// the same object with its lifetime attached.
+    pub fn native(&self) -> u64 {
+        self.read().native()
     }
 
     /// Consume every pending signal, so the next poll waits for the next
     /// push.
     pub fn drain(&self) {
-        match &self.inner {
-            NotifierInner::Anon { read, .. } => read.drain(),
-            NotifierInner::Named(named) => named.read.drain(),
-        }
+        self.read().drain()
     }
 
     /// Whether a signal is pending right now, without waiting.
@@ -694,7 +697,8 @@ impl Notifier {
     }
 
     /// Wait up to `timeout_ms` for a signal; -1 waits without a deadline.
-    /// Returns whether one arrived. An event loop's own wait is what a
+    /// Returns whether one arrived; a signal handler running on this
+    /// thread does not end the wait. An event loop's own wait is what a
     /// consumer normally uses; this serves tests and simple callers.
     pub fn wait(&self, timeout_ms: i32) -> bool {
         wait_native(self.native(), timeout_ms)
@@ -723,6 +727,32 @@ impl Drop for Notifier {
         let record = self.record.record();
         record.attached.fetch_sub(1, Ordering::AcqRel);
         record.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The descriptor the notifier polls, for an event loop. One that must own
+/// it duplicates it with `try_clone_to_owned`; the notifier keeps its own.
+#[cfg(unix)]
+impl std::os::fd::AsFd for Notifier {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        match self.read() {
+            NativeRead::Fd(file) => file.as_fd(),
+        }
+    }
+}
+
+/// The event the notifier waits on, for an event loop. One that must own
+/// it duplicates it with `try_clone_to_owned`; the notifier keeps its own.
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Notifier {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        match self.read() {
+            // SAFETY: the event stays open until the notifier drops, and the
+            // borrow cannot outlive the notifier.
+            NativeRead::Event(handle) => unsafe {
+                std::os::windows::io::BorrowedHandle::borrow_raw(*handle as std::os::windows::io::RawHandle)
+            },
+        }
     }
 }
 
@@ -793,12 +823,28 @@ fn open_write_end(name: &str) -> Option<WriteEnd> {
     }
 }
 
+/// A signal handler interrupts `poll`, which is never restarted after one,
+/// so an interrupted wait polls again for what is left of the timeout.
 #[cfg(unix)]
 fn wait_native(native: u64, timeout_ms: i32) -> bool {
-    let mut fds = libc::pollfd { fd: native as i32, events: libc::POLLIN, revents: 0 };
-    // SAFETY: fds is one valid pollfd.
-    let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
-    rc > 0 && (fds.revents & libc::POLLIN) != 0
+    let deadline = (timeout_ms > 0)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+    let mut wait_ms = timeout_ms;
+    loop {
+        let mut fds = libc::pollfd { fd: native as i32, events: libc::POLLIN, revents: 0 };
+        // SAFETY: fds is one valid pollfd.
+        let rc = unsafe { libc::poll(&mut fds, 1, wait_ms) };
+        if rc >= 0 {
+            return rc > 0 && (fds.revents & libc::POLLIN) != 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+        if let Some(deadline) = deadline {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            wait_ms = left.as_millis().min(i32::MAX as u128) as i32;
+        }
+    }
 }
 
 // ------------------------------------------------------------- windows --
@@ -1005,6 +1051,90 @@ mod tests {
         drop(notifier);
         assert_eq!(set.attached(), 0);
         assert_eq!(set.signal(), 0);
+    }
+
+    #[test]
+    fn a_notifier_lends_the_object_it_polls_and_a_duplicate_sees_the_signal() {
+        let set = NotifierSet::anon();
+        let notifier = set.attach().unwrap();
+        #[cfg(unix)]
+        let duplicate = {
+            use std::os::fd::{AsFd, AsRawFd};
+            assert_eq!(notifier.as_fd().as_raw_fd() as u64, notifier.native());
+            notifier.as_fd().try_clone_to_owned().unwrap()
+        };
+        #[cfg(windows)]
+        let duplicate = {
+            use std::os::windows::io::{AsHandle, AsRawHandle};
+            assert_eq!(notifier.as_handle().as_raw_handle() as usize as u64, notifier.native());
+            notifier.as_handle().try_clone_to_owned().unwrap()
+        };
+        assert_eq!(set.signal(), 1);
+        #[cfg(unix)]
+        let duplicate_native = {
+            use std::os::fd::AsRawFd;
+            duplicate.as_raw_fd() as u64
+        };
+        #[cfg(windows)]
+        let duplicate_native = {
+            use std::os::windows::io::AsRawHandle;
+            duplicate.as_raw_handle() as usize as u64
+        };
+        assert!(wait_native(duplicate_native, 5000), "the duplicate names the same pipe or event");
+        assert!(notifier.is_signaled());
+    }
+
+    #[cfg(unix)]
+    extern "C" fn on_test_signal(_: libc::c_int) {}
+
+    /// A handler running on the waiting thread interrupts `poll`: a finite
+    /// wait still lasts its timeout, and an unbounded one still reaches the
+    /// signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_handler_on_the_waiting_thread_does_not_end_the_wait() {
+        // SAFETY: a zeroed sigaction is a valid value to fill in.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_test_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: sa_mask is a valid sigset_t to clear.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        // SAFETY: action is filled in, and no other test uses SIGUSR2.
+        assert_eq!(unsafe { libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()) }, 0);
+
+        let set = NotifierSet::anon();
+        let notifier = Arc::new(set.attach().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let notifier = Arc::clone(&notifier);
+            thread::spawn(move || {
+                // SAFETY: pthread_self has no preconditions.
+                tx.send(unsafe { libc::pthread_self() } as usize).unwrap();
+                let started = std::time::Instant::now();
+                let quiet = notifier.wait(300);
+                let quiet_for = started.elapsed();
+                let signaled = notifier.wait(-1);
+                (quiet, quiet_for, signaled)
+            })
+        };
+        let thread = rx.recv().unwrap() as libc::pthread_t;
+        let interrupt = || {
+            // SAFETY: the waiter runs until the signal below, before it is joined.
+            assert_eq!(unsafe { libc::pthread_kill(thread, libc::SIGUSR2) }, 0);
+        };
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(40));
+            interrupt();
+        }
+        thread::sleep(Duration::from_millis(250));
+        for _ in 0..3 {
+            interrupt();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(set.signal(), 1);
+        let (quiet, quiet_for, signaled) = waiter.join().unwrap();
+        assert!(!quiet, "nothing was signaled during the finite wait");
+        assert!(quiet_for >= Duration::from_millis(250), "the interrupted finite wait ended early: {quiet_for:?}");
+        assert!(signaled, "the unbounded wait reached the signal through the interruptions");
     }
 
     #[test]

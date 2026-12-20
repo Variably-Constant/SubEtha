@@ -39,7 +39,7 @@ There is no separate "shared memory" abstraction versus a
 | Category | Primitives |
 |---|---|
 | Rings, stacks | `SharedRing`, `SharedBroadcastRing`, `SharedTreiberStack` |
-| Hash maps, ordered maps | `SharedHashMap`, `SharedBTreeMap`, `SharedLRUCache` |
+| Hash maps, ordered maps | `SharedHashMap`, `SharedBTreeMap`, `ConcurrentBTreeMap`, `SharedLRUCache` |
 | Atomics | `SharedAtomicU32`, `SharedAtomicU64`, `SharedAtomicBool` |
 | Cells | `SharedCell`, `SharedOnceCell` |
 | Pacing and time | `SharedRateLimiter`, `SharedFenceClock` |

@@ -26,8 +26,21 @@ of `Versioned<V>` beside a
 [Shared Epochs](../../coordination-types/shared-epochs/), so the plain
 tree is untouched and no existing user pays for versioning.
 
+**One writer, or any number.** The tree is the third type parameter.
+`VersionedBTreeMap<K, V>` holds a `SharedBTreeMap` and takes one writer
+at a time. `VersionedBTreeMap<K, V, ConcurrentBTreeMap<K, Versioned<V>>>`
+holds a [Concurrent B-Tree Map](../concurrent-btree-map/) and takes any
+number of threads and processes at once: every insert, removal, sweep
+and void lands only on the entry it read, through `insert_if` and
+`remove_if`, and goes round again when another write landed first.
+Python's and PowerShell's `VersionedMap` are the concurrent form. The
+two forms write different file layouts, so a file is one or the other.
+
 **Constraints (read first):**
 
+- **One writer at a time on the default tree.** Two writers on
+  `VersionedBTreeMap<K, V>` can lose an insert; name the concurrent tree
+  when more than one writes.
 - **`capacity` is a node count**, as `SharedBTreeMap::create` takes, not
   an entry count. `max_pins` is how many scans may hold a pin at once.
 - **`len()` counts tombstones too.** It is entries the tree holds, live
@@ -116,8 +129,8 @@ a default.
 
 | Call | Behavior |
 |---|---|
-| `VersionedBTreeMap::<K, V>::create(tree_path, capacity, epochs_path, max_pins)` | Obtain the map and its epoch table. |
-| `VersionedBTreeMap::<K, V>::open(tree_path, expected_capacity, epochs_path, expected_pins)` | Attach to both. |
+| `VersionedBTreeMap::<K, V, T>::create(tree_path, capacity, epochs_path, max_pins)` | Obtain the map and its epoch table. `T` is `SharedBTreeMap<K, Versioned<V>>` by default, or `ConcurrentBTreeMap<K, Versioned<V>>`. |
+| `VersionedBTreeMap::<K, V, T>::open(tree_path, expected_capacity, epochs_path, expected_pins)` | Attach to both. |
 | `map.pin() -> Result<PinGuard, VersionedError>` | Pin the current epoch; every read through it sees one view. |
 | `map.get(&k) -> Option<V>` | The value current right now. |
 | `map.get_at(&k, &pin) -> Option<V>` | The value current at the pin. |
@@ -233,20 +246,24 @@ t.publish();
 
 ## References
 
-- Source: `crates/subetha-cxc/src/versioned_btree_map.rs` (10 unit tests
+- Source: `crates/subetha-cxc/src/versioned_btree_map.rs` (14 unit tests
   covering a scan pinned before a delete still seeing the row, a scan
   not seeing a row written after it pinned, an update reading as the new
   value now, the reborn-key refusal and its release once no pin can
   reach the tombstone, a sweep dropping only what no pin can reach, a
   sweep with nothing reclaimable, an insert that exhausts the arena
   sweeping and retrying, a range matching a `std::collections::BTreeMap`
-  filtered at the pin, and a chunked resume covering the same rows as
-  one call).
+  filtered at the pin, a chunked resume covering the same rows as one
+  call, a compound write seen all or none, voiding an epoch, and on the
+  concurrent tree, inserts from eight threads all landing and same-key
+  writers racing a sweep reporting every value exactly once).
 - Bench: `crates/subetha-cxc/benches/versioned_btree_map.rs` (insert,
   get, pinned get and range with and without tombstones, against the
   same tree unversioned).
 - Substrate: [Shared BTree Map](../shared-btree-map/) - the ordered map
-  it holds, unchanged.
+  it holds by default, unchanged.
+- Substrate: [Concurrent B-Tree Map](../concurrent-btree-map/) - the
+  ordered map it holds when several write.
 - Substrate: [Shared Epochs](../../coordination-types/shared-epochs/) -
   the counter and the pins.
 - Sibling primitive:
