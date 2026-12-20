@@ -1,6 +1,6 @@
 //! Properties that hold for every value the pointer types accept: a
 //! capability never sits at an address misaligned for its type, and a
-//! `RaspBatch`'s SIMD checks give its scalar check's answer.
+//! `RaspBatch`'s SIMD checks give its scalar check's result.
 
 use subetha_pointers::adaptive_cheri_pointer::{
     CapabilityPermission, ReadableCapability, WritableCapability,

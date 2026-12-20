@@ -13,7 +13,7 @@ use std::path::Path;
 use subetha_cxc::shared_count_min_sketch::{CMSError, SharedCountMinSketch};
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_CMS};
@@ -41,20 +41,24 @@ pub(crate) struct CmsObject {
 }
 
 impl CmsObject {
+    /// The sketch as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.sketch
+    }
+}
+
+impl CmsObject {
     /// A sketch parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 }
 
 fn code_for(e: CMSError) -> i32 {
     match e {
-        CMSError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the sketch on disk was built with other dimensions",
-        ),
+        e @ CMSError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
         CMSError::InvalidConfig => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "d and w must both be above zero")
         }
-        CMSError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        CMSError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -129,7 +133,7 @@ pub unsafe extern "C" fn subetha_cms_suggest(
 /// Obtain the sketch at `path` with `d` rows of `w` counters: an empty one
 /// is initialized when the file does not exist, an existing one is
 /// attached with its counts in place. A sketch built with other
-/// dimensions is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// dimensions is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -154,7 +158,7 @@ pub unsafe extern "C" fn subetha_cms_create(
 }
 
 /// Attach to the sketch another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent one.
+/// exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

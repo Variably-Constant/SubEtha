@@ -77,6 +77,28 @@ Describe 'SubEtha.BroadcastRing' {
         $r.Dispose()
     }
 
+    It 'receives into an array the caller holds, refusing a short one before taking anything' {
+        $r = New-SubEthaBroadcastRing -Path (Join-Path $script:dir 'bcast-into') -Capacity 8
+        $a = $r.RegisterConsumer()
+        $r.Push('hi') | Should -BeTrue
+        { $r.RecvInto($a, [byte[]]::new($r.PayloadSize - 1)) } | Should -Throw -ExpectedMessage "*$($r.PayloadSize - 1) bytes where the ring's largest item takes $($r.PayloadSize)*"
+        $buffer = [byte[]]::new($r.PayloadSize)
+        $r.RecvInto($a, $buffer) | Should -Be $r.PayloadSize
+        Get-SEText $buffer | Should -BeExactly 'hi'
+        $null -eq $r.RecvInto($a, $buffer) | Should -BeTrue
+        $r.Dispose()
+    }
+
+    It 'keeps its wakers beside its file' {
+        # A waiter in any process, a C one included, parks on these files,
+        # and a push or receive from here wakes it through them.
+        $path = Join-Path $script:dir 'bcast-wakers'
+        $r = New-SubEthaBroadcastRing -Path $path -Capacity 8
+        Test-Path "$path.cwaker.bin" | Should -BeTrue
+        Test-Path "$path.pwaker.bin" | Should -BeTrue
+        $r.Dispose()
+    }
+
     It 'says nothing for a consumer id nobody holds' {
         # Zero means caught up, and it has to mean only that. An id that
         # has been given back and an id past the table are both "no such
@@ -153,7 +175,32 @@ Describe 'SubEtha.CapacityRing' {
         $r.Send($p, 'c') | Should -BeTrue
         ($r.RecvMany($c, 10) | ForEach-Object { ConvertFrom-SEBytes $_ }) -join '' | Should -Be 'abc'
         $r.StalePops() | Should -BeGreaterOrEqual 0
-        { New-SubEthaCapacityRing -Path (Join-Path $script:dir 'cap-odd') -Capacity 6 -ErrorAction Stop } | Should -Throw
+        { New-SubEthaCapacityRing -Path (Join-Path $script:dir 'cap-odd') -Capacity 6 -ErrorAction Stop } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*the capacity must be a power of two and at least two*'
+        $r.Dispose()
+    }
+
+    It 'receives into an array the caller holds, refusing a short one before taking anything' {
+        $r = New-SubEthaCapacityRing -Path (Join-Path $script:dir 'cap-into') -Capacity 4
+        $p = $r.RegisterProducer()
+        $c = $r.RegisterConsumer()
+        $r.Send($p, 'abc') | Should -BeTrue
+        { $r.RecvInto($c, [byte[]]::new(63)) } | Should -Throw -ExpectedMessage "*63 bytes where the ring's largest item takes 64*"
+        # An item comes back as the whole slot it rides, as Recv's does.
+        $buffer = [byte[]]::new(64)
+        $r.RecvInto($c, $buffer) | Should -Be 64
+        ConvertFrom-SEBytes $buffer[0..2] | Should -BeExactly 'abc'
+        $null -eq $r.RecvInto($c, $buffer) | Should -BeTrue
+        $r.Dispose()
+    }
+
+    It 'keeps its wakers beside its files' {
+        # A waiter in any process, a C one included, parks on these files,
+        # and a send or receive from here wakes it through them.
+        $path = Join-Path $script:dir 'cap-wakers'
+        $r = New-SubEthaCapacityRing -Path $path -Capacity 8
+        Test-Path "$path.cwaker.bin" | Should -BeTrue
+        Test-Path "$path.pwaker.bin" | Should -BeTrue
         $r.Dispose()
     }
 
@@ -195,6 +242,33 @@ Describe 'SubEtha.LocaleRing' {
         ConvertFrom-SEBytes $r.Recv($c) | Should -Be 'a'
         $r.Dispose()
     }
+
+    It 'keeps its wakers beside its file' {
+        # A waiter in any process, a C one included, parks on these files,
+        # and a send, receive or migration from here wakes it through them.
+        $path = Join-Path $script:dir 'locale-wakers'
+        $r = New-SubEthaLocaleRing -Path $path -Capacity 8
+        Test-Path "$path.cwaker.bin" | Should -BeTrue
+        Test-Path "$path.pwaker.bin" | Should -BeTrue
+        $r.Dispose()
+    }
+
+    It 'hands given-back ids out again' {
+        $r = New-SubEthaLocaleRing -Path (Join-Path $script:dir 'locale-give-back') -Capacity 8 -MaxProducers 2 -MaxConsumers 2
+        $keptProducer = $r.RegisterProducer()
+        $goneProducer = $r.RegisterProducer()
+        $keptConsumer = $r.RegisterConsumer()
+        $goneConsumer = $r.RegisterConsumer()
+        $r.UnregisterConsumer($goneConsumer)
+        $r.UnregisterProducer($goneProducer)
+        # An id past the consumer table names no consumer.
+        $r.UnregisterConsumer(65536)
+        $r.SendMany($keptProducer, @('a', 'b', 'c')) | Should -Be 3
+        ($r.RecvMany($keptConsumer, 10) | ForEach-Object { ConvertFrom-SEBytes $_ }) -join '' | Should -Be 'abc'
+        $r.RegisterConsumer() | Should -Be $goneConsumer
+        $r.RegisterProducer() | Should -Be $goneProducer
+        $r.Dispose()
+    }
 }
 
 Describe 'SubEtha.Ring' {
@@ -219,6 +293,136 @@ Describe 'SubEtha.Ring' {
         $r.Dispose()
     }
 
+    It 'hands items back packed end to end' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'ring-packed') -Capacity 16
+        $p = $r.RegisterProducer()
+        $c = $r.RegisterConsumer()
+        $r.SendPacked($p, (ConvertTo-SEBytes 'aabbcc'), 2) | Should -Be 3
+        $packed = $r.RecvPacked($c, 10)
+        $packed.GetType().FullName | Should -Be 'SubEtha.PackedItems'
+        $packed.Count | Should -Be 3
+        $packed.Bytes.Length | Should -Be (3 * 64)
+        ConvertFrom-SEBytes $packed.Bytes[64..65] | Should -Be 'bb'
+        $r.RecvPacked($c, 10).Count | Should -Be 0
+        $r.Dispose()
+    }
+
+    It 'waits for an item until its timeout, and takes one at once when it is there' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'ring-wait') -Capacity 8
+        $p = $r.RegisterProducer()
+        $c = $r.RegisterConsumer()
+        $began = [DateTime]::UtcNow
+        $r.RecvFor($c, 0.05) | Should -BeNullOrEmpty -Because 'a timeout answers $null'
+        ([DateTime]::UtcNow - $began).TotalMilliseconds | Should -BeGreaterOrEqual 40
+        $r.Send($p, 'one') | Should -BeTrue
+        ConvertFrom-SEBytes ($r.RecvFor($c, 5))[0..2] | Should -Be 'one'
+        while ($r.Send($p, 'x')) { }
+        $r.SendFor($p, 'late', 0.05) | Should -BeFalse -Because 'a timeout answers false'
+        $r.Dispose()
+    }
+
+    It 'waits for an item into an array the caller holds, refusing a short one before taking anything' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'ring-wait-into') -Capacity 8
+        $p = $r.RegisterProducer()
+        $c = $r.RegisterConsumer()
+        $buffer = [byte[]]::new(64)
+        $null -eq $r.RecvForInto($c, $buffer, 0.05) | Should -BeTrue -Because 'a timeout answers $null'
+        $r.Send($p, 'two') | Should -BeTrue
+        { $r.RecvForInto($c, [byte[]]::new(63), 5) } | Should -Throw -ExpectedMessage "*63 bytes where the ring's largest item takes 64*"
+        # The refused call took nothing: the item is still there, a whole slot.
+        $r.RecvForInto($c, $buffer, 5) | Should -Be 64
+        ConvertFrom-SEBytes $buffer[0..2] | Should -BeExactly 'two'
+        $r.Dispose()
+    }
+
+    It 'sends a frame waiting for room, woken by a frame received through another handle' {
+        $path = Join-Path $script:dir 'ring-frame-wait'
+        $sending = New-SubEthaRing -Path $path -Capacity 8
+        $p = $sending.RegisterProducer()
+        $receiving = Open-SubEthaRing -Path $path -Capacity 8
+        $c = $receiving.RegisterConsumer()
+        $payload = [byte[]]::new(300)
+        $sending.SendFrameFor($p, $payload, 5) | Should -BeTrue
+        $receiving.RecvFrame($c).Length | Should -Be 300
+        while ($sending.SendFrame($p, $payload)) { }
+        $sending.SendFrameFor($p, $payload, 0.05) | Should -BeFalse -Because 'a full ring and a timeout answer false'
+        $state = [initialsessionstate]::CreateDefault()
+        $state.ImportPSModule([string[]] @(Join-Path $env:PWRS_MODULE 'SubEtha.psd1'))
+        $shell = [powershell]::Create($state)
+        $null = $shell.AddScript({
+            param($ring, $producer, $payload)
+            $began = [DateTime]::UtcNow
+            [pscustomobject] @{ Sent = $ring.SendFrameFor($producer, $payload, 20); Waited = ([DateTime]::UtcNow - $began).TotalSeconds }
+        }).AddArgument($sending).AddArgument($p).AddArgument($payload)
+        $waiting = $shell.BeginInvoke()
+        Start-Sleep -Milliseconds 200
+        $receiving.RecvFrame($c).Length | Should -Be 300
+        $result = $shell.EndInvoke($waiting)
+        $shell.Dispose()
+        $result[0].Sent | Should -BeTrue
+        $result[0].Waited | Should -BeLessThan 20 -Because 'the receive woke it, not the timeout'
+        $receiving.Dispose()
+        $sending.Dispose()
+    }
+
+    It 'ends a wait from another thread through its closer, and every wait after it' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'ring-closer') -Capacity 8
+        $p = $r.RegisterProducer()
+        $null = $r.RegisterConsumer()
+        $payload = [byte[]]::new(300)
+        while ($r.SendFrame($p, $payload)) { }
+        $closer = $r.Closer()
+        $closer.GetType().FullName | Should -Be 'SubEtha.RingCloser'
+        $closer.IsClosed() | Should -BeFalse
+        $state = [initialsessionstate]::CreateDefault()
+        $state.ImportPSModule([string[]] @(Join-Path $env:PWRS_MODULE 'SubEtha.psd1'))
+        $shell = [powershell]::Create($state)
+        $null = $shell.AddScript({
+            param($ring, $producer, $payload)
+            $began = [DateTime]::UtcNow
+            try { $sent = $ring.SendFrameFor($producer, $payload, 30); $failure = $null }
+            catch { $sent = $null; $failure = "$_" }
+            [pscustomobject] @{ Sent = $sent; Failure = $failure; Waited = ([DateTime]::UtcNow - $began).TotalSeconds }
+        }).AddArgument($r).AddArgument($p).AddArgument($payload)
+        $waiting = $shell.BeginInvoke()
+        Start-Sleep -Milliseconds 300
+        # The closer is called here while the other thread holds the ring object.
+        $closer.Close()
+        $result = $shell.EndInvoke($waiting)
+        $shell.Dispose()
+        $result[0].Failure | Should -BeLike "*ended by its ring's closer*"
+        $result[0].Waited | Should -BeLessThan 30 -Because 'the closer ended the wait, not its timeout'
+        $closer.IsClosed() | Should -BeTrue
+        { $r.SendFrameFor($p, $payload, 5) } | Should -Throw -ExpectedMessage "*ended by its ring's closer*"
+        $r.Dispose()
+    }
+
+    It 'wakes a receiver waiting through another handle when an item is sent' {
+        $path = Join-Path $script:dir 'ring-wake'
+        $receiving = New-SubEthaRing -Path $path -Capacity 8
+        $consumer = $receiving.RegisterConsumer()
+        $state = [initialsessionstate]::CreateDefault()
+        $state.ImportPSModule([string[]] @(Join-Path $env:PWRS_MODULE 'SubEtha.psd1'))
+        $shell = [powershell]::Create($state)
+        $null = $shell.AddScript({
+            param($ring, $consumer)
+            $began = [DateTime]::UtcNow
+            $item = $ring.RecvFor($consumer, 20)
+            [pscustomobject] @{ Item = $item; Waited = ([DateTime]::UtcNow - $began).TotalSeconds }
+        }).AddArgument($receiving).AddArgument($consumer)
+        $waiting = $shell.BeginInvoke()
+        Start-Sleep -Milliseconds 200
+        $sending = Open-SubEthaRing -Path $path -Capacity 8
+        $producer = $sending.RegisterProducer()
+        $sending.Send($producer, 'from the other handle') | Should -BeTrue
+        $result = $shell.EndInvoke($waiting)
+        $shell.Dispose()
+        ConvertFrom-SEBytes ($result[0].Item)[0..20] | Should -Be 'from the other handle'
+        $result[0].Waited | Should -BeLessThan 10 -Because 'the send woke it, not the timeout'
+        $sending.Dispose()
+        $receiving.Dispose()
+    }
+
     It 'carries a frame longer than a slot' {
         $r = New-SubEthaRing -Path (Join-Path $script:dir 'frames') -Capacity 64
         $p = $r.RegisterProducer()
@@ -230,6 +434,37 @@ Describe 'SubEtha.Ring' {
         $got.Length | Should -Be 300
         $got[299] | Should -Be (299 % 251)
         $null -eq $r.RecvFrame($c) | Should -BeTrue
+        $r.Dispose()
+    }
+
+    It 'says which kind of item it took, and a frame receive leaves a plain item where it is' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'any') -Capacity 64
+        $p = $r.RegisterProducer()
+        $c = $r.RegisterConsumer()
+        { $r.Send($p, [byte[]]::new(64)) } | Should -Throw -Because "the slot's last byte holds the kind"
+        $plain = [byte[]]::new(63)
+        for ($i = 0; $i -lt 63; $i++) { $plain[$i] = 7 }
+        $r.Send($p, $plain) | Should -BeTrue
+        $r.SendFrame($p, 'small') | Should -BeTrue
+        $big = [byte[]]::new(300)
+        for ($i = 0; $i -lt 300; $i++) { $big[$i] = $i % 251 }
+        $r.SendFrame($p, $big) | Should -BeTrue
+
+        { $r.RecvFrame($c) } | Should -Throw -ExpectedMessage '*plain item, not a frame*'
+        $item = $r.RecvAny($c)
+        $item.GetType().FullName | Should -Be 'SubEtha.RingItem'
+        $item.Kind | Should -Be 'Plain'
+        $item.Bytes.Length | Should -Be 63
+        $item.Bytes[62] | Should -Be 7
+        $item = $r.RecvAnyFor($c, 5)
+        $item.Kind | Should -Be 'FrameInline'
+        ConvertFrom-SEBytes $item.Bytes | Should -Be 'small'
+        $item = $r.RecvAny($c)
+        $item.Kind | Should -Be 'FrameOffset'
+        $item.Bytes.Length | Should -Be 300
+        $item.Bytes[299] | Should -Be (299 % 251)
+        $null -eq $r.RecvAny($c) | Should -BeTrue
+        $null -eq $r.RecvAnyFor($c, 0.05) | Should -BeTrue
         $r.Dispose()
     }
 
@@ -259,6 +494,33 @@ Describe 'SubEtha.Ring' {
         $recv.RingShared() | Should -BeFalse
         @($recv.FlushAll()).Count | Should -Be 0
         $recv.Dispose()
+    }
+
+    It 'wakes a sender waiting for room when an ordered receiver takes an item' {
+        $r = New-SubEthaRing -Path (Join-Path $script:dir 'ordered-room') -Capacity 8 -Stamps Counter
+        $p = $r.RegisterProducer()
+        $recv = $r.OrderedReceiver($r.RegisterConsumer())
+        while ($r.Send($p, 'x')) { }
+        $state = [initialsessionstate]::CreateDefault()
+        $state.ImportPSModule([string[]] @(Join-Path $env:PWRS_MODULE 'SubEtha.psd1'))
+        $shell = [powershell]::Create($state)
+        $null = $shell.AddScript({
+            param($ring, $producer)
+            $began = [DateTime]::UtcNow
+            $sent = $ring.SendFor($producer, 'late', 20)
+            [pscustomobject] @{ Sent = $sent; Waited = ([DateTime]::UtcNow - $began).TotalSeconds }
+        }).AddArgument($r).AddArgument($p)
+        $waiting = $shell.BeginInvoke()
+        Start-Sleep -Milliseconds 200
+        # The window may hold what the receiver took, so Recv can answer
+        # $null; the item left the ring either way.
+        $null = $recv.Recv()
+        $result = $shell.EndInvoke($waiting)
+        $shell.Dispose()
+        $result[0].Sent | Should -BeTrue
+        $result[0].Waited | Should -BeLessThan 10 -Because 'the receiver''s pop woke it, not the timeout'
+        $recv.Dispose()
+        $r.Dispose()
     }
 
     It 'refuses an ordered receiver on an unstamped ring' {
@@ -302,6 +564,29 @@ Describe 'SubEtha.Stack' {
         $null -eq $s.Pop() | Should -BeTrue
         $s.Dispose()
     }
+
+    It 'keeps its wakers beside its file' {
+        # A waiter in any process, a C one included, parks on these files,
+        # and a push or pop from here wakes it through them.
+        $path = Join-Path $script:dir 'stack-wakers'
+        $s = New-SubEthaStack -Path $path -Capacity 4 -ElementSize 8
+        Test-Path "$path.cwaker.bin" | Should -BeTrue
+        Test-Path "$path.pwaker.bin" | Should -BeTrue
+        $s.Dispose()
+    }
+
+    It 'reports the layout it was made with, which another handle opens with' {
+        $s = New-SubEthaStack -Path (Join-Path $script:dir 'stack-layout') -Capacity 4 -ElementSize 8 -Alignment 16 -Tag 0x53544B31
+        $s.Alignment | Should -Be 16
+        $s.Tag | Should -Be 0x53544B31
+        $again = Open-SubEthaStack -Path $s.Path -Capacity $s.Capacity -ElementSize $s.ElementSize -Alignment $s.Alignment -Tag $s.Tag
+        $again.Alignment | Should -Be 16
+        $again.Tag | Should -Be 0x53544B31
+        { Open-SubEthaStack -Path $s.Path -Capacity $s.Capacity -ElementSize $s.ElementSize -Alignment $s.Alignment -ErrorAction Stop } |
+            Should -Throw
+        $again.Dispose()
+        $s.Dispose()
+    }
 }
 
 Describe 'SubEtha.Deque' {
@@ -316,6 +601,29 @@ Describe 'SubEtha.Deque' {
         Get-SEText $thief.Steal() | Should -Be 'a'
         Get-SEText $owner.Pop() | Should -Be 'c'
         ($thief.StealMany(10) | ForEach-Object { Get-SEText $_ }) -join '' | Should -Be 'b'
+        $thief.Dispose()
+        $owner.Dispose()
+    }
+
+    It 'keeps its wakers beside its file' {
+        # A waiter in any process, a C one included, parks on these files,
+        # and a push or steal from here wakes it through them.
+        $path = Join-Path $script:dir 'deque-wakers'
+        $owner = New-SubEthaDeque -Path $path -Capacity 8 -ElementSize 4
+        Test-Path "$path.cwaker.bin" | Should -BeTrue
+        Test-Path "$path.pwaker.bin" | Should -BeTrue
+        $owner.Dispose()
+    }
+
+    It 'reports the layout it was made with, which a thief opens with' {
+        $owner = New-SubEthaDeque -Path (Join-Path $script:dir 'deque-layout') -Capacity 8 -ElementSize 8 -Alignment 16 -Tag 0x44515531
+        $owner.Alignment | Should -Be 16
+        $owner.Tag | Should -Be 0x44515531
+        $thief = Open-SubEthaDeque -Path $owner.Path -ElementSize $owner.ElementSize -Alignment $owner.Alignment -Tag $owner.Tag
+        $thief.Alignment | Should -Be 16
+        $thief.Tag | Should -Be 0x44515531
+        { Open-SubEthaDeque -Path $owner.Path -ElementSize $owner.ElementSize -Alignment $owner.Alignment -ErrorAction Stop } |
+            Should -Throw
         $thief.Dispose()
         $owner.Dispose()
     }
@@ -389,5 +697,26 @@ Describe 'SubEtha.FrameRegion' {
         { $f.WriteBlock($i, [byte[]]::new(40)) } | Should -Throw
         $f.Free($i)
         $f.Dispose()
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaRing -Path $p -Capacity 64 -MaxProducers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaRing -Path $p -Capacity 64 -MaxConsumers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaCapacityRing -Path $p -Capacity 64 -MaxConsumers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaLocaleRing -Path $p -Capacity 1 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*the capacity must be a power of two and at least two*'
+        { New-SubEthaLocaleRing -Path $p -Capacity 64 -Managed -ScanIntervalUs 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaStack -Path $p -Capacity 0 -ElementSize 8 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaStack -Path $p -Capacity 8 -ElementSize 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaStack -Path $p -Capacity 8 -ElementSize 8 -Alignment 3 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*3 is not a power of two*'
+        { New-SubEthaDeque -Path $p -Capacity 6 -ElementSize 8 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*6 is not a power of two*'
+        { Open-SubEthaDeque -Path $p -ElementSize 4294967296 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
     }
 }

@@ -4,7 +4,11 @@
 //! [`Monitorx`] and [`Waitpkg`] are made only by their `on_this_host`
 //! constructors, which read [`cpuid`], and every instruction here is a
 //! method on one of them. A host without a family cannot make its token
-//! and so cannot reach its instructions. Each instruction increments a
+//! and so cannot reach its instructions. A hypervisor can report WAITPKG
+//! without enabling it for its guest, and then each of its instructions
+//! raises #UD, so [`Waitpkg::on_this_host`] also tries them once per
+//! process where a fault cannot end it: in a forked child on Unix, under a
+//! vectored exception handler on Windows. Each instruction increments a
 //! process-wide count of its executions, which [`executions`] reads.
 //!
 //! The encodings follow the manuals. `MONITORX` takes the address in rAX;
@@ -20,6 +24,7 @@
 
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use subetha_core::cpuid::cpuid;
 
@@ -76,7 +81,7 @@ pub enum Waited {
     Ran,
     /// `UMWAIT` or `TPAUSE` ran and the operating system's limit ended it,
     /// which the processor reports by setting CF. `MWAITX` has no such
-    /// limit and never answers this.
+    /// limit and never reports this.
     OsLimit,
 }
 
@@ -134,7 +139,7 @@ impl Monitorx {
     }
 
     /// Arms a monitor on the line holding `watched` and, unless
-    /// `unchanged` answers false, waits until a store from another
+    /// `unchanged` returns false, waits until a store from another
     /// processor lands on that line, an interrupt arrives, or the timer
     /// has counted `units`.
     ///
@@ -177,13 +182,14 @@ impl Monitorx {
 pub struct Waitpkg(());
 
 impl Waitpkg {
-    /// The proof, when CPUID reports WAITPKG, and `None` otherwise.
+    /// The proof, when CPUID reports WAITPKG and its instructions run here,
+    /// and `None` otherwise.
     pub fn on_this_host() -> Option<Self> {
-        cpuid().waitpkg.then_some(Self(()))
+        (cpuid().waitpkg && waitpkg_runs()).then_some(Self(()))
     }
 
     /// Arms a monitor on the line holding `watched` and, unless
-    /// `unchanged` answers false, waits until a store lands on that line,
+    /// `unchanged` returns false, waits until a store lands on that line,
     /// an interrupt arrives, the TSC reaches `deadline_tsc`, or the
     /// operating system's limit runs out.
     ///
@@ -226,6 +232,229 @@ impl Waitpkg {
         } else {
             Waited::Ran
         }
+    }
+}
+
+/// How many WAITPKG trials this process has run.
+#[cfg(test)]
+static WAITPKG_TRIALS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `UMONITOR`, `UMWAIT` and `TPAUSE` run on this host without a
+/// fault. A hypervisor that reports WAITPKG without setting "enable user
+/// wait and pause" for its guest makes each raise #UD (Intel SDM Vol. 3C,
+/// secondary processor-based VM-execution controls). Tried once per
+/// process, where a fault cannot end it.
+fn waitpkg_runs() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    *RUNS.get_or_init(|| {
+        #[cfg(test)]
+        WAITPKG_TRIALS.fetch_add(1, Ordering::Relaxed);
+        trial::runs(trial::Trial::Waitpkg)
+    })
+}
+
+/// Reports that WAITPKG could not be tried, and so goes unused, and why.
+/// The WAITPKG trial runs once per process, so this prints at most once.
+#[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+fn report_untried(why: &dyn core::fmt::Display) {
+    eprintln!("subetha: WAITPKG was not tried ({why}), so this process waits without it");
+}
+
+/// One-time trials of instructions a fault may refuse, run where the fault
+/// cannot end the process.
+mod trial {
+    /// The instructions a trial runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Trial {
+        /// `UMONITOR`, `UMWAIT` and `TPAUSE`, the two waits given a deadline
+        /// already passed, so each returns at once where it runs.
+        Waitpkg,
+        /// `UD2`, which raises #UD on every processor.
+        #[cfg(test)]
+        Undefined,
+        /// `NOP`, which runs on every processor.
+        #[cfg(test)]
+        Nop,
+    }
+
+    /// Runs `trial`, first writing to `resume` the address just past its
+    /// last instruction, where a fault in it is resumed.
+    ///
+    /// # Safety
+    ///
+    /// `resume` must be valid for a write, and a trial that may fault must
+    /// run where the fault does not end the process.
+    #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+    unsafe fn run(trial: Trial, resume: *mut u64) {
+        match trial {
+            Trial::Waitpkg => {
+                let line = 0u64;
+                // SAFETY: reading the TSC has no precondition on x86_64.
+                let deadline = unsafe { core::arch::x86_64::_rdtsc() };
+                // SAFETY: the caller's contract. UMONITOR applies the checks
+                // of a one-byte read to a live local, and the waits write
+                // only CF.
+                unsafe {
+                    core::arch::asm!(
+                        "lea {scratch}, [rip + 2f]",
+                        "mov qword ptr [{resume}], {scratch}",
+                        "umonitor {line}",
+                        "umwait {control:e}",
+                        "tpause {control:e}",
+                        "2:",
+                        scratch = out(reg) _,
+                        resume = in(reg) resume,
+                        line = in(reg) core::ptr::from_ref(&line),
+                        control = in(reg) 1u32,
+                        in("eax") deadline as u32,
+                        in("edx") (deadline >> 32) as u32,
+                        options(nostack),
+                    );
+                }
+            }
+            #[cfg(test)]
+            // SAFETY: the caller's contract.
+            Trial::Undefined => unsafe {
+                core::arch::asm!(
+                    "lea {scratch}, [rip + 2f]",
+                    "mov qword ptr [{resume}], {scratch}",
+                    "ud2",
+                    "2:",
+                    scratch = out(reg) _,
+                    resume = in(reg) resume,
+                    options(nostack),
+                );
+            },
+            #[cfg(test)]
+            // SAFETY: the caller's contract.
+            Trial::Nop => unsafe {
+                core::arch::asm!(
+                    "lea {scratch}, [rip + 2f]",
+                    "mov qword ptr [{resume}], {scratch}",
+                    "nop",
+                    "2:",
+                    scratch = out(reg) _,
+                    resume = in(reg) resume,
+                    options(nostack),
+                );
+            },
+        }
+    }
+
+    /// Whether `trial` runs without a fault, tried in a forked child, which
+    /// exits 0 once the trial has run; a fault ends it with its signal.
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub(super) fn runs(trial: Trial) -> bool {
+        // SAFETY: the child calls only async-signal-safe functions, `signal`
+        // and `_exit`, around the trial, as POSIX asks of a child forked from
+        // a process that may have other threads.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let mut resume = 0u64;
+            // SAFETY: as above. The defaults make a fault end the child with
+            // its signal whatever handler the parent installed, and `resume`
+            // is the child's own local.
+            unsafe {
+                libc::signal(libc::SIGILL, libc::SIG_DFL);
+                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                libc::signal(libc::SIGBUS, libc::SIG_DFL);
+                run(trial, &mut resume);
+                libc::_exit(0)
+            }
+        }
+        if child < 0 {
+            super::report_untried(&std::io::Error::last_os_error());
+            return false;
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: `child` is this process's child and `status` is
+            // writable.
+            if unsafe { libc::waitpid(child, &mut status, 0) } == child {
+                return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                super::report_untried(&e);
+                return false;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", windows))]
+    thread_local! {
+        /// Where a fault in this thread's trial resumes, and 0 outside one.
+        static RESUME: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+        /// Whether this thread's trial faulted.
+        static FAULTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
+    /// Resumes a trial that raised #UD, or #GP on an instruction its level
+    /// may not run, past its instructions, and passes every other exception
+    /// on.
+    #[cfg(all(target_arch = "x86_64", windows))]
+    unsafe extern "system" fn on_fault(
+        pointers: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_PRIV_INSTRUCTION};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        };
+        // Neither cell has a destructor, so reading one on any thread never
+        // meets a destroyed key.
+        let resume = RESUME.with(core::cell::Cell::get);
+        if resume == 0 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: the system passes the records of the exception it is
+        // dispatching, valid for this call.
+        let (record, context) = unsafe { (&*(*pointers).ExceptionRecord, &mut *(*pointers).ContextRecord) };
+        if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION
+            && record.ExceptionCode != EXCEPTION_PRIV_INSTRUCTION
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        FAULTED.with(|faulted| faulted.set(true));
+        context.Rip = resume;
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    /// Whether `trial` runs without a fault, tried on this thread under a
+    /// vectored exception handler that resumes a faulting trial past it.
+    #[cfg(all(target_arch = "x86_64", windows))]
+    pub(super) fn runs(trial: Trial) -> bool {
+        use core::cell::Cell;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        // SAFETY: the handler reads only this module's thread-local cells and
+        // changes only the context of a fault inside a trial.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(on_fault)) };
+        if handler.is_null() {
+            super::report_untried(&"the system refused the exception handler");
+            return false;
+        }
+        FAULTED.with(|faulted| faulted.set(false));
+        let resume = RESUME.with(Cell::as_ptr);
+        // SAFETY: `resume` is this thread's cell, valid for the call, and the
+        // handler resumes a fault in the trial at the address written there.
+        unsafe { run(trial, resume) };
+        RESUME.with(|cell| cell.set(0));
+        // SAFETY: `handler` came from AddVectoredExceptionHandler above and
+        // is removed once.
+        if unsafe { RemoveVectoredExceptionHandler(handler) } == 0 {
+            eprintln!(
+                "subetha: a trial's exception handler stayed installed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        !FAULTED.with(Cell::get)
+    }
+
+    /// No other target runs a trial: off x86_64 CPUID reports no WAITPKG.
+    #[cfg(not(all(target_arch = "x86_64", any(unix, windows))))]
+    pub(super) fn runs(_trial: Trial) -> bool {
+        false
     }
 }
 
@@ -293,7 +522,7 @@ unsafe fn umonitor(line: *const u8) {
     }
 }
 
-/// `UMWAIT` until `deadline`, answering whether the operating system's
+/// `UMWAIT` until `deadline`, returning whether the operating system's
 /// limit ended it.
 ///
 /// # Safety
@@ -320,7 +549,7 @@ unsafe fn umwait(control: u32, deadline: u64) -> bool {
     limit != 0
 }
 
-/// `TPAUSE` until `deadline`, answering whether the operating system's
+/// `TPAUSE` until `deadline`, returning whether the operating system's
 /// limit ended it.
 ///
 /// # Safety
@@ -380,11 +609,39 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    /// A `MONITORX` token exists where CPUID reports the pair, and a WAITPKG
+    /// token where CPUID reports WAITPKG and the trial ran its instructions.
     #[test]
-    fn a_token_exists_exactly_where_cpuid_reports_its_family() {
+    fn a_token_exists_exactly_where_its_family_is_reported_and_runs() {
         let reported = cpuid();
         assert_eq!(Monitorx::on_this_host().is_some(), reported.monitorx);
-        assert_eq!(Waitpkg::on_this_host().is_some(), reported.waitpkg);
+        assert_eq!(Waitpkg::on_this_host().is_some(), reported.waitpkg && waitpkg_runs());
+    }
+
+    /// A trial that faults returns false and the process carries on; one
+    /// that does not returns true. Twice, so a trial leaves nothing behind
+    /// that changes the next.
+    #[test]
+    fn a_trial_answers_whether_its_instructions_ran() {
+        for _ in 0..2 {
+            assert!(!trial::runs(trial::Trial::Undefined), "UD2 raises #UD on every processor");
+            assert!(trial::runs(trial::Trial::Nop), "NOP runs on every processor");
+        }
+    }
+
+    /// The WAITPKG trial runs at most once, and never on a host whose CPUID
+    /// does not report WAITPKG.
+    #[test]
+    fn the_waitpkg_trial_runs_only_where_cpuid_reports_waitpkg() {
+        let token = Waitpkg::on_this_host();
+        let trials = WAITPKG_TRIALS.load(Ordering::Relaxed);
+        if cpuid().waitpkg {
+            assert_eq!(trials, 1);
+            assert_eq!(token.is_some(), waitpkg_runs());
+        } else {
+            assert!(token.is_none());
+            assert_eq!(trials, 0, "a trial ran on a host whose CPUID does not report WAITPKG");
+        }
     }
 
     /// On a host without a family, that family's counters read zero at

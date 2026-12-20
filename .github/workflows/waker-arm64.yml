@@ -42,10 +42,10 @@ jobs:
 
       - name: The waker's tests and its consumers', monitor tier on
         shell: pwsh
-        run: cargo test -p subetha-cxc --lib -- cross_process_waker park_event blocking_spsc_ring shared_condvar blocking_semaphore
+        run: cargo test -p subetha-cxc --lib -- cross_process_waker park_event blocking_spsc_ring shared_condvar
 
       - name: The same with the monitor tier off
         shell: pwsh
         env:
           SUBETHA_NO_MONITOR_WAIT: "1"
-        run: cargo test -p subetha-cxc --lib -- cross_process_waker park_event blocking_spsc_ring shared_condvar blocking_semaphore
+        run: cargo test -p subetha-cxc --lib -- cross_process_waker park_event blocking_spsc_ring shared_condvar

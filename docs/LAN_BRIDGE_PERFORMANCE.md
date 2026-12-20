@@ -50,8 +50,9 @@ ops) rather than a polling fallback - the same zero-CPU-idle
 property the Linux futex arm provides.
 
 Rates are the receiving application's first-pop-to-last-pop drain
-rate. All three stacks saturate the same Wi-Fi-class wire within
-~20% of each other: QUIC pays its TLS + UDP framing tax, the
+rate. All three stacks saturate the same Wi-Fi-class wire within a
+third of each other in every direction (the widest spread is
+Win -> FreeBSD, 193 to 256 Mbit/s): QUIC pays its TLS + UDP framing tax, the
 blocking bridge's park-then-burst-drain egress holds TCP-class
 throughput while keeping its zero-CPU-idle property.
 

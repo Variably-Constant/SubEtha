@@ -1,23 +1,23 @@
 //! Top-level user-facing IPC API.
 //!
 //! Wraps the [`MmfDispatcher`] family pick behind one type per
-//! access pattern, so callers express what they want (streaming,
-//! work-stealing, key-value) and the dispatcher decides which
-//! MMF-backed primitive to use under the hood. The shape of the
-//! API mirrors `std::sync::mpsc::channel` but adds:
+//! access pattern: callers say what they want (streaming,
+//! work-stealing, key-value), the dispatcher names the MMF-backed
+//! family for that workload, and each type refuses a workload its
+//! family does not serve. The shape of the API mirrors
+//! `std::sync::mpsc::channel` but adds:
 //!
 //! - cross-process visibility via memory-mapped file backing
 //! - kernel-bypass data path (atomic protocol layer in user space)
-//! - per-workload routing to the empirically-best primitive
 //!
 //! Three intent types are exposed:
 //!
 //! - [`Channel<T>`]: streaming MPMC. Backed by [`SharedRing`].
-//! - [`WorkStealQueue<T>`]: single-owner, multi-thief work-stealing.
-//!   Backed by [`MmfDispatcher`]'s within-family pick (Chase-Lev /
-//!   KHPD / LOH / URD / KHL / Fcl) for the deque family. Currently
-//!   exposes the Chase-Lev `T: Marshal` surface; batched-fast deque
-//!   variants are routed through internally for byte-slice payloads.
+//! - [`WorkStealQueue<T>`]: single-owner, multi-thief work-stealing,
+//!   backed by the Chase-Lev [`SharedDeque`]. It reports the
+//!   dispatcher's deque-variant pick (Chase-Lev, KHL or URD);
+//!   byte-slice workloads reach the batched variants through
+//!   [`DequeDispatcher`](crate::DequeDispatcher).
 //! - [`KvMap<K, V>`]: key-value lookup. Backed by [`SharedHashMap`].
 //!
 //! ## Example
@@ -59,10 +59,13 @@ use crate::shared_hash_map::{InsertOutcome, MapError, SharedHashMap};
 use crate::shared_ring::{RingError, SharedRing, PAYLOAD_BYTES};
 use crate::waker_slot::WakerSlot;
 
-/// Heal tick for a blocking wait with no caller deadline: a wake (the
-/// common path) returns far sooner, the tick only backstops a wake lost
-/// to the register/visibility race.
-pub(crate) const BLOCKING_HEAL: Duration = Duration::from_millis(1);
+/// The longest one park of a blocking send or receive lasts before it
+/// looks at the ring again. A wake ends the park sooner; the tick bounds
+/// the wait when no wake comes, whether one was lost to the
+/// register/visibility race or never sent: a handle wakes waiting
+/// receivers only once it has made a blocking or awaiting receive itself,
+/// and waiting senders only once it has made a blocking or awaiting send.
+pub const BLOCKING_HEAL: Duration = Duration::from_millis(1);
 
 /// Errors returned by the user-facing IPC types.
 #[derive(Debug)]
@@ -87,10 +90,10 @@ pub enum ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) => write!(f, "transport: {e:?}"),
-            Self::Marshal(e) => write!(f, "marshal: {e:?}"),
+            Self::Transport(e) => write!(f, "transport: {e}"),
+            Self::Marshal(e) => write!(f, "marshal: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
-            Self::Map(e) => write!(f, "map: {e:?}"),
+            Self::Map(e) => write!(f, "map: {e}"),
             Self::WrongFamily { wanted, got } => {
                 write!(f, "wrong family: wanted {wanted}, got {got:?}")
             }
@@ -100,7 +103,17 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-impl std::error::Error for ApiError {}
+impl std::error::Error for ApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(e) => Some(e),
+            Self::Marshal(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Map(e) => Some(e),
+            Self::WrongFamily { .. } | Self::PayloadTooLarge | Self::Timeout => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for ApiError {
     fn from(e: std::io::Error) -> Self {
@@ -134,6 +147,8 @@ impl From<crate::shared_ring::RingError> for ApiError {
             crate::shared_ring::RingError::PayloadTooLarge => {
                 ApiError::Transport(TransportError::PayloadTooLarge)
             }
+            crate::shared_ring::RingError::IoError(e) => ApiError::Io(e),
+            crate::shared_ring::RingError::LayoutMismatch(m) => ApiError::Io(m.into()),
             _ => ApiError::Transport(TransportError::Other),
         }
     }
@@ -182,7 +197,8 @@ fn ring_err(e: RingError) -> ApiError {
         RingError::Full => ApiError::Transport(TransportError::Full),
         RingError::Empty => ApiError::Transport(TransportError::Empty),
         RingError::PayloadTooLarge => ApiError::PayloadTooLarge,
-        RingError::IoError(k) => ApiError::Io(std::io::Error::from(k)),
+        RingError::IoError(e) => ApiError::Io(e),
+        RingError::LayoutMismatch(m) => ApiError::Io(m.into()),
         _ => ApiError::Transport(TransportError::Other),
     }
 }
@@ -224,9 +240,11 @@ impl<T: Marshal> Channel<T> {
     }
 
     /// Create a channel at `path` with the given workload shape.
-    /// `capacity` is the ring slot count (rounded up to next pow2).
-    /// Two small adjacent waker files (`.cw` / `.pw`) carry the
-    /// blocking + async wakeups across processes.
+    /// `capacity` is the ring slot count and must be a power of two
+    /// of at least 2: [`SharedRing::create`] panics on any other value,
+    /// and [`AutoIpc::capacity`] rounds up for you. Two small adjacent
+    /// waker files (`.cw` / `.pw`) carry the blocking + async wakeups
+    /// across processes.
     pub fn create(
         path: impl AsRef<Path>,
         shape: MmfWorkloadShape,
@@ -442,7 +460,8 @@ impl<T: Marshal> Channel<T> {
 pub(crate) fn map_waker(e: WakerError) -> ApiError {
     match e {
         WakerError::Timeout => ApiError::Timeout,
-        WakerError::IoError(k) => ApiError::Io(std::io::Error::from(k)),
+        WakerError::IoError(e) => ApiError::Io(e),
+        WakerError::LayoutMismatch(m) => ApiError::Io(m.into()),
         _ => ApiError::Transport(TransportError::Other),
     }
 }
@@ -539,7 +558,8 @@ pub struct WorkStealQueue<T: Marshal + Copy + 'static> {
 
 impl<T: Marshal + Copy + 'static> WorkStealQueue<T> {
     /// Create the queue at `path` with the given workload shape.
-    /// `capacity` is rounded up to next pow2.
+    /// `capacity` must be a non-zero power of two; any other value is
+    /// refused as `ApiError::Transport(TransportError::Other)`.
     pub fn create(
         path: impl AsRef<Path>,
         shape: MmfWorkloadShape,
@@ -599,7 +619,10 @@ impl From<crate::shared_deque::DequeError> for ApiError {
             crate::shared_deque::DequeError::Full => {
                 ApiError::Transport(TransportError::Full)
             }
-            _ => ApiError::Transport(TransportError::Other),
+            crate::shared_deque::DequeError::Io(e) => ApiError::Io(e),
+            crate::shared_deque::DequeError::LayoutMismatch(m) => ApiError::Io(m.into()),
+            crate::shared_deque::DequeError::Marshal(e) => ApiError::Marshal(e),
+            crate::shared_deque::DequeError::InvalidCapacity => ApiError::Transport(TransportError::Other),
         }
     }
 }
@@ -620,7 +643,9 @@ where
     V: Copy + Send + Sync + 'static,
 {
     /// Create the map at `path` with the given workload shape.
-    /// `capacity` is rounded up to next pow2.
+    /// `capacity` is the slot count and must be at least 2
+    /// ([`SharedHashMap::create`] panics below that); a power of two
+    /// lets the probe reduce by mask instead of division.
     pub fn create(
         path: impl AsRef<Path>,
         shape: MmfWorkloadShape,
@@ -680,10 +705,9 @@ where
 /// auto.send(&42).expect("send");
 /// ```
 ///
-/// The builder picks streaming MPMC when there are multiple
-/// producers / consumers without a single-owner constraint;
-/// work-stealing when there is one producer and multiple consumers
-/// with a batch hint; key-value when the caller selects
+/// The builder infers work-stealing when a batch hint or an idle wait
+/// is set and streaming MPMC otherwise; a `GlobalFifo` ordering
+/// declaration pins it to streaming. Key-value is chosen by calling
 /// `build_kv_map`. The inference is zero-cost: it runs once at
 /// `build_*`, never per-op.
 pub struct AutoIpc {
@@ -734,8 +758,12 @@ impl AutoIpc {
         self
     }
 
-    /// Hint that consumers should idle-wait between batches
-    /// (WAITPKG on capable silicon; PAUSE-spin otherwise).
+    /// Hint that consumers idle-wait between batches. It routes the
+    /// inference to work-stealing, where the dispatcher picks URD
+    /// (per-thief mailboxes with a WAITPKG wait); the `T: Marshal`
+    /// queue [`build_work_steal_queue`](Self::build_work_steal_queue)
+    /// returns is Chase-Lev-backed and reports that pick through
+    /// [`WorkStealQueue::variant`].
     pub fn idle_wait(mut self, on: bool) -> Self {
         self.wait_idle = on;
         self
@@ -820,10 +848,10 @@ impl AutoIpc {
         Channel::<T>::create(&self.path, shape, self.capacity)
     }
 
-    /// Build a work-stealing queue. Returns `WrongFamily` if the
-    /// inferred shape is not work-stealing (call `batch_size` to
-    /// force work-stealing inference) or if `GlobalFifo` ordering
-    /// was declared (a deque's LIFO owner end cannot honor FIFO).
+    /// Build a work-stealing queue. The shape is work-stealing whatever
+    /// the other hints say; returns `WrongFamily` only if `GlobalFifo`
+    /// ordering was declared (a deque's LIFO owner end cannot honor
+    /// FIFO).
     pub fn build_work_steal_queue<T: Marshal + Copy + 'static>(
         self,
     ) -> Result<WorkStealQueue<T>, ApiError> {

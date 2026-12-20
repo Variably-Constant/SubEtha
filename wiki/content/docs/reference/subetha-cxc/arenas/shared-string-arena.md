@@ -145,7 +145,9 @@ grows linearly with unique metadata, not with event count.
 ## Known limitations
 
 - **No deletion**: the whole arena is reclaimed via `clear`.
-- **Bounded capacity at create**, to 1 TiB.
+- **Bounded capacity at create**, to 1 TiB. An intern that overflows
+  adds its length and takes it back, so a smaller intern racing it can
+  be refused `Full` with room left.
 - **One interned string is bounded at 16 MiB** by the length
   field a StringRef carries; the arena capacity bounds the
   total.
@@ -166,8 +168,9 @@ grows linearly with unique metadata, not with event count.
   once capacity is exhausted. Plan for unique-string-byte
   total, not event count.
 
-- **Wrapping in a Mutex.** Pointless; the bump-pointer
-  fetch_add is already concurrency-safe.
+- **Calling `clear` beside readers or interners.** It rewinds the
+  cursor in place, so callers make sure nothing else is using the
+  arena.
 
 - **`open()` on a file you only have read access to.** It asks
   for a read+write handle and fails. Use `open_read_only`.
@@ -176,16 +179,13 @@ grows linearly with unique metadata, not with event count.
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_string_arena.rs` (909
-  lines, unit tests covering intern + resolve, cross-handle
-  visibility, arena-full handling, clear semantics, the packed
-  ref at both field ceilings, and refusal of a region carrying
-  another format tag).
+- Source: `crates/subetha-cxc/src/shared_string_arena.rs` (unit
+  tests covering intern + resolve, cross-handle visibility,
+  arena-full handling, clear semantics, the packed ref at both field
+  ceilings, and refusal of a region carrying another format tag).
 - Bench: `crates/subetha-cxc/benches/shared_string_arena.rs`
   (intern short, intern 16-byte, get_bytes vs
   `Mutex<Vec<String>>` and `RwLock<Vec<String>>`).
-- Underlying primitive: [Shared Atomic](../atomics/shared-atomic/) -
-  the bump-pointer counter.
 - Sibling primitive: [Shared Region](shared-region/) -
   typed slot allocator with reuse; StringArena is the
   byte-stream variant without reuse.

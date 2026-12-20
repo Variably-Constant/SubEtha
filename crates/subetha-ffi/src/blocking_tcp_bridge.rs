@@ -41,7 +41,9 @@ use crate::error::{fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_WRONG_KIND};
 #[cfg(not(feature = "tcp-bridge"))]
 use crate::error::SUBETHA_E_NOT_SUPPORTED;
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_BLOCKING_TCP_BRIDGE};
-use crate::runtime::{entry, require_initialized, with_kind};
+use crate::runtime::with_kind;
+#[cfg(not(feature = "tcp-bridge"))]
+use crate::runtime::{entry, require_initialized};
 
 /// A snapshot of a blocking bridge.
 #[repr(C)]
@@ -111,20 +113,20 @@ pub unsafe extern "C" fn subetha_blocking_tcp_bridge_client(
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
-    entry(|| {
-        if let Err(code) = require_initialized() {
-            return code;
-        }
-        #[cfg(feature = "tcp-bridge")]
-        {
-            unsafe { built::client(ring, addr, mode, out) }
-        }
-        #[cfg(not(feature = "tcp-bridge"))]
-        {
+    #[cfg(feature = "tcp-bridge")]
+    {
+        unsafe { built::client(ring, addr, mode, out) }
+    }
+    #[cfg(not(feature = "tcp-bridge"))]
+    {
+        entry(|| {
+            if let Err(code) = require_initialized() {
+                return code;
+            }
             let _unused = (ring, addr, mode, out);
             unavailable()
-        }
-    })
+        })
+    }
 }
 
 /// Make the server half: it binds `addr`, accepts one connection and
@@ -141,20 +143,20 @@ pub unsafe extern "C" fn subetha_blocking_tcp_bridge_server(
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
-    entry(|| {
-        if let Err(code) = require_initialized() {
-            return code;
-        }
-        #[cfg(feature = "tcp-bridge")]
-        {
-            unsafe { built::server(ring, addr, mode, out) }
-        }
-        #[cfg(not(feature = "tcp-bridge"))]
-        {
+    #[cfg(feature = "tcp-bridge")]
+    {
+        unsafe { built::server(ring, addr, mode, out) }
+    }
+    #[cfg(not(feature = "tcp-bridge"))]
+    {
+        entry(|| {
+            if let Err(code) = require_initialized() {
+                return code;
+            }
             let _unused = (ring, addr, mode, out);
             unavailable()
-        }
-    })
+        })
+    }
 }
 
 /// The port the server half listens on, into `out`. For a server bound to
@@ -236,7 +238,7 @@ mod built {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use parking_lot::Mutex;
+    use subetha_cxc::claim::Claim;
     use subetha_cxc::blocking_tcp_bridge::{
         BlockingTcpBridgeClient, BlockingTcpBridgeError, BlockingTcpBridgeServer,
     };
@@ -247,7 +249,7 @@ mod built {
     };
     use crate::handle::{subetha_handle, Object};
     use crate::ring::text;
-    use crate::runtime::{issue, resolve_mode, SUBETHA_MODE_MANAGED};
+    use crate::runtime::{entry, issue, resolve_mode, SUBETHA_MODE_MANAGED};
     use crate::spsc::with_spsc;
     use crate::tcp_bridge::{SUBETHA_BRIDGE_CLIENT, SUBETHA_BRIDGE_SERVER};
 
@@ -282,14 +284,14 @@ mod built {
         progress: Arc<Progress>,
         /// The thread a managed run is on, joined when the handle is
         /// destroyed so a run never outlives the object it reports to.
-        worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+        worker: Claim<Option<std::thread::JoinHandle<()>>>,
     }
 
     impl BlockingTcpBridgeObject {
         /// A run in flight is on a socket this cannot interrupt, so the
         /// destroy joins it rather than abandoning it.
         pub(crate) fn interrupt(&self) {
-            if let Some(handle) = self.worker.lock().take()
+            if let Some(handle) = self.worker.claim().take()
                 && handle.join().is_err()
             {
                 // The run's own code is already in `last_code`; a panic
@@ -340,6 +342,10 @@ mod built {
             .map_err(|e| fail(SUBETHA_E_RING_IO, format!("no runtime: {e}")))
     }
 
+    /// The ring is taken first, as a guarded call of its own, and the half
+    /// is made in another: a borrow of the handle table does not nest, and
+    /// the step that refuses keeps the detail it wrote.
+    ///
     /// # Safety
     /// `addr` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
     pub(crate) unsafe fn client(
@@ -348,29 +354,31 @@ mod built {
         mode: u32,
         out: *mut subetha_handle,
     ) -> i32 {
-        let (socket, mode) = match unsafe { arguments(addr, mode, out) } {
-            Ok(a) => a,
-            Err(code) => return code,
-        };
-        // The ring is taken before the bridge object exists: a borrow of
-        // the handle table does not nest, so nothing else may be held
-        // while it is asked for.
         let mut taken = None;
         let code = with_spsc(ring, |s| {
             taken = Some(s.ring());
             SUBETHA_OK
         });
         let Some(producer) = taken else { return code };
-        let object = BlockingTcpBridgeObject {
-            half: Arc::new(Half::Client(BlockingTcpBridgeClient::new(producer, socket))),
-            mode,
-            role: SUBETHA_BRIDGE_CLIENT,
-            progress: Arc::new(Progress::default()),
-            worker: Mutex::new(None),
-        };
-        unsafe { issue(Object::BlockingTcpBridge(object), out) }
+        entry(|| {
+            let (socket, mode) = match unsafe { arguments(addr, mode, out) } {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            let object = BlockingTcpBridgeObject {
+                half: Arc::new(Half::Client(BlockingTcpBridgeClient::new(producer, socket))),
+                mode,
+                role: SUBETHA_BRIDGE_CLIENT,
+                progress: Arc::new(Progress::default()),
+                worker: Claim::new(None),
+            };
+            unsafe { issue(Object::BlockingTcpBridge(object), out) }
+        })
     }
 
+    /// The ring is taken first, as a guarded call of its own, and the half
+    /// is made in another, as `client` does.
+    ///
     /// # Safety
     /// `addr` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
     pub(crate) unsafe fn server(
@@ -379,35 +387,37 @@ mod built {
         mode: u32,
         out: *mut subetha_handle,
     ) -> i32 {
-        let (socket, mode) = match unsafe { arguments(addr, mode, out) } {
-            Ok(a) => a,
-            Err(code) => return code,
-        };
         let mut taken = None;
         let code = with_spsc(ring, |s| {
             taken = Some(s.ring());
             SUBETHA_OK
         });
         let Some(consumer) = taken else { return code };
-        // The bind registers the listener with this runtime's driver, so
-        // the runtime stays with the listener and the accept is driven on
-        // it by whichever thread carries the run.
-        let runtime = match kept() {
-            Ok(rt) => rt,
-            Err(code) => return code,
-        };
-        let bridge = match runtime.block_on(BlockingTcpBridgeServer::bind(consumer, socket)) {
-            Ok(s) => s,
-            Err(e) => return code_for(e),
-        };
-        let object = BlockingTcpBridgeObject {
-            half: Arc::new(Half::Server { bridge, runtime }),
-            mode,
-            role: SUBETHA_BRIDGE_SERVER,
-            progress: Arc::new(Progress::default()),
-            worker: Mutex::new(None),
-        };
-        unsafe { issue(Object::BlockingTcpBridge(object), out) }
+        entry(|| {
+            let (socket, mode) = match unsafe { arguments(addr, mode, out) } {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            // The bind registers the listener with this runtime's driver, so
+            // the runtime stays with the listener and the accept is driven on
+            // it by whichever thread carries the run.
+            let runtime = match kept() {
+                Ok(rt) => rt,
+                Err(code) => return code,
+            };
+            let bridge = match runtime.block_on(BlockingTcpBridgeServer::bind(consumer, socket)) {
+                Ok(s) => s,
+                Err(e) => return code_for(e),
+            };
+            let object = BlockingTcpBridgeObject {
+                half: Arc::new(Half::Server { bridge, runtime }),
+                mode,
+                role: SUBETHA_BRIDGE_SERVER,
+                progress: Arc::new(Progress::default()),
+                worker: Claim::new(None),
+            };
+            unsafe { issue(Object::BlockingTcpBridge(object), out) }
+        })
     }
 
     /// # Safety
@@ -511,7 +521,7 @@ mod built {
             });
         match worker {
             Ok(handle) => {
-                *b.worker.lock() = Some(handle);
+                *b.worker.claim() = Some(handle);
                 SUBETHA_OK
             }
             Err(e) => {

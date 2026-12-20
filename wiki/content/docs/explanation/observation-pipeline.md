@@ -4,13 +4,16 @@ weight: 40
 
 # Observation pipeline
 
-The sidecar decides whether to migrate a primitive's strategy
-based on what it sees in the op stream. This page is the
-end-to-end of how the op stream reaches the policy.
+`subetha-sidecar` drains each registered primitive's observation
+ring, folds what it drains into that instance's `InstanceStats`, and
+asks the instance's `Policy` whether to change its strategy. This
+page follows an observation from the op that records it to the
+policy that reads it.
 
-The pipeline has four stages, with one cost rule per stage. The
-producer side pays nanoseconds per op. The sidecar side pays
-hundreds of microseconds per scan. Neither blocks the other.
+The pipeline has four stages. A producer never waits for the
+sidecar: a push either lands in the ring or is dropped. The sidecar
+never waits for a producer: a scan takes what has been published and
+leaves the rest for the next scan.
 
 ## Stage 1: producer push
 
@@ -35,12 +38,12 @@ compare-and-swap on the ring's tail and publishes the record through
 the slot's sequence number, so two producers never write one slot
 and the sidecar never reads a record that is still being written.
 
-If the ring is full, the push returns `false` and the
-observation is dropped. This is the rule that makes the producer
-side never block: the sampling assumption is that 4096 slots is
-enough between two 200 µs scans for any sane workload, and a
-workload that runs the ring full has so much op-stream signal
-that dropping a few samples does not change the policy decision.
+If the ring is full, the push returns `false` and the observation
+is dropped, so a producer never blocks on the sidecar. The ring
+holds 4096 records between two scans 200 µs apart, about 20 million
+pushes a second for one instance. Past that rate the excess is
+dropped, and the counts the scan folds are a sample of the op
+stream rather than all of it.
 
 **One ring per instance.** The sidecar keeps its statistics per
 instance, so each instance's observations go into the one ring the
@@ -52,23 +55,22 @@ allocates its 4096 slots times 24 bytes = 96 KiB only when armed.
 
 **The producer auto-stamps `thread_id`.** Every observation
 carries a `producer_thread_id` field. If the producer leaves it
-zero, the ring's `push` method stamps in the current thread's
-process-local sequential id (allocated lazily from a single
-atomic counter on first call per thread - no syscall). The id
-lets the sidecar's drain detect the second distinct producer
-thread for any op kind, which is the canonical multi-producer
-detection signal.
+zero, the push stamps in the current thread's process-local
+sequential id (allocated lazily from a single atomic counter on
+first call per thread - no syscall). The id is how the stats tell
+one producer thread from several for each op kind.
 
 ## Stage 2: sidecar wakes per NUMA node
 
 One scan thread per detected NUMA node, named
-`subetha-sidecar-node{N}`. Each polls every 200 µs:
+`subetha-sidecar-node{N}`. Each scans, then parks for up to 200 µs:
 
 ```text
-loop {
-    if shutdown_requested() { break; }
+while !shutdown_requested() {
     scan_node(node);
-    sleep(200us);
+    if no scan_now request arrived during the scan {
+        park(200us);   // scan_now unparks it early
+    }
 }
 ```
 
@@ -79,11 +81,10 @@ does not. The routing happens at registration time via
 `current_numa_node()` - the thread that calls
 `SidecarBox::new(prim)` decides which node owns the instance.
 
-**Why 200 µs.** Short enough that a workload transition gets
-noticed within roughly one millisecond (five scans). A hosting
-process that registers ten instances and then idles sees the
-sidecar wake up roughly every 200 µs to find nothing in any ring,
-fold nothing, and go back to sleep.
+**The 200 µs interval.** An op recorded now reaches the stats at
+the next scan, within one interval plus the scan itself. A process
+that registers ten instances and then idles still wakes each node's
+thread every 200 µs to find every ring empty.
 
 ## Stage 3: drain and fold
 
@@ -97,36 +98,38 @@ to leave, and walks them:
 for each registered instance on this node:
     drained_ops, drained_lat, drained_cont = 0
     drained_kinds = [0; N_OP_KINDS]
-    tid_dedupe = []
+    drained_tids = [[]; N_OP_KINDS]        // up to 5 ids per kind
 
     for _ in 0..DRAIN_SAFETY_CAP:
         obs = ring.pop() or break
         drained_ops += 1
         drained_lat += obs.latency_ticks
         drained_cont += (obs.flags & 1)
-        drained_kinds[clamp(obs.op_kind)] += 1
+        k = clamp(obs.op_kind)
+        drained_kinds[k] += 1
         if obs.producer_thread_id != 0:
-            tid_dedupe.push_if_new((op_kind, tid))
+            drained_tids[k].push_if_new_and_room(obs.producer_thread_id)
 
     if drained_ops == 0: continue
 
     stats = copy of the instance's InstanceStats
     fold local accumulators into stats
-    for (op_kind, tid) in tid_dedupe:
-        record_thread_for_op(stats, op_kind, tid)
+    for (k, tid) in drained_tids:
+        record_thread_for_op(stats, k, tid)
 ```
 
 Three points worth attention.
 
-**Per-scan dedupe of `(op_kind, tid)` pairs.** A bursty workload
-can push thousands of observations from the same thread between
-two scans. Folding each one into the distinct-tid cache directly
-triggers thousands of linear-scan lookups (the cache is a
-fixed-size array, not a hash set). Deduping at scan time in a
-bounded local array - 32 slots, since
-`N_OP_KINDS * MAX_TRACKED_THREADS_PER_KIND = 8 * 4 = 32` -
-caps the per-scan work regardless of burst size. The producer
-side does no dedupe at all; it pays one push per op.
+**Five thread ids per op kind.** The stats remember up to
+`MAX_TRACKED_THREADS_PER_KIND` = 4 thread ids for each of the
+`N_OP_KINDS` = 8 op kinds, and count a fifth distinct thread as 5,
+meaning more than four. The drain keeps the first five distinct ids
+it sees for each kind and folds only those. Five is enough: any
+five distinct ids include one the stats do not hold, so the folded
+count is the one folding every observation would give. A burst of
+thousands of observations from a few threads costs each observation
+a probe of at most five ids, and the fold at most 40 calls to
+`record_thread_for_op`.
 
 **`DRAIN_SAFETY_CAP = 8192`.** The ring's natural capacity is
 4096, so under normal operation the drain bottoms out long
@@ -135,9 +138,12 @@ fast as the scan drains: they cannot pin one instance's drain so
 long that other instances on the same node never get scanned.
 
 **`drained_ops == 0` short-circuit.** If nothing was popped, the
-sidecar skips the stats update and the policy decision.
-An idle instance costs the scan thread one acquire load of the
-sequence of the ring's next slot (no atomic RMW), then continue.
+sidecar skips the stats update and the policy decision. An idle
+instance costs the scan thread the enter and leave of its
+registration slot, a `fetch_add` and a `fetch_sub` on a count that
+only the scan, `stats` and `unregister` touch, and one `pop`: loads
+of the buffer pointer, of `head`, and of the sequence of the slot at
+`head`.
 
 ## Stage 4: policy decision
 
@@ -147,7 +153,7 @@ After folding, the sidecar reads the per-instance `Policy`:
 current_tag = header.tag()
 if let Some(new_tag) = policy.decide(&stats, current_tag):
     if new_tag != current_tag:
-        instance.apply_migration(new_tag)
+        instance.apply_migration(new_tag)   // header.set_tag for a raw registration
         stats.migrations_triggered += 1
 publish stats with one atomic swap
 ```
@@ -156,10 +162,10 @@ The `decide` callback runs only when at least one observation
 was drained. The `new_tag != current_tag` check is the
 same-tag-shortcut: a policy that returns
 `Some(current_strategy_tag)` does not trigger an
-`apply_migration` call. This matters because `apply_migration`
-on a primitive with a heavy data-layout swap allocates the new
-layout, drains the old, and frees it. That work should never
-run for a no-op decision.
+`apply_migration` call. `apply_migration`'s default sets the tag
+on the header; a primitive whose change of strategy moves data
+overrides it to do the move, and the shortcut keeps that work from
+running for a decision that changes nothing.
 
 The `decide` callback receives the scan's own copy of the
 `InstanceStats`, which nothing else writes. Policies are free to
@@ -167,42 +173,36 @@ compute derived signals (averages, ratios, multi-thread predicates)
 from it; the convenience accessors on `InstanceStats` are pure
 functions. `Sidecar::stats` reads the last published copy whole.
 
-## Why a sidecar at all
+Every `make_policy` in the shipped crates returns
+`NoMigrationPolicy`, whose `decide` returns `None`, so in a shipped
+build this stage never migrates anything. What the pipeline
+produces there is the stats, which `Sidecar::stats` and each
+binding's stats call read. The adaptive families change strategy on
+sidecar threads of their own, from their own state:
+`AdaptiveRingSidecar` from the ring's active producer and consumer
+counts, and `AdaptiveIpcSidecar`, through `maybe_promote`, from
+`AdaptiveIpc`'s send counters.
 
-A simpler design has each primitive run its own policy inline -
-every op checks the local stats and decides whether to migrate.
-This fails three ways.
+## What an op pays
 
-**Hot-path cost.** The policy decision compares ratios and
-thresholds; even at three or four instructions, paying it on
-every op dominates the op cost. A `Mutex::lock` that already
-takes 14 ns of substrate overhead does not afford another 5 ns
-of policy logic.
-
-**Migration coordination.** A primitive that decides to migrate
-during one of its own ops has to perform the migration during
-that op - which means blocking that op on the migration's drain
-phase. The sidecar's separation puts the migration on a
-different thread; the op that triggered the decision returns
-immediately, and the migration runs while the next ops continue
-on the old strategy until the bump.
-
-**Cross-instance signal.** A policy on one instance sometimes
-wants to know what other instances on the same host are doing
-(NUMA-affinity policy, host-wide memory pressure, etc.). The
-sidecar already has every instance's stats; an inline policy has
-to walk a process-wide registry to get the same view, which is
-exactly what the sidecar provides.
-
-The sidecar pattern is what makes the per-op cost stay flat
-regardless of how complex the policy gets.
+An op pays the push in Stage 1, and while no ring in the process is
+armed, only its one load. The fold, the policy decision and
+`apply_migration` all run on the scan thread, after the op that
+recorded the deciding observation has returned, so none of their
+cost reaches the op however much the policy computes.
+`AdaptiveIpcSidecar` calls `AdaptiveIpc::maybe_promote` from its own
+thread in the same way.
 
 ## See also
 
 - [Architecture](architecture.md) - where the substrate and
   sidecar sit relative to the primitive families.
+- [`AdaptiveInstance`](../reference/subetha-sidecar/adaptive-instance.md) -
+  the `apply_migration` the sidecar calls when a policy returns a
+  new tag.
 - [Migration protocol](../reference/subetha-core/migration.md) -
-  what the sidecar triggers when the policy returns `Some(new_tag)`.
+  the op-side and migrate-side guards over the handshake header,
+  which no shipped primitive calls.
 - [`ObservationRing`](../reference/subetha-core/observation.md) -
   the per-instance ring's API surface.
 - [`InstanceStats`](../reference/subetha-sidecar/instance-stats.md) -

@@ -47,6 +47,8 @@ pub struct subetha_hashmap_stats {
     /// Bytes per value.
     pub value_size: u64,
     /// Slots holding a removed entry, reclaimed by an insert or a compact.
+    /// Always 0 for a map whose key and value take 8 bytes or fewer
+    /// together, whose removes free their slots at once.
     pub tombstones: u64,
     /// `len / capacity`.
     pub load_factor: f64,
@@ -60,6 +62,11 @@ pub(crate) struct HashMapObject {
 impl HashMapObject {
     /// A map parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
+
+    /// The map as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.map
+    }
 
     fn stats(&self) -> subetha_hashmap_stats {
         subetha_hashmap_stats {
@@ -139,7 +146,7 @@ fn place(map: Result<RawHashMap, MapError>, mode: u32, out: *mut subetha_handle)
 /// values, `capacity` slots: an empty one is initialized when the file
 /// does not exist, an existing one is attached with its entries in place.
 /// A file built with another capacity or other sizes is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`. Size the table at twice the entries
+/// `SUBETHA_E_LAYOUT_MISMATCH`. Size the table at twice the entries
 /// expected; the probe chain saturates past a load factor of 0.7.
 ///
 /// # Safety
@@ -163,7 +170,7 @@ pub unsafe extern "C" fn subetha_hashmap_create(
 }
 
 /// Attach to the map another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -602,7 +609,9 @@ pub extern "C" fn subetha_hashmap_clear(handle: subetha_handle) -> i32 {
 
 /// Reclaim the tombstones removes left by rebuilding the table in place;
 /// `out_reclaimed`, when not null, receives how many. Not safe against a
-/// writer in any process; a reader may miss an entry mid-rebuild.
+/// writer in any process; a reader may miss an entry mid-rebuild. A map
+/// whose key and value take 8 bytes or fewer together holds no
+/// tombstones, and receives 0 with its table untouched.
 ///
 /// # Safety
 /// `out_reclaimed` is null or a valid pointer.

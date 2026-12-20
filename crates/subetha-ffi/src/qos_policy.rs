@@ -102,7 +102,7 @@ fn durability_of(tag: u32) -> Result<Durability, i32> {
     }
 }
 
-fn ordering_of(tag: u32) -> Result<Ordering, i32> {
+pub(crate) fn ordering_of(tag: u32) -> Result<Ordering, i32> {
     match tag {
         SUBETHA_QOS_PER_PRODUCER => Ok(Ordering::PerProducer),
         SUBETHA_QOS_GLOBAL_FIFO => Ok(Ordering::GlobalFifo),

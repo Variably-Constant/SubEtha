@@ -38,8 +38,9 @@ atomic CAS for head updates.
   with a different capacity or payload type is a
   `LayoutMismatch`. `reset` truncates and reinitializes, and on
   Windows succeeds only once every mapping handle is gone.
-- **Bounded capacity at create**: Treiber-stack free list backs
-  reuse after GC (when added).
+- **Bounded capacity at create**: a Treiber-stack free list holds the
+  unused nodes. A node goes back on it only from a push that lost its
+  CAS and from `clear()`.
 - **`push(version, value)`**: CAS prepend at head; one slot
   allocate from the Treiber free list. The `version` must be
   strictly greater than the current head's version, or push
@@ -50,9 +51,10 @@ atomic CAS for head updates.
 - **`current()`**: head read; returns `Option<(u64, T)>` (the
   newest (version, value)).
 - **`clear()` resets the chain** (head -> NIL, all nodes returned
-  to the free list) so the capacity is reusable.
-- **Newest-first order**: read_at walks recent first; older
-  snapshots terminate the walk faster than older versions.
+  to the free list) so the capacity is reusable. It is not safe
+  beside a concurrent push or read through any handle.
+- **Newest-first order**: read_at walks recent first; a snapshot
+  near the head ends the walk sooner than an old one.
 - **`ChainError`**: `LayoutMismatch` / `PayloadTooLarge` / `Full`
   / `NonMonotonicVersion` / `IoError`.
 - **Cross-process backed by MMF.**
@@ -147,7 +149,7 @@ their snapshot version.
 ### Pattern: MVCC audit trail
 
 History is the chain; older versions remain visible until
-explicit GC (when added).
+`clear()` empties it.
 
 ### Pattern: snapshot-isolated configuration
 
@@ -171,25 +173,25 @@ version for consistent reads.
 ## Common pitfalls
 
 - **Sizing capacity too small.** Push returns Full once the
-  free list is empty and the bump pointer reaches capacity.
+  free list is empty.
 
 - **Treating read_at(snapshot) as deterministic during
   concurrent push.** A reader concurrent with a push may see
-  the pre-push or post-push state but never a partial one;
-  the version+next stores are Release-ordered.
+  the pre-push or post-push state but never a partial one: a
+  node is complete before the CAS on head publishes it, and
+  nothing changes it afterward.
 
-- **Wrapping in a Mutex.** Pointless; the CAS-prepend protocol
-  is already concurrency-safe.
+- **Calling `clear()` beside other operations.** It rewrites every
+  node in place, so a concurrent push or read can see a mixture.
 
 ---
 
 ## References
 
 - Source: `crates/subetha-cxc/src/shared_versioned_chain.rs`
-  (447 lines, 6 unit tests covering push + read_at, current,
-  len, clear, non-monotonic-version rejection, and cross-handle
-  visibility). NODE_PAYLOAD_BYTES = 48; `header()` exposes the
-  raw `&ChainHeader`.
+  (unit tests cover push + read_at, current, len, clear,
+  non-monotonic-version rejection, and cross-handle visibility).
+  NODE_PAYLOAD_BYTES = 48; `header()` exposes the raw `&ChainHeader`.
 - Bench: `crates/subetha-cxc/benches/shared_versioned_chain.rs`
   (push, read_at, current, len vs `Mutex<Vec>` scan).
 - Sibling primitive:
@@ -198,6 +200,6 @@ version for consistent reads.
   variant, VersionedChain is the versioned-list variant.
 - Sibling primitive: [Shared Time Point](shared-time-point/) -
   16-slot tile of versioned values; VersionedChain is the
-  unbounded-history linked-list variant.
+  linked-list variant, whose history is as long as its capacity.
 - Composes with: [Shared Fence Clock](../locks/shared-fence-clock/) -
   HLCs provide the version source for cross-process MVCC.

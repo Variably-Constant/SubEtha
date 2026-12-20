@@ -1,4 +1,4 @@
-//! The one place a file-backed region is opened and removed.
+//! The one place a file-backed region is opened, kept and removed.
 //!
 //! Every region in this crate is a memory-mapped file, and every one of
 //! them is eventually removed while some process may still have it
@@ -18,6 +18,33 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+
+/// What a structure keeps of a file it has mapped. On Unix that is
+/// nothing: a mapping keeps the file's pages after its descriptor closes,
+/// so the descriptor closes as soon as the file is mapped, and a process
+/// holding many structures does not hold a descriptor for each. Elsewhere
+/// it is the file itself, held until the structure drops.
+#[derive(Debug)]
+pub(crate) struct MappedFile {
+    #[cfg(not(unix))]
+    _file: File,
+}
+
+impl MappedFile {
+    /// What to keep of `file` once it is mapped: nothing, so its
+    /// descriptor closes here.
+    #[cfg(unix)]
+    pub(crate) fn kept(file: File) -> Self {
+        drop(file);
+        Self {}
+    }
+
+    /// What to keep of `file` once it is mapped: the file itself.
+    #[cfg(not(unix))]
+    pub(crate) fn kept(file: File) -> Self {
+        Self { _file: file }
+    }
+}
 
 /// Open a region that must already exist.
 pub fn open_existing(path: &Path) -> io::Result<File> {
@@ -39,11 +66,10 @@ pub fn create_truncated(path: &Path) -> io::Result<File> {
 /// Create a region only if nothing is there, failing with
 /// `AlreadyExists` when something is.
 ///
-/// This is the race that decides an initializer: several peers reach a
-/// path together, exactly one of them gets the file, and the losers
-/// attach and wait for it to be filled in. It has to be the file
-/// system's own exclusive create, since a check followed by a create
-/// lets two callers both believe they won.
+/// A staging region is created this way, so a staging name an earlier
+/// run left behind is never written over. It has to be the file system's
+/// own exclusive create, since a check followed by a create lets two
+/// callers both believe they hold the name.
 pub fn create_new(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).create_new(true).open(path)
 }
@@ -189,5 +215,47 @@ mod tests {
         let path = scratch("missing");
         let e = open_existing(&path).expect_err("nothing to open");
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// A mapping keeps reading and writing once its file is kept, and its
+    /// writes reach the file, which is what lets a structure on Unix close
+    /// the descriptor as soon as the file is mapped. On Linux no
+    /// descriptor of this process names the file by then.
+    #[test]
+    fn a_mapping_outlives_the_descriptor_it_was_made_from() {
+        let path = scratch("kept");
+        let file = create_truncated(&path).expect("create the region");
+        file.set_len(64).expect("size it");
+        let mut map = unsafe {
+            memmap2::MmapOptions::new().len(64).map_mut(&file).expect("map it")
+        };
+        let kept = MappedFile::kept(file);
+        #[cfg(target_os = "linux")]
+        assert!(!held_open(&path), "no descriptor holds the region once it is kept");
+        map[..4].copy_from_slice(b"kept");
+        let again = open_read_only(&path).expect("open the region again");
+        let view = unsafe {
+            memmap2::MmapOptions::new().len(64).map(&again).expect("map it again")
+        };
+        assert_eq!(&view[..4], b"kept", "a write through the first mapping reaches the file");
+        drop((kept, map, view, again));
+        remove(&path).expect("remove the scratch region");
+    }
+
+    /// Whether a descriptor of this process names `path`.
+    #[cfg(target_os = "linux")]
+    fn held_open(path: &Path) -> bool {
+        let path = std::fs::canonicalize(path).expect("the region's full path");
+        let entries = std::fs::read_dir("/proc/self/fd").expect("this process's descriptors");
+        for entry in entries {
+            let entry = entry.expect("a descriptor entry");
+            match std::fs::read_link(entry.path()) {
+                Ok(target) if target == path => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("read {}: {e}", entry.path().display()),
+            }
+        }
+        false
     }
 }

@@ -10,14 +10,15 @@ weight: 10
 ![Layout](https://img.shields.io/badge/Layout-MMF--backed-green)
 ![Protocol](https://img.shields.io/badge/per_slot-64B_cache_line-brightgreen)
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
-![Read](https://img.shields.io/badge/snapshot-SeqLock_retry-informational)
+![Read](https://img.shields.io/badge/snapshot-identity_check-informational)
 
 Per-process heartbeat slots stored in an MMF. Each participating
 process claims one cache-line-aligned `HeartbeatSlot` via CAS;
 beats are one Acquire load of the global epoch plus one Release
-store to the slot's `last_seen_epoch`. The watchdog reads slots
-via SeqLock retry to detect dead peers. Each slot is 64 bytes -
-one cache line - so cross-process beats never false-share.
+store to the slot's `last_seen_epoch`. A reader takes a snapshot by
+reading the fields and checking the slot's identity word again. Each
+slot is 64 bytes - one cache line - so cross-process beats never
+false-share.
 
 > **The "cross-process liveness primitive" everyone else builds
 > from."** `beat` at **744 ps** vs `Mutex<table>` 16.85 ns
@@ -37,9 +38,12 @@ one cache line - so cross-process beats never false-share.
 - **`#[repr(C, align(64))]` per slot**: 64 bytes = one cache
   line; cross-process writes to different slots never
   false-share.
-- **SeqLock for snapshot**: writers bump `seq_version` to odd
-  (writing) then back to even (committed). Readers retry if the
-  version changed between snapshot start and end.
+- **One identity word per slot**: the occupant's pid in the low 32
+  bits, a generation advanced each time the slot is vacated in bits 32
+  to 62, and a claiming flag in bit 63. A register claims the word by
+  CAS, writes the fields and publishes by CAS, so a reader never waits
+  on it: a slot still claiming reads as vacant. A snapshot retries only
+  when the slot was vacated while it read.
 - **Global epoch is one atomic counter**: `tick_global_epoch`
   is `fetch_add(1)`. The watchdog ticks; workers read.
 - **`in_flight_bitmap` is 64 bits per slot**: each set bit
@@ -47,7 +51,9 @@ one cache line - so cross-process beats never false-share.
   the watchdog reclaims them.
 - **`register` is O(capacity) CAS scan**: first empty slot wins
   the CAS race; subsequent contenders fall through to the next
-  empty slot.
+  empty slot. When every slot is held, it takes the first one whose
+  registration was left unpublished by a process now gone, judged by
+  its pid and start time.
 - **Cross-process backed by MMF.**
 
 ---
@@ -57,7 +63,7 @@ one cache line - so cross-process beats never false-share.
 - [What it is](#what-it-is)
 - [Slot layout](#slot-layout)
 - [Operations](#operations)
-- [SeqLock snapshot protocol](#seqlock-snapshot-protocol)
+- [Snapshot protocol](#snapshot-protocol)
 - [Bench evidence](#bench-evidence)
 - [Worked examples](#worked-examples)
 - [Use case patterns](#use-case-patterns)
@@ -73,7 +79,7 @@ one cache line - so cross-process beats never false-share.
 block-beta
   columns 1
   hdr["HeartbeatHeader - 64 B: magic, capacity, epoch AtomicU64 (watchdog ticks; everyone reads)"]
-  s0["HeartbeatSlot 0 - 64 B (one cache line each): pid AtomicU32, seq_version AtomicU32, last_seen_epoch u64, in_flight_bitmap u64, role AtomicU32"]
+  s0["HeartbeatSlot 0 - 64 B (one cache line each): identity AtomicU64, last_seen_epoch u64, in_flight_bitmap u64, role AtomicU32, claimant AtomicU64"]
   s1["HeartbeatSlot 1 - same shape"]
   dots["..."]
   sn["HeartbeatSlot N - 1"]
@@ -94,12 +100,13 @@ Total file size: `64 + capacity * 64` bytes. A 64-slot table is
 
 | Field | Type | Purpose |
 |---|---|---|
-| `pid` | `AtomicU32` | 0 = vacant; non-zero = owning process |
-| `seq_version` | `AtomicU32` | SeqLock counter; odd = writer in progress, even = stable |
+| `identity` | `AtomicU64` | pid (0 = vacant), generation, and the claiming flag; while claiming, the low bits name the process writing the registration |
 | `last_seen_epoch` | `AtomicU64` | global epoch at most recent `beat` |
 | `in_flight_bitmap` | `AtomicU64` | bits for 64 in-flight work units |
 | `role` | `AtomicU32` | 0 = worker, 1 = coordinator |
-| `_pad` | `[u8; 36]` | pad to 64B cache line |
+| `_pad_role` | `[u8; 4]` | aligns the next word |
+| `claimant` | `AtomicU64` | pid and start stamp of the process that wrote the registration |
+| `_pad` | `[u8; 24]` | pad to 64B cache line |
 
 The 64-byte alignment is the load-bearing invariant: process A
 beating slot 0 never touches the same cache line as process B
@@ -112,48 +119,45 @@ beating slot 1.
 | Op | Cost | What it does |
 |---|---|---|
 | `register(pid)` | O(capacity) CAS scan | Claim first empty slot |
-| `unregister(idx)` | 2 atomic stores | Zero pid + bitmap |
+| `unregister(idx)` | 2 stores + 1 CAS | Zero bitmap and claimant, then vacate: no pid, the next generation |
 | `beat(idx)` | 1 load + 1 store | Advance `last_seen_epoch` to global |
 | `tick_global_epoch()` | 1 fetch_add | Bump the global counter |
 | `mark_in_flight(idx, bit)` | 1 fetch_or | Set work-unit bit |
 | `clear_in_flight(idx, bit)` | 1 fetch_and | Clear work-unit bit |
-| `snapshot(idx)` | SeqLock retry | Consistent read of all fields |
+| `snapshot(idx)` | 5 loads, retried on a vacate | Every field from one registration |
 
-`beat` writes only `last_seen_epoch`. SeqLock version is not
-bumped on a beat (forcing every observer to retry on
-every beat, defeating the SeqLock's purpose). `seq_version` is
-bumped only by the two structural lifecycle ops, `register` and
-`unregister` (each bumps it to odd then back to even around the
-slot's multi-field rewrite). Every other write is a single atomic
+`beat` writes only `last_seen_epoch`, so a beat never makes an
+observer retry. The identity word moves only for the two lifecycle
+ops, `register` and `unregister`. Every other write is a single atomic
 word: `beat` stores `last_seen_epoch`, and `mark_in_flight` /
 `clear_in_flight` / the watchdog's `clear_dead_bitmap` reclamation
-are RMW / store on `in_flight_bitmap` - none of them bump
-`seq_version`. A reader sees each of those as a single atomic load
-with no field-level tear; the SeqLock exists only to protect the
-multi-field register/unregister rewrite from being read torn.
+are RMW / store on `in_flight_bitmap`. A reader sees each of those as
+a single atomic load with no field-level tear; the identity check
+exists so a snapshot never pairs one registrant's pid with another's
+fields.
 
 ---
 
-## SeqLock snapshot protocol
+## Snapshot protocol
 
 ```text
 loop:
-   v1 = slot.seq_version.load(Acquire)
-   if v1 is odd:                       # writer in progress
-       continue
-   pid = slot.pid.load(Acquire)
+   identity = slot.identity.load(Acquire)
+   if identity is vacant or claiming:
+       return None
    last = slot.last_seen_epoch.load(Acquire)
    inflight = slot.in_flight_bitmap.load(Acquire)
    role = slot.role.load(Acquire)
-   v2 = slot.seq_version.load(Acquire)
-   if v1 == v2:
-       return snapshot                  # consistent
+   if slot.identity.load(Acquire) == identity:
+       return snapshot                  # one registration's fields
    # otherwise loop again
 ```
 
-The retry happens only on structural change (register /
-unregister) - a busy worker beating repeatedly does not bump
-`seq_version`, so observers never retry due to beats alone.
+The retry happens only when the slot was vacated during the read: the
+generation in the word moves on every vacate, so a slot vacated and
+registered again by the same pid still reads as moved. A busy worker
+beating repeatedly does not touch the word, so observers never retry
+due to beats alone, and a register in progress reads as vacant.
 
 ---
 
@@ -215,9 +219,8 @@ Bench harness: `crates/subetha-cxc/benches/heartbeat.rs`. Captured
   read, not written, by beaters).
 - **Concurrent register**: under high registration pressure, the
   CAS-based register scales while mutex serializes.
-- **SeqLock retry under churn**: a slot undergoing rapid
-  register/unregister cycles forces observers to retry. This
-  workload measures the no-churn fast path.
+- **Retry under churn**: a slot vacated during a snapshot makes that
+  snapshot read again. This workload measures the no-churn fast path.
 
 ---
 
@@ -244,7 +247,7 @@ loop {
 t.unregister(slot);   // before clean exit
 ```
 
-### Observer reads any slot via SeqLock snapshot
+### Observer reads any slot through a snapshot
 
 ```rust
 use subetha_cxc::HeartbeatTable;
@@ -307,12 +310,15 @@ so the barrier releases without it.
 - **`register` is O(capacity)**: at very large capacity the
   scan grows linearly. Practical pool sizes are well below the
   point where this matters.
-- **SeqLock retry can starve a reader**: pathological
-  high-frequency register/unregister churn forces observers to
-  retry. Slot churn should be rare relative to beats.
-- **No automatic compaction**: dead workers leave their PID
-  in the slot. The next worker reusing the slot must call
-  `register` again to overwrite via CAS.
+- **A snapshot retries under churn**: a slot vacated while a
+  snapshot reads it makes that snapshot read again. Slot churn should
+  be rare relative to beats.
+- **A published slot is not reclaimed**: a worker that dies registered
+  leaves its pid in the slot. `register` takes a vacant slot or a
+  registration left unpublished by a process now gone, not a published
+  one, and the watchdog clears the slot's in-flight bits but not its
+  registration, so a process that replaces the dead one calls
+  `unregister` on the slot.
 - **Cross-process backed by MMF.**
 
 ---
@@ -320,15 +326,14 @@ so the barrier releases without it.
 ## Common pitfalls
 
 - **Forgetting to `unregister` before process exit.** The slot
-  remains marked alive with the dead PID; the watchdog
-  eventually reclaims it via grace-window expiration, but cleaner
-  is `unregister` on shutdown.
+  stays held by the dead pid, and enough of them fill the table.
 
 - **Calling `beat` with a stale slot index.** `unregister`
-  zeroes the slot's pid but the index is still valid. Beating
-  a vacant slot writes to the slot's `last_seen_epoch` but the
-  slot has `pid == 0` so the watchdog ignores it. Harmless but
-  wasteful.
+  vacates the slot but the index is still valid. Beating a vacant
+  slot writes to the slot's `last_seen_epoch`, and a vacant slot has
+  no snapshot, so the watchdog ignores it. Harmless but wasteful; if
+  another process has registered there, it reads as that process's
+  beat.
 
 - **Mixing two HeartbeatTables in the same process.** Each
   process has its own slot in each table; do not assume a
@@ -339,17 +344,17 @@ so the barrier releases without it.
   global epoch counter, ticked by the watchdog. Wall-clock
   observability requires a separate clock primitive.
 
-- **Wrapping in a Mutex.** Pointless; the SeqLock + CAS +
-  atomic-store protocol is already concurrency-safe.
+- **Wrapping in a Mutex.** Pointless; the CAS and atomic-store
+  protocol is already concurrency-safe.
 
 ---
 
 ## References
 
-- Source: `crates/subetha-cxc/src/heartbeat.rs` (376 lines, 6 unit
-  tests covering register, table-full, beat advancing
-  last_seen_epoch, unregister reuse, in-flight bitmap mark+clear,
-  and SeqLock snapshot consistency). Also exposes `capacity()`,
+- Source: `crates/subetha-cxc/src/heartbeat.rs` (unit tests covering
+  register, table-full, beat advancing last_seen_epoch, unregister
+  reuse, in-flight bitmap mark+clear, and snapshot consistency). Also
+  exposes `capacity()`,
   `header() -> &HeartbeatHeader`, the `heartbeat_file_size(capacity)`
   const fn, and `HeartbeatError` (`LayoutMismatch` / `TableFull` /
   `IoError`). The `role` field (0 = worker, 1 = coordinator) is
@@ -367,6 +372,3 @@ so the barrier releases without it.
 - Consumer: [Shared Leader Election](../ownership-types/shared-leader-election/) -
   scans heartbeat slots to find the lowest-live-PID for
   leadership claims.
-- Underlying primitive:
-  [Shared Atomic](../atomics/shared-atomic/) - the atomic-counter
-  building block the global_epoch field uses.

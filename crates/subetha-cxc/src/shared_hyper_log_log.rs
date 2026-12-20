@@ -54,15 +54,38 @@ const _: () = {
     assert!(size_of::<HLLHeader>() == 64);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum HLLError {
     InvalidPrecision,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for HLLError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPrecision => {
+                write!(f, "the precision must be {MIN_PRECISION} to {MAX_PRECISION}")
+            }
+            Self::LayoutMismatch(m) => write!(f, "a counter of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HLLError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::InvalidPrecision | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for HLLError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -103,7 +126,7 @@ pub fn hll_file_size(precision: u8) -> usize {
 }
 
 pub struct SharedHyperLogLog {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     precision: u8,
     m: u32,
@@ -138,7 +161,8 @@ impl SharedHyperLogLog {
             path.as_ref(),
             hll_file_size(precision),
             |ptr| unsafe { Self::init_region(ptr, precision) },
-            |ptr| unsafe { (*(ptr as *const HLLHeader)).magic == HLL_MAGIC },
+            |ptr| unsafe { (*(ptr as *const HLLHeader)).magic },
+            HLL_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, HLLError::LayoutMismatch))?;
         Self::from_region(file, mmap, precision)
@@ -164,12 +188,14 @@ impl SharedHyperLogLog {
     /// precision.
     fn from_region(file: File, mmap: MmapMut, precision: u8) -> Result<Self, HLLError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const HLLHeader) };
-        if hdr.magic != HLL_MAGIC || hdr.precision != precision as u32 {
-            return Err(HLLError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, HLL_MAGIC),
+            ("precision", u64::from(hdr.precision), u64::from(precision)),
+        ])
+        .map_err(HLLError::LayoutMismatch)?;
         let m = hdr.m;
         Ok(Self {
-            _file: file, mmap, precision, m,
+            _file: crate::region_file::MappedFile::kept(file), mmap, precision, m,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -180,8 +206,13 @@ impl SharedHyperLogLog {
     ) -> Result<Self, HLLError> {
         let total = hll_file_size(expected_precision);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(HLLError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(HLLError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_precision)
@@ -286,7 +317,7 @@ mod tests {
         assert_eq!(h2.estimate(), 1, "attach zeroed live registers");
         assert!(matches!(
             SharedHyperLogLog::create(&p, 10),
-            Err(HLLError::LayoutMismatch),
+            Err(HLLError::LayoutMismatch(crate::layout::Mismatch { field: "precision", found: 12, wanted: 10 })),
         ));
 
         h2.reset();
@@ -307,14 +338,14 @@ mod tests {
     #[test]
     fn invalid_precision_rejected() {
         let p = tmp("invalid");
-        assert_eq!(
+        assert!(matches!(
             SharedHyperLogLog::create(&p, 3).err(),
             Some(HLLError::InvalidPrecision)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             SharedHyperLogLog::create(&p, 17).err(),
             Some(HLLError::InvalidPrecision)
-        );
+        ));
     }
 
     #[test]
@@ -398,7 +429,15 @@ mod tests {
         let _w = SharedHyperLogLog::create(&p, 10).unwrap();
         assert!(matches!(
             SharedHyperLogLog::open(&p, 12),
-            Err(HLLError::LayoutMismatch)
+            Err(HLLError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new(
+                "length",
+                hll_file_size(10) as u64,
+                hll_file_size(12) as u64,
+            )
+        ));
+        assert!(matches!(
+            SharedHyperLogLog::open(&p, 8),
+            Err(HLLError::LayoutMismatch(crate::layout::Mismatch { field: "precision", found: 10, wanted: 8 }))
         ));
     }
 

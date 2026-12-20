@@ -19,30 +19,33 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::{
-    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, RingShape, UnlinkReport,
+    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, RingItem, RingShape, UnlinkReport,
+    PLAIN_ITEM_BYTES,
 };
+use subetha_cxc::blocking_adaptive_ring::BlockingAdaptiveRing;
+use subetha_cxc::peer_directory::{CONSUMER_SLOT_CEILING, PRODUCER_SLOT_CEILING};
 use subetha_cxc::ring_holders::LastHolder;
 use subetha_cxc::cross_process_waker::{
-    waker_region_size, CrossProcessWaker, WakerError, MAX_WAITERS_DEFAULT,
+    waker_region_size, CrossProcessWaker, MAX_WAITERS_DEFAULT,
 };
 use subetha_cxc::frame_ring::{FrameClass, LayoutHint};
 use subetha_cxc::ordering::{OrderingMode, StampKind};
+use subetha_cxc::layout::Mismatch;
 use subetha_cxc::ring_contract::{OrderingContract, RingContract};
 use subetha_cxc::shm_file::{ContainerSid, ShmFile, ShmNamespace};
 
 use crate::batch::{run_pop_many, run_push_many};
 
 use crate::error::{
-    adaptive_code, fail, last_holder_code, ring_code, waker_code, SUBETHA_E_BUFFER_TOO_SMALL,
-    SUBETHA_E_DESTROYED,
-    SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_INVALID_UTF8, SUBETHA_E_RING_IO,
-    SUBETHA_E_RING_PAYLOAD_TOO_LARGE, SUBETHA_E_RING_WAKER_FULL, SUBETHA_E_TIMEOUT, SUBETHA_OK,
+    adaptive_code, blocking_code, fail, last_holder_code, ring_code, waker_code, SUBETHA_E_BUFFER_TOO_SMALL,
+    SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_INVALID_UTF8, SUBETHA_E_NOT_A_FRAME, SUBETHA_E_RING_IO,
+    SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+    SUBETHA_E_RING_WAKER_LAYOUT, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object};
 use crate::runtime::{
@@ -52,10 +55,14 @@ use crate::runtime::{
 /// Bytes one slot holds. A pop buffer must be at least this large.
 pub const SUBETHA_RING_SLOT_BYTES: usize = 64;
 /// The largest payload every shape accepts. A push between this and
-/// `SUBETHA_RING_SLOT_BYTES` succeeds only while the ring is in its
-/// single-producer single-consumer shape, and is otherwise refused with
-/// `SUBETHA_E_RING_PAYLOAD_TOO_LARGE`.
+/// `SUBETHA_RING_PLAIN_ITEM_BYTES` succeeds while the ring is in a shape
+/// built of single-producer cores (SPSC, MPSC, MPMC), and is refused in the
+/// Vyukov shape with `SUBETHA_E_RING_PAYLOAD_TOO_LARGE`.
 pub const SUBETHA_RING_PAYLOAD_MAX: usize = 56;
+/// The largest plain item a shape built of single-producer cores accepts:
+/// every byte of the slot but its last, which holds the item's kind.
+pub const SUBETHA_RING_PLAIN_ITEM_BYTES: usize = 63;
+const _: () = assert!(SUBETHA_RING_PLAIN_ITEM_BYTES == PLAIN_ITEM_BYTES);
 
 /// Ring shape: one producer, one consumer.
 pub const SUBETHA_RING_SHAPE_SPSC: u32 = 0;
@@ -111,6 +118,15 @@ pub const SUBETHA_FRAME_INLINE: u32 = 0;
 /// The frame's bytes live in the payload region; the slot carried the offset.
 pub const SUBETHA_FRAME_OFFSET: u32 = 1;
 
+/// `subetha_ring_recv_any` took a plain item, pushed with
+/// `subetha_ring_try_push` or a form of it.
+pub const SUBETHA_RING_ITEM_PLAIN: u32 = 0;
+/// `subetha_ring_recv_any` took a frame that rode inside the slot.
+pub const SUBETHA_RING_ITEM_FRAME_INLINE: u32 = 1;
+/// `subetha_ring_recv_any` took a frame whose bytes lived in the payload
+/// region.
+pub const SUBETHA_RING_ITEM_FRAME_OFFSET: u32 = 2;
+
 /// Inline when the frame fits the budget, else the region.
 pub const SUBETHA_LAYOUT_AUTO: u32 = 0;
 /// Inline only; a frame past the budget is refused.
@@ -137,7 +153,7 @@ pub const SUBETHA_STAMPS_MONOTONIC: u32 = 4;
 /// the inversion counter.
 pub const SUBETHA_ORDERING_UNORDERED: u32 = 0;
 /// Ordering mode: a k-way merge by stamp over the ring heads, global FIFO
-/// within the stamp source's skew window, under a single drainer.
+/// within the stamp source's skew window; any consumer may pop.
 pub const SUBETHA_ORDERING_MERGE_BY_STAMP: u32 = 1;
 /// Ordering mode: the merge plus the per-producer watermark gate, exact
 /// global FIFO at the cost of waiting on the slowest producer.
@@ -342,24 +358,37 @@ pub struct subetha_unlink_report {
     pub failed: u64,
 }
 
-/// The target every parked waiter registers and every wake reaches: any
-/// item counts, so the sequence has no meaning here beyond zero.
-const WAKE_ANY: u64 = 0;
-
 pub(crate) struct RingObject {
     pub(crate) ring: Arc<AdaptiveRing>,
-    pub(crate) consumer_waker: Arc<CrossProcessWaker>,
-    pub(crate) producer_waker: Arc<CrossProcessWaker>,
-    sidecar: Mutex<Option<AdaptiveRingSidecar>>,
+    /// The ring with its two wakers and its notify record: every push and
+    /// pop goes through it, an ordered receiver's included, so a waiter on
+    /// any surface wakes on any surface's push or pop.
+    pub(crate) blocking: Arc<BlockingAdaptiveRing>,
+    sidecar: Claim<Option<AdaptiveRingSidecar>>,
     mode: u32,
-    closing: AtomicBool,
-    waker_full: AtomicU64,
-    /// Frames taken from the ring for a consumer whose buffer had no room,
+    /// Items taken from the ring for a consumer whose buffer had no room,
     /// kept by consumer id until a call with room.
-    held: Mutex<HashMap<u32, Vec<u8>>>,
-    /// The pollable notifiers attached to this ring by any process; every
-    /// push signals them.
-    pub(crate) notifiers: subetha_cxc::cross_process_notifier::NotifierSet,
+    held: Claim<HashMap<u32, Held>>,
+}
+
+/// An item taken from the ring and not yet delivered.
+struct Held {
+    /// One of the `SUBETHA_RING_ITEM_` constants.
+    kind: u32,
+    bytes: Vec<u8>,
+}
+
+impl RingObject {
+    /// The ring as the sidecar observes it. An ordered receiver built on
+    /// this ring records into the same observations.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &*self.ring
+    }
+}
+
+/// What is left of `deadline`, for a wait that takes a timeout.
+fn remaining(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(Instant::now()))
 }
 
 /// `last_holder`: the backings outlive the last handle that held them,
@@ -444,6 +473,7 @@ fn ring_wakers(locale: &Locale<'_>, max_waiters: u32) -> Result<(CrossProcessWak
 /// The named shared-memory region an object's backing lives in: created
 /// with `sddl` as its security descriptor by the object's creator, or
 /// opened, which finds the creator's region or fails and never makes one.
+/// A region shorter than `size` is the layout-mismatch code.
 pub(crate) fn shm_region(
     name: &str,
     size: usize,
@@ -456,7 +486,13 @@ pub(crate) fn shm_region(
     } else {
         ShmFile::open_named_secured(name, size, namespace, sddl)
     };
-    region.map_err(|e| fail(SUBETHA_E_RING_IO, format!("shared-memory region {name}: {e}")))
+    region.map_err(|e| {
+        let code = match Mismatch::carried_by(&e) {
+            Some(_) => SUBETHA_E_RING_LAYOUT_MISMATCH,
+            None => SUBETHA_E_RING_IO,
+        };
+        fail(code, format!("shared-memory region {name}: {e}"))
+    })
 }
 
 fn file_waker(prefix: &Path, suffix: &str, capacity: usize) -> Result<CrossProcessWaker, i32> {
@@ -468,7 +504,7 @@ fn file_waker(prefix: &Path, suffix: &str, capacity: usize) -> Result<CrossProce
 /// A waker in the region `{name}{suffix}`, created or opened. With
 /// `keep_name` a created region's name outlives this handle, for an
 /// object whose names go together rather than with the handle that made
-/// them.
+/// them. A region shorter than the waker needs is the waker-layout code.
 fn shm_waker(
     name: &str,
     suffix: &str,
@@ -485,7 +521,13 @@ fn shm_waker(
     } else {
         ShmFile::open_named_secured(&region_name, size, namespace, sddl)
     }
-    .map_err(|e| fail(SUBETHA_E_RING_IO, format!("waker region {region_name}: {e}")))?;
+    .map_err(|e| {
+        let code = match Mismatch::carried_by(&e) {
+            Some(_) => SUBETHA_E_RING_WAKER_LAYOUT,
+            None => SUBETHA_E_RING_IO,
+        };
+        fail(code, format!("waker region {region_name}: {e}"))
+    })?;
     if keep_name {
         region.keep_name();
     }
@@ -629,6 +671,7 @@ impl RingObject {
         let (consumer_waker, producer_waker) = ring_wakers(&locale, options.max_waiters)?;
         let notifiers = notifiers_for(&locale)?;
         let ring = Arc::new(ring);
+        let blocking = Arc::new(BlockingAdaptiveRing::from_parts(Arc::clone(&ring), consumer_waker, producer_waker, notifiers));
         let sidecar = if mode == SUBETHA_MODE_MANAGED {
             let scan = if options.scan_interval_us == 0 {
                 SUBETHA_SCAN_INTERVAL_DEFAULT_US
@@ -645,14 +688,10 @@ impl RingObject {
         };
         Ok(Self {
             ring,
-            consumer_waker: Arc::new(consumer_waker),
-            producer_waker: Arc::new(producer_waker),
-            sidecar: Mutex::new(sidecar),
+            blocking,
+            sidecar: Claim::new(sidecar),
             mode,
-            closing: AtomicBool::new(false),
-            waker_full: AtomicU64::new(0),
-            held: Mutex::new(HashMap::new()),
-            notifiers,
+            held: Claim::new(HashMap::new()),
         })
     }
 
@@ -671,178 +710,134 @@ impl RingObject {
     /// Wake every parked waiter so a destroy can proceed; each returns
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
-        self.closing.store(true, Ordering::Release);
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.close();
     }
 
     fn try_push(&self, producer_id: usize, payload: &[u8]) -> i32 {
-        match self.ring.try_send(producer_id, payload) {
-            Ok(()) => {
-                self.consumer_waker.wake_one_up_to(WAKE_ANY);
-                self.notifiers.signal();
-                SUBETHA_OK
-            }
+        match self.blocking.try_send(producer_id, payload) {
+            Ok(()) => SUBETHA_OK,
             Err(e) => ring_code(e),
         }
     }
 
     fn try_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, i32> {
-        match self.ring.try_recv(consumer_id, out) {
-            Ok(n) => {
-                self.producer_waker.wake_one_up_to(WAKE_ANY);
-                Ok(n)
-            }
-            Err(e) => Err(ring_code(e)),
-        }
-    }
-
-    /// Park on `waker` until a wake or the deadline. `Ok(true)` means woken,
-    /// `Ok(false)` means the item was already there on the re-check.
-    fn park(&self, waker: &CrossProcessWaker, deadline: Option<Instant>, ready: impl Fn() -> bool) -> Result<bool, i32> {
-        let token = match waker.try_park(WAKE_ANY) {
-            Ok(t) => t,
-            Err(WakerError::Full) => {
-                self.waker_full.fetch_add(1, Ordering::AcqRel);
-                return Err(fail(SUBETHA_E_RING_WAKER_FULL, "every waiter slot is parked"));
-            }
-            Err(e) => return Err(waker_code(e)),
-        };
-        // A wake that landed between the failed try and the park is caught
-        // here; the slot goes back without entering the kernel.
-        if ready() {
-            waker.release(token);
-            return Ok(false);
-        }
-        if self.closing.load(Ordering::Acquire) {
-            waker.release(token);
-            return Err(fail(SUBETHA_E_DESTROYED, "the ring is being destroyed"));
-        }
-        let remaining = match deadline {
-            None => None,
-            Some(d) => match d.checked_duration_since(Instant::now()) {
-                Some(r) if !r.is_zero() => Some(r),
-                _ => {
-                    waker.release(token);
-                    return Err(fail(SUBETHA_E_TIMEOUT, "the timeout elapsed"));
-                }
-            },
-        };
-        match waker.wait(token, remaining) {
-            Ok(()) => Ok(true),
-            Err(WakerError::Timeout) => Err(fail(SUBETHA_E_TIMEOUT, "the timeout elapsed")),
-            Err(e) => Err(waker_code(e)),
-        }
+        self.blocking.try_recv(consumer_id, out).map_err(ring_code)
     }
 
     fn pop_wait(&self, consumer_id: usize, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        loop {
-            match self.try_pop(consumer_id, out) {
-                Ok(n) => return Ok(n),
-                Err(code) if code == crate::error::SUBETHA_E_RING_EMPTY => {}
-                Err(code) => return Err(code),
-            }
-            if self.closing.load(Ordering::Acquire) {
-                return Err(fail(SUBETHA_E_DESTROYED, "the ring is being destroyed"));
-            }
-            self.park(&self.consumer_waker, deadline, || !self.ring.is_empty())?;
-        }
+        self.blocking.recv_blocking(consumer_id, out, remaining(deadline)).map_err(blocking_code)
     }
 
     fn push_wait(&self, producer_id: usize, payload: &[u8], deadline: Option<Instant>) -> i32 {
-        loop {
-            match self.try_push(producer_id, payload) {
-                SUBETHA_OK => return SUBETHA_OK,
-                code if code == crate::error::SUBETHA_E_RING_FULL => {}
-                code => return code,
-            }
-            if self.closing.load(Ordering::Acquire) {
-                return fail(SUBETHA_E_DESTROYED, "the ring is being destroyed");
-            }
-            let room = || self.ring.approx_len() < self.ring.total_slot_capacity();
-            if let Err(code) = self.park(&self.producer_waker, deadline, room) {
-                return code;
-            }
+        match self.blocking.send_blocking(producer_id, payload, remaining(deadline)) {
+            Ok(()) => SUBETHA_OK,
+            Err(e) => blocking_code(e),
         }
     }
 
     fn send_frame(&self, producer_id: usize, payload: &[u8], hint: LayoutHint) -> Result<u32, i32> {
-        match self.ring.send_frame_as(producer_id, payload, hint) {
-            Ok(class) => {
-                self.consumer_waker.wake_one_up_to(WAKE_ANY);
-                self.notifiers.signal();
-                Ok(match class {
-                    FrameClass::Inline => SUBETHA_FRAME_INLINE,
-                    FrameClass::Offset => SUBETHA_FRAME_OFFSET,
-                })
-            }
-            Err(e) => Err(ring_code(e)),
-        }
+        self.blocking.send_frame_as(producer_id, payload, hint).map(frame_constant).map_err(ring_code)
     }
 
-    /// Take the next frame for `consumer_id` into `out`. A frame held from an
-    /// earlier call that had no room comes first. A frame larger than `out`
-    /// is kept for this consumer and reported as `SUBETHA_E_BUFFER_TOO_SMALL`
-    /// with its size in `Err`'s companion, so nothing is lost.
+    /// Take the next frame for `consumer_id` into `out`. An item held from
+    /// an earlier call that had no room comes first: a held frame is
+    /// delivered, a held plain item stays held and the call returns
+    /// `SUBETHA_E_NOT_A_FRAME`. A frame larger than `out` is kept for this
+    /// consumer and reported as `SUBETHA_E_BUFFER_TOO_SMALL` with its size
+    /// in `Err`'s companion, so nothing is lost.
     fn recv_frame(&self, consumer_id: u32, out: &mut [u8]) -> Result<usize, (i32, usize)> {
-        let held = self.held.lock().remove(&consumer_id);
-        let frame = match held {
-            Some(frame) => frame,
-            None => {
-                let mut frame = Vec::new();
-                match self.ring.recv_frame(consumer_id as usize, &mut frame) {
-                    Ok(_) => {
-                        self.producer_waker.wake_one_up_to(WAKE_ANY);
-                        frame
-                    }
-                    Err(e) => return Err((ring_code(e), 0)),
-                }
+        let item = self
+            .held_or(consumer_id, true, |bytes| {
+                self.blocking
+                    .recv_frame(consumer_id as usize, bytes)
+                    .map(|class| item_constant(RingItem::Frame(class)))
+                    .map_err(ring_code)
+            })
+            .map_err(|code| (code, 0))?;
+        self.deliver(consumer_id, item, out)
+    }
+
+    fn recv_frame_wait(&self, consumer_id: u32, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, (i32, usize)> {
+        let item = self
+            .held_or(consumer_id, true, |bytes| {
+                self.blocking
+                    .recv_frame_blocking(consumer_id as usize, bytes, remaining(deadline))
+                    .map(|class| item_constant(RingItem::Frame(class)))
+                    .map_err(blocking_code)
+            })
+            .map_err(|code| (code, 0))?;
+        self.deliver(consumer_id, item, out)
+    }
+
+    /// The next item for `consumer_id`, a plain item or a frame, with its
+    /// kind. An item held from an earlier call that had no room comes first.
+    fn recv_any(&self, consumer_id: u32) -> Result<Held, i32> {
+        self.held_or(consumer_id, false, |bytes| {
+            self.blocking.recv_any(consumer_id as usize, bytes).map(item_constant).map_err(ring_code)
+        })
+    }
+
+    fn recv_any_wait(&self, consumer_id: u32, deadline: Option<Instant>) -> Result<Held, i32> {
+        self.held_or(consumer_id, false, |bytes| {
+            self.blocking
+                .recv_any_blocking(consumer_id as usize, bytes, remaining(deadline))
+                .map(item_constant)
+                .map_err(blocking_code)
+        })
+    }
+
+    /// The item held for `consumer_id`, else the one `take` brings off the
+    /// ring into its bytes, returning its kind. With `frames_only`, a held
+    /// plain item stays held and the call returns `SUBETHA_E_NOT_A_FRAME`.
+    /// `take` runs with the held map released, so a wait in it holds up no
+    /// other consumer.
+    fn held_or(
+        &self,
+        consumer_id: u32,
+        frames_only: bool,
+        take: impl FnOnce(&mut Vec<u8>) -> Result<u32, i32>,
+    ) -> Result<Held, i32> {
+        let mut held = self.held.claim();
+        if let Some(item) = held.remove(&consumer_id) {
+            if frames_only && item.kind == SUBETHA_RING_ITEM_PLAIN {
+                held.insert(consumer_id, item);
+                return Err(fail(
+                    SUBETHA_E_NOT_A_FRAME,
+                    format!("consumer {consumer_id} holds a plain item from a call that had no room; subetha_ring_recv_any takes it"),
+                ));
             }
-        };
-        if frame.len() > out.len() {
-            let needed = frame.len();
-            self.held.lock().insert(consumer_id, frame);
+            return Ok(item);
+        }
+        drop(held);
+        let mut bytes = Vec::new();
+        let kind = take(&mut bytes)?;
+        Ok(Held { kind, bytes })
+    }
+
+    /// Copy `item` into `out`, or keep it for `consumer_id` when `out` has
+    /// no room for it.
+    fn deliver(&self, consumer_id: u32, item: Held, out: &mut [u8]) -> Result<usize, (i32, usize)> {
+        let needed = item.bytes.len();
+        if needed > out.len() {
+            let what = if item.kind == SUBETHA_RING_ITEM_PLAIN { "plain item" } else { "frame" };
+            self.held.claim().insert(consumer_id, item);
             return Err((
                 fail(
                     SUBETHA_E_BUFFER_TOO_SMALL,
-                    format!("the frame is {needed} bytes; it is held for consumer {consumer_id} until a call with room"),
+                    format!("the {what} is {needed} bytes; it is held for consumer {consumer_id} until a call with room"),
                 ),
                 needed,
             ));
         }
-        out[..frame.len()].copy_from_slice(&frame);
-        Ok(frame.len())
-    }
-
-    fn recv_frame_wait(&self, consumer_id: u32, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, (i32, usize)> {
-        loop {
-            match self.recv_frame(consumer_id, out) {
-                Ok(n) => return Ok(n),
-                Err((code, _)) if code == crate::error::SUBETHA_E_RING_EMPTY => {}
-                Err(e) => return Err(e),
-            }
-            if self.closing.load(Ordering::Acquire) {
-                return Err((fail(SUBETHA_E_DESTROYED, "the ring is being destroyed"), 0));
-            }
-            if let Err(code) = self.park(&self.consumer_waker, deadline, || !self.ring.is_empty()) {
-                return Err((code, 0));
-            }
-        }
+        out[..needed].copy_from_slice(&item.bytes);
+        Ok(needed)
     }
 
     fn send_frame_wait(&self, producer_id: usize, payload: &[u8], hint: LayoutHint, deadline: Option<Instant>) -> Result<u32, i32> {
-        loop {
-            match self.send_frame(producer_id, payload, hint) {
-                Ok(class) => return Ok(class),
-                Err(code) if code == crate::error::SUBETHA_E_RING_FULL => {}
-                Err(code) => return Err(code),
-            }
-            if self.closing.load(Ordering::Acquire) {
-                return Err(fail(SUBETHA_E_DESTROYED, "the ring is being destroyed"));
-            }
-            let room = || self.ring.approx_len() < self.ring.total_slot_capacity();
-            self.park(&self.producer_waker, deadline, room)?;
-        }
+        self.blocking
+            .send_frame_blocking(producer_id, payload, hint, remaining(deadline))
+            .map(frame_constant)
+            .map_err(blocking_code)
     }
 
     fn stats(&self) -> subetha_ring_stats {
@@ -852,7 +847,7 @@ impl RingObject {
             RingShape::Mpmc => SUBETHA_RING_SHAPE_MPMC,
             RingShape::Vyukov => SUBETHA_RING_SHAPE_VYUKOV,
         };
-        let sidecar_morphs = self.sidecar.lock().as_ref().map_or(0, |s| s.morphs_triggered());
+        let sidecar_morphs = self.sidecar.claim().as_ref().map_or(0, |s| s.morphs_triggered());
         let stamps = self
             .ring
             .ordering_region()
@@ -872,7 +867,7 @@ impl RingObject {
             approx_len: self.ring.approx_len() as u64,
             morph_refusals: self.ring.morph_refusals(),
             mode_refusals: self.ring.mode_refusals(),
-            waker_full: self.waker_full.load(Ordering::Acquire),
+            waker_full: self.blocking.waiters_full(),
             sidecar_morphs,
             inversions: self.ring.inversions(),
             stamps,
@@ -881,27 +876,29 @@ impl RingObject {
     }
 
     fn try_pop_stamped(&self, consumer_id: usize, out: &mut [u8]) -> Result<(usize, u64), i32> {
-        match self.ring.try_recv_with_stamp(consumer_id, out) {
-            Ok(taken) => {
-                self.producer_waker.wake_one_up_to(WAKE_ANY);
-                Ok(taken)
-            }
-            Err(e) => Err(ring_code(e)),
-        }
+        self.blocking.try_recv_with_stamp(consumer_id, out).map_err(ring_code)
     }
 
     fn pop_wait_stamped(&self, consumer_id: usize, out: &mut [u8], deadline: Option<Instant>) -> Result<(usize, u64), i32> {
-        loop {
-            match self.try_pop_stamped(consumer_id, out) {
-                Ok(taken) => return Ok(taken),
-                Err(code) if code == crate::error::SUBETHA_E_RING_EMPTY => {}
-                Err(code) => return Err(code),
-            }
-            if self.closing.load(Ordering::Acquire) {
-                return Err(fail(SUBETHA_E_DESTROYED, "the ring is being destroyed"));
-            }
-            self.park(&self.consumer_waker, deadline, || !self.ring.is_empty())?;
-        }
+        self.blocking
+            .recv_blocking_with_stamp(consumer_id, out, remaining(deadline))
+            .map_err(blocking_code)
+    }
+}
+
+/// The `SUBETHA_FRAME_` constant naming where a frame's bytes went.
+fn frame_constant(class: FrameClass) -> u32 {
+    match class {
+        FrameClass::Inline => SUBETHA_FRAME_INLINE,
+        FrameClass::Offset => SUBETHA_FRAME_OFFSET,
+    }
+}
+
+fn item_constant(item: RingItem) -> u32 {
+    match item {
+        RingItem::Plain => SUBETHA_RING_ITEM_PLAIN,
+        RingItem::Frame(FrameClass::Inline) => SUBETHA_RING_ITEM_FRAME_INLINE,
+        RingItem::Frame(FrameClass::Offset) => SUBETHA_RING_ITEM_FRAME_OFFSET,
     }
 }
 
@@ -910,11 +907,12 @@ impl Drop for RingObject {
         // The sidecar's own Drop joins its thread and reports a panic on
         // stderr; taking it here makes that order explicit before the ring
         // it scans goes away.
-        drop(self.sidecar.lock().take());
+        drop(self.sidecar.claim().take());
     }
 }
 
-/// Read a NUL-terminated UTF-8 argument.
+/// Read a NUL-terminated UTF-8 argument. An argument named `dir` or
+/// ending in `path` is recorded, so the call's failure names it.
 ///
 /// # Safety
 /// `s` is null or a NUL-terminated string.
@@ -924,7 +922,11 @@ pub(crate) unsafe fn text<'a>(s: *const c_char, what: &str) -> Result<&'a str, i
     }
     // SAFETY: the caller guarantees a NUL-terminated string.
     let c = unsafe { CStr::from_ptr(s) };
-    c.to_str().map_err(|e| fail(SUBETHA_E_INVALID_UTF8, format!("{what} is not UTF-8: {e}")))
+    let s = c.to_str().map_err(|e| fail(SUBETHA_E_INVALID_UTF8, format!("{what} is not UTF-8: {e}")))?;
+    if what == "dir" || what.ends_with("path") {
+        crate::error::opened(s);
+    }
+    Ok(s)
 }
 
 /// A ring capacity: a power of two of at least 2.
@@ -1288,7 +1290,8 @@ pub unsafe extern "C" fn subetha_ring_create_shm(
 
 /// Attach to a ring another process created in named shared memory. The
 /// attach makes nothing: a ring that is not there, including one created
-/// under another namespace, fails with `SUBETHA_E_RING_IO`.
+/// under another namespace, fails with `SUBETHA_E_RING_IO`, and one created
+/// with another capacity with `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -1382,25 +1385,37 @@ pub unsafe extern "C" fn subetha_ring_register_consumer(handle: subetha_handle, 
 }
 
 /// Give a producer id back. The ring re-morphs to the live peer counts.
+/// An id no ring can issue is `SUBETHA_E_INVALID_ARGUMENT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_ring_unregister_producer(handle: subetha_handle, producer_id: u32) -> i32 {
     with_ring(handle, |r| {
+        if producer_id as usize >= PRODUCER_SLOT_CEILING {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, format!("producer {producer_id} is out of range"));
+        }
         r.ring.unregister_producer(producer_id as usize);
         SUBETHA_OK
     })
 }
 
-/// Give a consumer id back. The ring re-morphs to the live peer counts.
+/// Give a consumer id back. The ring re-morphs to the live peer counts,
+/// and the rings the consumer owned pass to the consumers that remain,
+/// which wake if they are waiting. An id no ring can issue is
+/// `SUBETHA_E_INVALID_ARGUMENT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_ring_unregister_consumer(handle: subetha_handle, consumer_id: u32) -> i32 {
     with_ring(handle, |r| {
+        if consumer_id as usize >= CONSUMER_SLOT_CEILING {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, format!("consumer {consumer_id} is out of range"));
+        }
         r.ring.unregister_consumer(consumer_id as usize);
         SUBETHA_OK
     })
 }
 
 /// Push `len` bytes from `data` without waiting. `SUBETHA_E_RING_FULL` when
-/// there is no room; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` above the slot.
+/// there is no room; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` above
+/// `SUBETHA_RING_PLAIN_ITEM_BYTES`, or above `SUBETHA_RING_PAYLOAD_MAX` in
+/// the Vyukov shape or on a ring built with stamps.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes.
@@ -1415,8 +1430,11 @@ pub unsafe extern "C" fn subetha_ring_try_push(
         if data.is_null() && len != 0 {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "data is null with a non-zero len");
         }
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         // SAFETY: the caller guarantees `len` readable bytes at `data`.
         let payload: &[u8] = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(data, len) } };
@@ -1482,8 +1500,11 @@ pub unsafe extern "C" fn subetha_ring_try_push_many(
     out_done: *mut usize,
 ) -> i32 {
     with_ring(handle, |r| {
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         // SAFETY: the caller guarantees the array and the count word.
         unsafe { run_push_many(items, stride, len, count, out_done, |payload| r.try_push(producer_id as usize, payload)) }
@@ -1542,8 +1563,11 @@ pub unsafe extern "C" fn subetha_ring_push_wait(
         if data.is_null() && len != 0 {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "data is null with a non-zero len");
         }
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         let deadline = match deadline_from(timeout_ms) {
             Ok(d) => d,
@@ -1600,8 +1624,7 @@ pub unsafe extern "C" fn subetha_ring_pop_wait(
 /// Pop on a stamped ring, also yielding the item's stamp into `out_stamp`,
 /// so a consumer can check the order it paid for instead of trusting it.
 /// Otherwise `subetha_ring_try_pop`. `SUBETHA_E_RING_NOT_STAMPED` on a ring
-/// built without stamps; under a merge mode `SUBETHA_E_RING_NOT_DRAINER`
-/// while another consumer holds the drainer lease.
+/// built without stamps.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
@@ -1716,8 +1739,8 @@ pub extern "C" fn subetha_ring_refresh_watermark(handle: subetha_handle, produce
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_ring_wake_all(handle: subetha_handle) -> i32 {
     with_ring(handle, |r| {
-        r.consumer_waker.wake_all();
-        r.producer_waker.wake_all();
+        r.blocking.consumer_waker().wake_all();
+        r.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -1793,7 +1816,7 @@ pub unsafe extern "C" fn subetha_ring_notifier(ring: subetha_handle, out: *mut s
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
         }
-        match r.notifiers.attach() {
+        match r.blocking.notifiers().attach() {
             Ok(notifier) => unsafe { issue(Object::Notifier(crate::notifier::NotifierObject::new(notifier)), out) },
             Err(e) => crate::error::notify_code(e),
         }
@@ -1898,9 +1921,12 @@ pub unsafe extern "C" fn subetha_ring_send_frame_wait(
 /// carries its own length, unlike a slot. A frame larger than `cap` is not
 /// lost: it is kept for this consumer id, the call returns
 /// `SUBETHA_E_BUFFER_TOO_SMALL` with the size needed in `out_len`, and the
-/// next call for the same consumer with room yields it. Not available on
-/// a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY` when there is
-/// nothing to take.
+/// next call for the same consumer with room yields it. A plain item next
+/// for this consumer, on the ring or held by `subetha_ring_recv_any`, stays
+/// where it is and the call returns `SUBETHA_E_NOT_A_FRAME`; a frame that
+/// fails its checks is taken off and refused with `SUBETHA_E_RING_IO`. Not
+/// available on a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY`
+/// when there is nothing to take.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -1970,6 +1996,127 @@ pub unsafe extern "C" fn subetha_ring_recv_frame_wait(
     })
 }
 
+/// Receive the next item, a plain item or a frame, into `out`: its length
+/// into `out_len` and its kind, one of the `SUBETHA_RING_ITEM_` constants,
+/// into `out_kind`. A plain item's bytes are its slot's payload,
+/// `SUBETHA_RING_PLAIN_ITEM_BYTES` of them in a shape built of
+/// single-producer cores and `SUBETHA_RING_PAYLOAD_MAX` in the Vyukov shape;
+/// a frame's are the bytes it was sent with. An item larger than `cap` is
+/// kept for this consumer id as `subetha_ring_recv_frame` keeps a frame:
+/// the call returns `SUBETHA_E_BUFFER_TOO_SMALL` with the size needed in
+/// `out_len` and the kind in `out_kind`, and the next receive for the same
+/// consumer with room yields it; `subetha_ring_recv_frame` refuses a held
+/// plain item with `SUBETHA_E_NOT_A_FRAME` and keeps it. A frame that fails
+/// its checks is taken off and refused with `SUBETHA_E_RING_IO`. Not
+/// available on a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY`
+/// when there is nothing to take.
+///
+/// # Safety
+/// `out` points to `cap` writable bytes; `out_len` and `out_kind` are valid
+/// pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn subetha_ring_recv_any(
+    handle: subetha_handle,
+    consumer_id: u32,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    out_kind: *mut u32,
+) -> i32 {
+    with_ring(handle, |r| {
+        let buf = match unsafe { any_buffers(out, cap, out_len, out_kind) } {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let taken = r.recv_any(consumer_id);
+        // SAFETY: `any_buffers` checked both pointers non-null.
+        unsafe { hand_over_any(r, consumer_id, taken, buf, out_len, out_kind) }
+    })
+}
+
+/// `subetha_ring_recv_any`, parking until an item arrives or `timeout_ms`
+/// elapses; the waiting contract is `subetha_ring_pop_wait`'s.
+///
+/// # Safety
+/// `out` points to `cap` writable bytes; `out_len` and `out_kind` are valid
+/// pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn subetha_ring_recv_any_wait(
+    handle: subetha_handle,
+    consumer_id: u32,
+    out: *mut u8,
+    cap: usize,
+    out_len: *mut usize,
+    out_kind: *mut u32,
+    timeout_ms: i64,
+) -> i32 {
+    with_ring(handle, |r| {
+        let buf = match unsafe { any_buffers(out, cap, out_len, out_kind) } {
+            Ok(b) => b,
+            Err(code) => return code,
+        };
+        let deadline = match deadline_from(timeout_ms) {
+            Ok(d) => d,
+            Err(code) => return code,
+        };
+        let taken = r.recv_any_wait(consumer_id, deadline);
+        // SAFETY: `any_buffers` checked both pointers non-null.
+        unsafe { hand_over_any(r, consumer_id, taken, buf, out_len, out_kind) }
+    })
+}
+
+/// The output buffer of `subetha_ring_recv_any` and its waiting form, with
+/// `out_len` and `out_kind` checked non-null.
+///
+/// # Safety
+/// `out` points to `cap` writable bytes.
+unsafe fn any_buffers<'a>(out: *mut u8, cap: usize, out_len: *mut usize, out_kind: *mut u32) -> Result<&'a mut [u8], i32> {
+    if out_kind.is_null() {
+        return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "out_kind is null"));
+    }
+    // SAFETY: the caller guarantees `cap` writable bytes at `out`.
+    unsafe { out_buffer(out, cap, out_len, 0) }
+}
+
+/// Give `taken` to the caller of `subetha_ring_recv_any` or its waiting
+/// form. An item's kind lands in `out_kind` whether it is delivered or held
+/// for a call with room; a refusal that took nothing leaves `out_kind`
+/// alone.
+///
+/// # Safety
+/// `out_len` and `out_kind` are valid pointers.
+unsafe fn hand_over_any(
+    r: &RingObject,
+    consumer_id: u32,
+    taken: Result<Held, i32>,
+    out: &mut [u8],
+    out_len: *mut usize,
+    out_kind: *mut u32,
+) -> i32 {
+    let item = match taken {
+        Ok(item) => item,
+        Err(code) => {
+            // SAFETY: the caller guarantees it is writable.
+            unsafe { *out_len = 0 };
+            return code;
+        }
+    };
+    // SAFETY: as above.
+    unsafe { *out_kind = item.kind };
+    match r.deliver(consumer_id, item, out) {
+        Ok(n) => {
+            // SAFETY: as above.
+            unsafe { *out_len = n };
+            SUBETHA_OK
+        }
+        Err((code, needed)) => {
+            // SAFETY: as above.
+            unsafe { *out_len = needed };
+            code
+        }
+    }
+}
+
 /// Remove every name a shared-memory ring under `name` holds, so no later
 /// process attaches to it: the ring's regions, its two wakers, its
 /// notifier record, and on Unix the notifier FIFOs a consumer that died
@@ -2023,6 +2170,7 @@ pub unsafe extern "C" fn subetha_ring_unlink_shm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{SUBETHA_E_DESTROYED, SUBETHA_E_TIMEOUT};
     use subetha_cxc::ordering::STAMPED_PAYLOAD_BYTES;
     use subetha_cxc::shared_ring::PAYLOAD_BYTES;
     use subetha_cxc::spsc_ring::SPSC_PAYLOAD_BYTES;
@@ -2060,17 +2208,58 @@ mod tests {
     }
 
     #[test]
+    fn recv_any_names_each_kind_and_recv_frame_leaves_a_plain_item_where_it_is() {
+        let object = RingObject::anon_for_tests();
+        let cid = object.ring.register_consumer().unwrap() as u32;
+        let pid = object.ring.register_producer().unwrap();
+        let big: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(object.try_push(pid, &[7u8; SUBETHA_RING_PLAIN_ITEM_BYTES]), SUBETHA_OK);
+        assert_eq!(
+            object.try_push(pid, &[7u8; SUBETHA_RING_PLAIN_ITEM_BYTES + 1]),
+            SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+            "the slot's last byte holds the kind"
+        );
+        assert_eq!(object.send_frame(pid, b"small", LayoutHint::Auto).unwrap(), SUBETHA_FRAME_INLINE);
+        assert_eq!(object.send_frame(pid, &big, LayoutHint::Auto).unwrap(), SUBETHA_FRAME_OFFSET);
+
+        let mut room = vec![0u8; 4096];
+        let mut short = [0u8; 16];
+        assert_eq!(object.recv_frame(cid, &mut room).unwrap_err(), (SUBETHA_E_NOT_A_FRAME, 0), "on the ring");
+
+        let plain = object.recv_any(cid).unwrap();
+        assert_eq!(plain.kind, SUBETHA_RING_ITEM_PLAIN);
+        let (code, needed) = object.deliver(cid, plain, &mut short).unwrap_err();
+        assert_eq!((code, needed), (SUBETHA_E_BUFFER_TOO_SMALL, SUBETHA_RING_PLAIN_ITEM_BYTES));
+        assert_eq!(object.recv_frame(cid, &mut room).unwrap_err(), (SUBETHA_E_NOT_A_FRAME, 0), "held");
+        let plain = object.recv_any(cid).unwrap();
+        assert_eq!(plain.kind, SUBETHA_RING_ITEM_PLAIN, "the held item keeps its kind");
+        assert_eq!(object.deliver(cid, plain, &mut room).unwrap(), SUBETHA_RING_PLAIN_ITEM_BYTES);
+        assert_eq!(&room[..SUBETHA_RING_PLAIN_ITEM_BYTES], &[7u8; SUBETHA_RING_PLAIN_ITEM_BYTES][..]);
+
+        let inline = object.recv_any(cid).unwrap();
+        assert_eq!(inline.kind, SUBETHA_RING_ITEM_FRAME_INLINE);
+        assert_eq!(inline.bytes, b"small");
+
+        let offset = object.recv_any(cid).unwrap();
+        assert_eq!(offset.kind, SUBETHA_RING_ITEM_FRAME_OFFSET);
+        assert_eq!(object.deliver(cid, offset, &mut short).unwrap_err(), (SUBETHA_E_BUFFER_TOO_SMALL, big.len()));
+        assert_eq!(object.recv_frame(cid, &mut room).unwrap(), big.len(), "a frame held by recv_any is still a frame");
+        assert_eq!(&room[..big.len()], &big[..]);
+        assert_eq!(object.recv_any(cid).map(|item| item.kind).unwrap_err(), crate::error::SUBETHA_E_RING_EMPTY);
+    }
+
+    #[test]
     fn a_notifier_is_signaled_by_a_push_and_quiet_after_a_drain() {
         let object = RingObject::anon_for_tests();
         let pid = object.ring.register_producer().unwrap();
-        let notifier = object.notifiers.attach().unwrap();
+        let notifier = object.blocking.notifiers().attach().unwrap();
         assert!(!notifier.wait(20), "nothing pushed yet");
         assert_eq!(object.try_push(pid, b"x"), SUBETHA_OK);
         assert!(notifier.wait(1000), "the push signaled the notifier");
         notifier.drain();
         assert!(!notifier.is_signaled());
         drop(notifier);
-        assert_eq!(object.notifiers.attached(), 0);
+        assert_eq!(object.blocking.notifiers().attached(), 0);
         assert_eq!(object.try_push(pid, b"y"), SUBETHA_OK, "a push with nothing attached is a push");
     }
 
@@ -2134,7 +2323,7 @@ mod tests {
         .expect("zero takes the default rather than being refused");
         assert_eq!(defaulted.stats().mode, SUBETHA_MODE_MANAGED);
         assert!(
-            defaulted.sidecar.lock().is_some(),
+            defaulted.sidecar.claim().is_some(),
             "a defaulted cadence still attaches the sidecar"
         );
         drop(defaulted);
@@ -2146,9 +2335,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(managed.stats().mode, SUBETHA_MODE_MANAGED);
-        assert!(managed.sidecar.lock().is_some(), "managed mode attaches the sidecar");
+        assert!(managed.sidecar.claim().is_some(), "managed mode attaches the sidecar");
         drop(managed);
         let strict = RingObject::anon_for_tests();
-        assert!(strict.sidecar.lock().is_none(), "strict mode starts nothing");
+        assert!(strict.sidecar.claim().is_none(), "strict mode starts nothing");
+    }
+
+    /// The Python and PowerShell rings push through a waiting ring of their
+    /// own over the same files, so a C pop parked on the file ring wakes on
+    /// their push rather than at its timeout.
+    #[test]
+    fn a_waiting_pop_wakes_on_a_push_through_another_handle_on_the_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "subetha-ffi-ring-wake-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("make the test's folder");
+        let prefix = dir.join("ring");
+        {
+            let object = Arc::new(
+                RingObject::build(
+                    AdaptiveRing::create(&prefix, 1, 1, 8).expect("make the ring"),
+                    Locale::File(&prefix),
+                    subetha_ring_options { mode: crate::runtime::SUBETHA_MODE_STRICT, ..Default::default() },
+                )
+                .expect("the C ring object"),
+            );
+            let other = BlockingAdaptiveRing::beside_files(
+                Arc::new(AdaptiveRing::open(&prefix, 1, 1, 8).expect("attach to the ring")),
+                &prefix,
+                MAX_WAITERS_DEFAULT,
+            )
+            .expect("another handle's wakers");
+            let waiting = Arc::clone(&object);
+            let waiter = std::thread::spawn(move || {
+                let mut out = [0u8; SUBETHA_RING_SLOT_BYTES];
+                let began = Instant::now();
+                let taken = waiting.pop_wait(0, &mut out, Some(Instant::now() + Duration::from_secs(20)));
+                (taken, out, began.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            other.try_send(0, b"from python").expect("send through the other handle");
+            let (taken, out, waited) = waiter.join().expect("the waiting thread");
+            assert!(taken.is_ok(), "the pop took the item: {taken:?}");
+            assert_eq!(&out[..11], b"from python");
+            assert!(waited < Duration::from_secs(10), "woken by the push, not by the timeout: {waited:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the test's folder");
     }
 }

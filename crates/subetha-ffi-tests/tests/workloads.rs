@@ -26,14 +26,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use subetha_ffi::{
-    subetha_arena_unlink, subetha_atomic_unlink, subetha_btree_unlink, subetha_epochs_unlink,
-    subetha_frame_region_unlink, subetha_handle, subetha_handle_destroy, subetha_hashmap_unlink, subetha_init,
-    subetha_owner_lease_unlink, subetha_ring_create_anon, subetha_ring_options, subetha_ring_recv_frame,
-    subetha_ring_register_consumer, subetha_rwlock_unlink, subetha_sens_self_signed_cert, subetha_sens_tls_available,
+    subetha_arena_unlink, subetha_atomic_unlink, subetha_epochs_unlink, subetha_frame_region_unlink, subetha_handle,
+    subetha_handle_destroy, subetha_hashmap_unlink, subetha_init, subetha_ring_create_anon, subetha_ring_options,
+    subetha_ring_recv_frame, subetha_ring_register_consumer, subetha_sens_self_signed_cert, subetha_sens_tls_available,
     subetha_shutdown, subetha_spsc_create_anon, subetha_unlink_report, subetha_vec_unlink,
+    subetha_versioned_index_unlink,
     SUBETHA_E_HANDLES_WERE_LIVE, SUBETHA_E_NOT_INITIALIZED, SUBETHA_E_RING_EMPTY, SUBETHA_E_RING_IO,
     SUBETHA_E_SHUT_DOWN, SUBETHA_MODE_MANAGED, SUBETHA_MODE_STRICT, SUBETHA_OK, SUBETHA_RING_FRAME_DEFAULT_BLOCK,
 };
+use subetha_ffi::universal::subetha_universal_unlink;
 use subetha_ffi_tests::{
     subetha_workload_blob_create, subetha_workload_blob_reader, subetha_workload_blob_writer,
     subetha_workload_bus_client, subetha_workload_bus_shell, subetha_workload_deque_consume,
@@ -387,7 +388,7 @@ fn workload_peer() {
                     &mut stats,
                 )
             };
-            report("index", &format!("writer{index}"), &format!("mode={} lease_waits={} abandoned={}", mode_name(mode), stats.retries, stats.refusals), &stats);
+            report("index", &format!("writer{index}"), &format!("mode={} publish_retries={} superseded={}", mode_name(mode), stats.retries, stats.refusals), &stats);
             rc
         }
         "index_reader" => {
@@ -405,13 +406,12 @@ fn workload_peer() {
                     base.as_ptr(),
                     mode,
                     index,
-                    env_u32("SUBETHA_FFI_WL_CLIENTS"),
                     env_u32("SUBETHA_FFI_WL_COUNT"),
                     env_u32("SUBETHA_FFI_WL_ROUNDS"),
                     &mut stats,
                 )
             };
-            report("mvcc", &format!("writer{index}"), &format!("mode={} removes={} refused_then_swept={}", mode_name(mode), stats.refusals, stats.retries), &stats);
+            report("mvcc", &format!("writer{index}"), &format!("mode={} removes={} versions_swept={}", mode_name(mode), stats.refusals, stats.retries), &stats);
             rc
         }
         "mvcc_reader" => {
@@ -480,7 +480,7 @@ fn workload_peer() {
                     &mut stats,
                 )
             };
-            report("memory", &format!("writer{index}"), &format!("mode={} lock_timeouts={}", mode_name(mode), stats.retries), &stats);
+            report("memory", &format!("writer{index}"), &format!("mode={}", mode_name(mode)), &stats);
             rc
         }
         "memory_reader" => {
@@ -497,7 +497,7 @@ fn workload_peer() {
                     &mut stats,
                 )
             };
-            report("memory", &format!("reader{index}"), &format!("mode={} not_yet_stored={} lock_timeouts={}", mode_name(mode), stats.refusals, stats.retries), &stats);
+            report("memory", &format!("reader{index}"), &format!("mode={} not_yet_stored={} records_ahead={}", mode_name(mode), stats.refusals, stats.retries), &stats);
             rc
         }
         "stream_receiver" => {
@@ -1241,9 +1241,9 @@ fn blob_store() {
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
 }
 
-/// A content index rebuilt generation by generation under an owner lease
-/// by competing indexer processes, read read-only by reader processes as
-/// each generation is published, both modes.
+/// A content index rebuilt generation by generation by indexer processes
+/// racing to publish, read read-only by reader processes as each
+/// generation is published, both modes.
 #[test]
 fn content_index() {
     let _serial = begin();
@@ -1264,10 +1264,10 @@ fn content_index() {
             finish_all(&label, writers);
             let mut last = 0u32;
             assert_eq!(unsafe { subetha_workload_index_finish(c_base.as_ptr(), mode, &mut last) }, 0, "{label}: finish");
-            assert!(
-                last >= INDEX_WRITERS * INDEX_GENERATIONS,
-                "{label}: {last} lease terms for {} builds",
-                INDEX_WRITERS * INDEX_GENERATIONS
+            assert_eq!(
+                last,
+                INDEX_WRITERS * INDEX_GENERATIONS,
+                "{label}: every build takes exactly one generation number"
             );
             for reader in readers {
                 let role = reader.role.clone();
@@ -1277,8 +1277,8 @@ fn content_index() {
                 assert!(records >= u64::from(INDEX_ENTRIES), "{label}: {role} verified {records} records");
             }
             let mut report = subetha_unlink_report::default();
-            let lease = c_string(&format!("{base}.lease"));
-            unlinked(&label, "lease", unsafe { subetha_owner_lease_unlink(lease.as_ptr(), &mut report) }, &report);
+            let numbers = c_string(&format!("{base}.next"));
+            unlinked(&label, "generation numbers", unsafe { subetha_atomic_unlink(numbers.as_ptr(), &mut report) }, &report);
             let counter = c_string(&format!("{base}.gen"));
             unlinked(&label, "counter", unsafe { subetha_atomic_unlink(counter.as_ptr(), &mut report) }, &report);
             for generation in 1..=last {
@@ -1292,9 +1292,9 @@ fn content_index() {
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
 }
 
-/// A versioned map changed by writer processes, one at a time under the
-/// write side of a shared lock, while reader processes scan it under
-/// pins from the shared epoch table and no lock, both modes.
+/// A versioned index changed by writer processes, each change a
+/// statement of its own and no writer waiting on another, while reader
+/// processes scan it under pins from the shared epoch table, both modes.
 #[test]
 fn mvcc_index() {
     let _serial = begin();
@@ -1303,7 +1303,7 @@ fn mvcc_index() {
         run_passes(&label, |_| {
             let base = scratch("mvcc");
             let c_base = c_string(&base);
-            assert_eq!(unsafe { subetha_workload_mvcc_create(c_base.as_ptr(), mode, MVCC_WRITERS, MVCC_KEYS) }, 0, "{label}: create");
+            assert_eq!(unsafe { subetha_workload_mvcc_create(c_base.as_ptr(), mode) }, 0, "{label}: create");
             let common = vec![
                 ("SUBETHA_FFI_WL_BASE", base.clone()),
                 ("SUBETHA_FFI_WL_MODE", mode.to_string()),
@@ -1319,12 +1319,10 @@ fn mvcc_index() {
             finish_all(&label, writers);
             finish_all(&label, readers);
             let mut report = subetha_unlink_report::default();
-            let tree = c_string(&format!("{base}_tree"));
-            unlinked(&label, "tree", unsafe { subetha_btree_unlink(tree.as_ptr(), &mut report) }, &report);
+            let index = c_string(&format!("{base}_index"));
+            unlinked(&label, "index", unsafe { subetha_versioned_index_unlink(index.as_ptr(), &mut report) }, &report);
             let epochs = c_string(&format!("{base}_epochs"));
             unlinked(&label, "epoch table", unsafe { subetha_epochs_unlink(epochs.as_ptr(), &mut report) }, &report);
-            let lock = c_string(&format!("{base}_wlock"));
-            unlinked(&label, "writers' lock", unsafe { subetha_rwlock_unlink(lock.as_ptr(), &mut report) }, &report);
         });
     }
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
@@ -1378,9 +1376,11 @@ fn graph_store() {
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
 }
 
-/// A record store under one reader-writer lock: writer processes adding
-/// records to a set and a map, reader processes looking ids up under read
-/// holds and expecting the two to agree, both modes.
+/// A record store: writer processes adding records to a map and their ids
+/// to one strategy-switching set, a record before its id and no writer
+/// waiting on another, while the set migrates and reader processes look
+/// ids up and require every id the set holds to have its record, both
+/// modes.
 #[test]
 fn memory_store() {
     let _serial = begin();
@@ -1404,14 +1404,10 @@ fn memory_store() {
             finish_all(&label, readers);
             assert_eq!(unsafe { subetha_workload_memory_verify(c_base.as_ptr(), mode, MEMORY_WRITERS, MEMORY_RECORDS) }, 0, "{label}: verify");
             let mut report = subetha_unlink_report::default();
-            let set_vec = c_string(&format!("{base}_ids.uvec.bin"));
-            unlinked(&label, "set vec", unsafe { subetha_vec_unlink(set_vec.as_ptr(), &mut report) }, &report);
-            let set_map = c_string(&format!("{base}_ids.umap.bin"));
-            unlinked(&label, "set map", unsafe { subetha_hashmap_unlink(set_map.as_ptr(), &mut report) }, &report);
+            let ids = c_string(&format!("{base}_ids"));
+            unlinked(&label, "set", unsafe { subetha_universal_unlink(ids.as_ptr(), &mut report) }, &report);
             let rows = c_string(&format!("{base}_rows"));
             unlinked(&label, "rows", unsafe { subetha_hashmap_unlink(rows.as_ptr(), &mut report) }, &report);
-            let lock = c_string(&format!("{base}_lock"));
-            unlinked(&label, "lock", unsafe { subetha_rwlock_unlink(lock.as_ptr(), &mut report) }, &report);
         });
     }
     assert_eq!(subetha_shutdown(), SUBETHA_OK);

@@ -76,8 +76,8 @@ on `MUTEX_TAG` does not migrate.
 ## A worked example: contention with hysteresis
 
 Suppose you have a primitive whose strategy enum has two values
-`CHEAP` and `SCALING` (a Mutex vs RWLock pair, or a ring SPSC vs
-MPMC pair, or anything analogous). The policy should:
+`CHEAP` and `SCALING` (a ring SPSC vs MPMC pair, or anything
+analogous). The policy should:
 
 - Stay on `CHEAP` when contention rate is below 5%.
 - Promote to `SCALING` when contention rate crosses 20%.

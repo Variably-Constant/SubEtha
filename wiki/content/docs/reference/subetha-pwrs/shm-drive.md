@@ -25,8 +25,8 @@ found it is still reading.
 
 ## Files
 
-The default drive's files are `shm.map`, `shm.arena` and `shm.epochs`
-in the user's SubEtha directory, the one the
+The default drive's files are `shm.<format>.map`, `shm.<format>.arena`
+and `shm.<format>.epochs` in the user's SubEtha directory, the one the
 [wait calibration](../../subetha-cxc/coordination-types/wait-calibration/#the-cache)
 caches in: `subetha` in the per-user temporary directory on Windows,
 `$XDG_RUNTIME_DIR/subetha` or `subetha-<uid>` in the temporary
@@ -37,9 +37,23 @@ there. The store holds 4,096 names; its arena is 256 MiB, in blocks of
 64 bytes to 32 MiB; a value of up to 16 MiB fits; 256 readers may hold
 a value at once across every process.
 
+`<format>` is sixteen hex digits derived from the three files' magics
+and the drive's layout: its names, arena size, block sizes and readers.
+A release that changes any of them builds a fresh store beside the one
+an earlier release made, so importing it never trips on the earlier
+files; the values written under the earlier release stay in its files,
+which an earlier module still opens, and do not appear in the new
+drive. 0.6.0's store is the unversioned `shm.map`, `shm.arena` and
+`shm.epochs`.
+
+A default drive whose store does not open, such as one whose directory
+is a file, is not mounted. The module imports without it, and the host
+shows a warning naming the store's directory and what refused it.
+
 `New-PSDrive -Name work -PSProvider SubEthaShm -Root C:\work` opens
-the `shm` files in another directory, creating them when absent, and
-`$work:name` reaches them.
+the store's files in another directory, creating them when absent, and
+`$work:name` reaches them. Its root is `work:\`, as the default drive's
+is `shm:\`, and `Get-Item work:\` gives the directory its store is in.
 
 ## Values
 
@@ -53,7 +67,11 @@ the `shm` files in another directory, creating them when absent, and
 
 Assigning `$null` removes the name, as `$env:` does. A name the drive
 does not hold reads as `$null`. Assigning several objects at once,
-`$shm:list = 1, 2, 3`, stores them as one array.
+`$shm:list = 1, 2, 3`, stores them as one array. `Add-Content shm:list
+-Value 4` appends to it, and `4, 5, 6 | Set-Content shm:list` stores
+every batch the pipeline gives as one array; a `byte[]` that gains only
+bytes stays a `byte[]`, and any other single value becomes the first
+element of an array.
 
 ## Names
 
@@ -75,6 +93,15 @@ The drive is a container of leaves, so the item cmdlets work on it:
 | `Remove-Item shm:name` | removes the name; an error when the drive does not hold it |
 | `Clear-Item shm:name`, `Clear-Content shm:name` | removes the name, whether or not the drive holds it |
 | `Test-Path shm:name` | whether the drive holds the name |
+| `Get-ChildItem shm: -Filter 'cache*'`, `Get-ChildItem 'shm:cache*'` | the names the pattern matches, by PowerShell's own wildcard rules and without regard to case |
+| `Remove-Item 'shm:cache*'` | removes every name the pattern matches |
+| `Rename-Item shm:name other` | the value under `other`; an error when the drive holds `other`; a new name that differs only in case changes the spelling |
+| `Copy-Item shm:name shm:other`, `Copy-Item shm:name work:` | the value under the other name as well, on this drive or another `shm:` drive, replacing a value there; an error onto its own name |
+| `Move-Item shm:name shm:other`, `Move-Item shm:name work:` | the value under the other name and gone from its own; an error when the destination holds the name, unless `-Force` replaces it |
+
+A rename or a move writes the new name before it takes the old one
+out, so another process can see both for a moment and never neither.
+A destination that is a drive's root keeps the name.
 
 ## Concurrent writers and readers
 
@@ -93,8 +120,9 @@ name reaches.
 | Error | When |
 |---|---|
 | `LimitsExceeded` | the drive holds its 4,096 names already; the value and its name need more than 16 MiB; no block of the size is free even after collecting; the name is longer than 65,535 bytes |
-| `ResourceExists` | another name with the same hash holds the entry |
-| `ObjectNotFound` | `Remove-Item` of a name the drive does not hold |
+| `ResourceExists` | another name with the same hash holds the entry; a rename onto a name the drive holds; a move onto one without `-Force` |
+| `ObjectNotFound` | `Remove-Item`, `Rename-Item`, `Copy-Item` or `Move-Item` of a name the drive does not hold |
+| `InvalidArgument` | a copy onto its own name; a destination of more than one path segment |
 | `OpenError` | the user's SubEtha directory cannot be created or belongs to another user |
 
 ## What a read costs

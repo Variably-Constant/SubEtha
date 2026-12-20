@@ -56,3 +56,8 @@ pub use subetha_sidecar as sidecar;
 
 /// MMF-backed cross-process primitives ([`subetha_cxc`]).
 pub use subetha_cxc as cxc;
+
+/// The README, whose Rust examples `cargo test --doc` compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

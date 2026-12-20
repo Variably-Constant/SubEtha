@@ -7,6 +7,7 @@
 //!
 //! Workloads:
 //! - try_acquire(1) on a full bucket (hot path)
+//! - try_acquire(1) on a draining bucket (demand above the refill rate)
 //! - try_acquire(1) on an empty bucket (rejection path)
 //! - available() observer read
 //! - 4-thread concurrent acquire
@@ -88,6 +89,28 @@ fn try_acquire_hot(c: &mut Criterion) {
 }
 
 // =========================================================
+// try_acquire on a draining bucket (demand above the refill rate)
+// =========================================================
+
+fn try_acquire_draining(c: &mut Criterion) {
+    let p = tmp("acquire-draining");
+    // A deep bucket refilling slowly: the loop takes tokens far faster
+    // than they accrue, so the bucket stays well below capacity for the
+    // whole run and never runs out.
+    let r = SharedRateLimiter::create(&p, 4_000_000_000, 1_000_000).unwrap();
+    c.bench_function("ratelim.try_acquire_draining/mmf", |b| {
+        b.iter(|| r.try_acquire(black_box(1)).is_ok());
+    });
+    drop(r);
+    std::fs::remove_file(&p).expect("remove the draining bench's limiter file");
+
+    let m = MutexBucket::new(4_000_000_000, 1_000_000);
+    c.bench_function("ratelim.try_acquire_draining/mutex_bucket", |b| {
+        b.iter(|| m.try_acquire(black_box(1)));
+    });
+}
+
+// =========================================================
 // try_acquire on an empty bucket (rejection path)
 // =========================================================
 
@@ -134,6 +157,7 @@ fn available_observer(c: &mut Criterion) {
 
 criterion_group!(benches,
     try_acquire_hot,
+    try_acquire_draining,
     try_acquire_empty,
     available_observer,
 );

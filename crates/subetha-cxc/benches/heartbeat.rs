@@ -134,7 +134,7 @@ fn snapshot_single(c: &mut Criterion) {
     let t = HeartbeatTable::create(&path, 64).unwrap();
     let s = t.register(2000).unwrap();
     t.beat(s);
-    c.bench_function("heartbeat.snapshot/mmf_seqlock", |b| {
+    c.bench_function("heartbeat.snapshot/mmf", |b| {
         b.iter(|| black_box(t.snapshot(black_box(s))));
     });
     drop(t);
@@ -202,8 +202,17 @@ fn mark_in_flight_bench(c: &mut Criterion) {
 fn register_unregister_cycle(c: &mut Criterion) {
     let path = tmp("reg");
     let t = HeartbeatTable::create(&path, 16).unwrap();
-    let mut pid = 5000u32;
+    // A process registers itself; its start time is read once.
+    let me = std::process::id();
     c.bench_function("heartbeat.register_unregister/mmf", |b| {
+        b.iter(|| {
+            let s = t.register(black_box(me)).unwrap();
+            t.unregister(s);
+        });
+    });
+    // Registering another pid reads that process's start time each time.
+    let mut pid = 5000u32;
+    c.bench_function("heartbeat.register_unregister/mmf_other_pid", |b| {
         b.iter(|| {
             pid = pid.wrapping_add(1);
             let s = t.register(black_box(pid)).unwrap();

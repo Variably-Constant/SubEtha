@@ -34,6 +34,14 @@
 //! `N * SPSC_PAYLOAD_BYTES` bytes back-to-back. Simplest framing
 //! that lets the receiver know when to stop.
 //!
+//! A plain item or an inline frame is one record carrying its kind in
+//! its last byte, so the receiving ring's `recv_frame` and `recv_any`
+//! see what was sent. An offset frame goes as its payload: a header
+//! record holding its length and the offset kind, then the payload in
+//! whole records, which the server sends into its own ring as an offset
+//! frame in that ring's own payload region. A receiving ring that is full
+//! makes the server wait; any other refusal ends it with that refusal.
+//!
 //! # Optional dependency
 //!
 //! QUIC support is via quinn + rustls + rcgen. The module is gated
@@ -50,7 +58,9 @@ use std::time::Duration;
 use quinn::{ClientConfig, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-use crate::adaptive_ring::{AdaptiveRing, ADAPTIVE_SPSC_PAYLOAD_BYTES};
+use crate::adaptive_ring::{AdaptiveRing, Took};
+use crate::bridge_wire::{self, Incoming, Reader, RECORD};
+use crate::shared_ring::RingError;
 
 /// Slots per batched egress write (16 KiB of payload per stream
 /// write at the 64-byte slot size).
@@ -58,6 +68,11 @@ pub const EGRESS_BATCH_SLOTS: usize = 256;
 
 /// Ingress stream-read buffer in bytes.
 const INGRESS_BUF_BYTES: usize = 64 * 1024;
+
+/// The bridge's error for a ring's refusal, saying which ring and what.
+fn refused(what: &str, e: RingError) -> QuicBridgeError {
+    QuicBridgeError::Quic(format!("{what}: {e}"))
+}
 
 /// Errors the QUIC bridge halves can return.
 #[derive(Debug)]
@@ -80,7 +95,14 @@ impl std::fmt::Display for QuicBridgeError {
     }
 }
 
-impl std::error::Error for QuicBridgeError {}
+impl std::error::Error for QuicBridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Tls(_) | Self::Quic(_) => None,
+            Self::Io(e) => Some(e),
+        }
+    }
+}
 
 impl From<std::io::Error> for QuicBridgeError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
@@ -124,7 +146,6 @@ impl QuicBridgeClient {
         n_items: u64,
         server_name: &str,
     ) -> Result<(), QuicBridgeError> {
-        const SLOT: usize = ADAPTIVE_SPSC_PAYLOAD_BYTES;
         let mut endpoint = Endpoint::client(self.bind_addr)?;
         endpoint.set_default_client_config(self.client_config.clone());
         let conn = endpoint
@@ -142,34 +163,46 @@ impl QuicBridgeClient {
             .await
             .map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
 
-        let mut batch = vec![0u8; EGRESS_BATCH_SLOTS * SLOT];
+        let mut batch = vec![0u8; EGRESS_BATCH_SLOTS * RECORD];
+        let mut frame = Vec::new();
+        let mut framed = Vec::new();
         let mut shipped: u64 = 0;
         while shipped < n_items {
             let budget = EGRESS_BATCH_SLOTS.min((n_items - shipped) as usize);
             let mut filled = 0usize;
+            let mut frame_taken = false;
             while filled < budget {
-                let dst = &mut batch[filled * SLOT..(filled + 1) * SLOT];
-                match self.producer_ring.try_recv(0, dst) {
-                    Ok(_) => filled += 1,
+                let dst = <&mut [u8; RECORD]>::try_from(&mut batch[filled * RECORD..(filled + 1) * RECORD])
+                    .expect("one record");
+                match self.producer_ring.take_record(0, dst, &mut frame) {
+                    Ok(Took::Record) => filled += 1,
+                    Ok(Took::Frame) => {
+                        frame_taken = true;
+                        break;
+                    }
                     // Nothing queued right now: ship what is filled.
-                    Err(crate::shared_ring::RingError::Empty) => break,
+                    Err(RingError::Empty) => break,
                     // The ring itself refused the pop; the bridge cannot
                     // continue past it and says which error ended it.
-                    Err(e) => {
-                        return Err(QuicBridgeError::Quic(format!(
-                            "the producer ring refused a pop: {e:?}"
-                        )));
-                    }
+                    Err(e) => return Err(refused("the producer ring refused a pop", e)),
                 }
             }
-            if filled == 0 {
-                tokio::task::yield_now().await;
-                continue;
+            if filled > 0 {
+                send.write_all(&batch[..filled * RECORD])
+                    .await
+                    .map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
+                shipped += filled as u64;
             }
-            send.write_all(&batch[..filled * SLOT])
-                .await
-                .map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
-            shipped += filled as u64;
+            if frame_taken {
+                bridge_wire::frame_records(&frame, &mut framed)
+                    .map_err(|e| refused("a frame too long for the wire", e))?;
+                send.write_all(&framed)
+                    .await
+                    .map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
+                shipped += 1;
+            } else if filled == 0 {
+                tokio::task::yield_now().await;
+            }
         }
         send.finish().map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
         send.stopped().await.map_err(|e| QuicBridgeError::Quic(e.to_string()))?;
@@ -236,12 +269,11 @@ impl QuicBridgeServer {
         let total: u64 = u64::from_be_bytes(header);
 
         // Chunked ingress: each read takes whatever the stream has
-        // buffered (never waiting for a full batch), complete slots
-        // push into the consumer ring as they assemble, and a
-        // partial slot carries to the next read.
-        const SLOT: usize = ADAPTIVE_SPSC_PAYLOAD_BYTES;
+        // buffered (never waiting for a full batch), whole items push
+        // into the consumer ring as they assemble, and a partial one
+        // carries to the next read.
         let mut buf = vec![0u8; INGRESS_BUF_BYTES];
-        let mut carry: Vec<u8> = Vec::with_capacity(SLOT);
+        let mut reader = Reader::default();
         let mut received: u64 = 0;
         while received < total {
             let n = recv
@@ -252,28 +284,24 @@ impl QuicBridgeServer {
                     "stream finished early".into(),
                 ))?;
             let mut data: &[u8] = &buf[..n];
-            if !carry.is_empty() {
-                let need = SLOT - carry.len();
-                let take = need.min(data.len());
-                carry.extend_from_slice(&data[..take]);
-                data = &data[take..];
-                if carry.len() == SLOT {
-                    while self.consumer_ring.try_send(0, &carry).is_err() {
-                        tokio::task::yield_now().await;
+            while received < total {
+                match reader.next(&mut data) {
+                    None => break,
+                    Some(Incoming::Record(record)) => {
+                        bridge_wire::push_record(&self.consumer_ring, record)
+                            .await
+                            .map_err(|e| refused("the consumer ring refused an item", e))?;
+                        received += 1;
                     }
-                    carry.clear();
-                    received += 1;
+                    Some(Incoming::FrameHeader(len)) => bridge_wire::frame_fits(&self.consumer_ring, len)
+                        .map_err(|e| refused(&format!("the consumer ring cannot take a {len}-byte frame"), e))?,
+                    Some(Incoming::Frame(payload)) => {
+                        bridge_wire::push_frame(&self.consumer_ring, payload)
+                            .await
+                            .map_err(|e| refused("the consumer ring refused a frame", e))?;
+                        received += 1;
+                    }
                 }
-            }
-            while data.len() >= SLOT && received < total {
-                while self.consumer_ring.try_send(0, &data[..SLOT]).is_err() {
-                    tokio::task::yield_now().await;
-                }
-                data = &data[SLOT..];
-                received += 1;
-            }
-            if !data.is_empty() {
-                carry.extend_from_slice(data);
             }
         }
         // The stream ends after the items its header declared.

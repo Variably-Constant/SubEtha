@@ -30,6 +30,7 @@ use std::thread;
 use criterion::{criterion_group, criterion_main, Criterion};
 
 use subetha_cxc::adaptive_ring::ADAPTIVE_SPSC_PAYLOAD_BYTES;
+use subetha_cxc::frame_ring::LayoutHint;
 use subetha_cxc::spsc_ring::{SpscRingCore, SPSC_PAYLOAD_BYTES};
 use subetha_cxc::{
     AdaptiveRing, MpmcConsumer, MpmcProducer, RingShape, SharedRingMpmc,
@@ -243,6 +244,32 @@ fn spsc_round_trip(c: &mut Criterion) {
         b.iter(|| {
             pin.spsc_try_push(black_box(&payload)).unwrap();
             pin.spsc_try_pop(black_box(&mut buf)).unwrap();
+        });
+    });
+}
+
+// ===================================================================
+// Frame round-trip: single-threaded send_frame + recv_frame per iter,
+// a frame inside the slot and one through the payload region.
+// ===================================================================
+
+fn frame_round_trip(c: &mut Criterion) {
+    let inline = [0xCDu8; 32];
+    let offset = [0xEFu8; 1024];
+    let mut out = Vec::with_capacity(offset.len());
+    let ring = AdaptiveRing::create_anon(1, 1, 1024).expect("adaptive create");
+    let pid = ring.register_producer().expect("p reg");
+    let cid = ring.register_consumer().expect("c reg");
+    c.bench_function("adaptive_overhead.frame_round_trip/inline_32", |b| {
+        b.iter(|| {
+            ring.send_frame_as(pid, black_box(&inline), LayoutHint::Auto).unwrap();
+            black_box(ring.recv_frame(cid, &mut out).unwrap());
+        });
+    });
+    c.bench_function("adaptive_overhead.frame_round_trip/offset_1k", |b| {
+        b.iter(|| {
+            ring.send_frame_as(pid, black_box(&offset), LayoutHint::Auto).unwrap();
+            black_box(ring.recv_frame(cid, &mut out).unwrap());
         });
     });
 }
@@ -505,5 +532,5 @@ fn mpmc_4_4(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, spsc_round_trip, spsc_throughput, mpmc_4_4);
+criterion_group!(benches, spsc_round_trip, spsc_throughput, mpmc_4_4, frame_round_trip);
 criterion_main!(benches);

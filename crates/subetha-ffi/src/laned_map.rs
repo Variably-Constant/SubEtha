@@ -27,7 +27,7 @@ use subetha_cxc::raw_laned_versioned_map::RawLanedVersionedMap;
 
 use crate::error::{
     fail, SUBETHA_E_BUFFER_TOO_SMALL, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_MAP_KEY_ABSENT,
-    SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WOULD_BLOCK,
+    SUBETHA_E_IO, SUBETHA_E_OUT_OF_BOUNDS, SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WOULD_BLOCK,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_LANED_MAP};
@@ -79,13 +79,11 @@ fn code_for(e: LanedError) -> i32 {
             SUBETHA_E_WRONG_KIND,
             format!("the key is in lane {i}; it must be removed there"),
         ),
-        LanedError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the map on disk was built with another shape",
-        ),
-        LanedError::Versioned(e) => fail(SUBETHA_E_RING_IO, format!("lane: {e}")),
-        LanedError::Epochs(e) => fail(SUBETHA_E_RING_IO, format!("epoch table: {e}")),
-        LanedError::Io(e) => fail(SUBETHA_E_RING_IO, format!("claims file: {}", e.kind())),
+        e @ LanedError::LaneOutOfRange { .. } => fail(SUBETHA_E_OUT_OF_BOUNDS, e.to_string()),
+        e @ LanedError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        LanedError::Versioned(e) => fail(SUBETHA_E_IO, format!("lane: {e}")),
+        LanedError::Epochs(e) => fail(SUBETHA_E_IO, format!("epoch table: {e}")),
+        LanedError::Io(e) => fail(SUBETHA_E_IO, format!("claims file: {}", e.kind())),
     }
 }
 
@@ -170,7 +168,7 @@ pub unsafe extern "C" fn subetha_laned_map_create(
 }
 
 /// Attach to the laned map another process created under `dir`; its files
-/// must exist. `SUBETHA_E_RING_IO` names an absent one.
+/// must exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `dir` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

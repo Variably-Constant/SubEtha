@@ -8,6 +8,7 @@
 
 #include "subetha.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,6 +237,8 @@ static void test_anon_ring(void)
 
     EXPECT_CODE(subetha_ring_unregister_consumer(h, cid), SUBETHA_OK);
     EXPECT_CODE(subetha_ring_unregister_producer(h, pid), SUBETHA_OK);
+    EXPECT_CODE(subetha_ring_unregister_consumer(h, 256), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_ring_unregister_producer(h, 4096), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
 }
 
@@ -433,6 +436,59 @@ static void test_shm_ring(void)
                 SUBETHA_E_RING_IO);
 }
 
+/* The detail of the call just refused names the length the region holds
+ * against the length the attach asked for. */
+static void check_length_detail(void)
+{
+    char detail[512];
+    size_t needed = subetha_last_error_detail(detail, sizeof detail);
+    CHECK(needed > 1 && strstr(detail, " bytes where ") != NULL && strstr(detail, " were asked for") != NULL);
+}
+
+/* An attach at a larger capacity than a shared-memory object was created
+ * with finds a region shorter than it asks for, in every family that
+ * attaches by name: the layout-mismatch code, with a detail naming both
+ * lengths, rather than an I/O error. */
+static void test_shm_objects_of_another_capacity(void)
+{
+    uint32_t pid = 0;
+    EXPECT_CODE(subetha_current_pid(&pid), SUBETHA_OK);
+    char name[64];
+    subetha_handle made = SUBETHA_HANDLE_NONE;
+    subetha_handle refused = SUBETHA_HANDLE_NONE;
+    subetha_unlink_report report = {99, 99, 99};
+
+    snprintf(name, sizeof name, "subetha_ctest_cap_ring_%lu", (unsigned long)pid);
+    EXPECT_CODE(subetha_ring_create_shm(name, 1, 1, 64, SUBETHA_SHM_SESSION, &strict_options, &made), SUBETHA_OK);
+    EXPECT_CODE(subetha_ring_open_shm(name, 1, 1, 1024, SUBETHA_SHM_SESSION, &strict_options, &refused),
+                SUBETHA_E_LAYOUT_MISMATCH);
+    check_length_detail();
+    EXPECT_CODE(subetha_handle_destroy(made), SUBETHA_OK);
+    EXPECT_CODE(subetha_ring_unlink_shm(name, SUBETHA_SHM_SESSION, &report), SUBETHA_OK);
+    CHECK(report.failed == 0);
+
+    snprintf(name, sizeof name, "subetha_ctest_cap_vyukov_%lu", (unsigned long)pid);
+    EXPECT_CODE(subetha_vyukov_create_shm(name, 16, SUBETHA_SHM_SESSION, &strict_options, &made), SUBETHA_OK);
+    EXPECT_CODE(subetha_vyukov_open_shm(name, 1024, SUBETHA_SHM_SESSION, &strict_options, &refused),
+                SUBETHA_E_LAYOUT_MISMATCH);
+    check_length_detail();
+    EXPECT_CODE(subetha_handle_destroy(made), SUBETHA_OK);
+
+    snprintf(name, sizeof name, "subetha_ctest_cap_pubsub_%lu", (unsigned long)pid);
+    EXPECT_CODE(subetha_pubsub_create_shm(name, 8, SUBETHA_SHM_SESSION, &strict_options, &made), SUBETHA_OK);
+    EXPECT_CODE(subetha_pubsub_open_shm(name, 1024, SUBETHA_SHM_SESSION, &strict_options, &refused),
+                SUBETHA_E_LAYOUT_MISMATCH);
+    check_length_detail();
+    EXPECT_CODE(subetha_handle_destroy(made), SUBETHA_OK);
+
+    snprintf(name, sizeof name, "subetha_ctest_cap_broadcast_%lu", (unsigned long)pid);
+    EXPECT_CODE(subetha_broadcast_create_shm(name, 8, SUBETHA_SHM_SESSION, &strict_options, &made), SUBETHA_OK);
+    EXPECT_CODE(subetha_broadcast_open_shm(name, 1024, SUBETHA_SHM_SESSION, &strict_options, &refused),
+                SUBETHA_E_LAYOUT_MISMATCH);
+    check_length_detail();
+    EXPECT_CODE(subetha_handle_destroy(made), SUBETHA_OK);
+}
+
 /* A shared-memory ring asked to remove its names when the last holder
  * goes keeps them while any holder lives, the creator's leaving included,
  * and the last one out removes every one, as a file-backed ring's last
@@ -617,6 +673,54 @@ static void test_frames_on_the_ring(void)
     CHECK(len == sizeof wide && memcmp(wide_out, wide, sizeof wide) == 0);
     EXPECT_CODE(subetha_ring_send_frame(h, pid, wide_out, sizeof wide_out + 1, SUBETHA_LAYOUT_AUTO, NULL),
                 SUBETHA_E_RING_PAYLOAD_TOO_LARGE);
+    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
+}
+
+static void test_recv_any_on_the_ring(void)
+{
+    subetha_handle h = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_ring_create_anon(1, 1, 64, &strict_options, &h), SUBETHA_OK);
+    uint32_t pid = 0, cid = 0;
+    EXPECT_CODE(subetha_ring_register_producer(h, &pid), SUBETHA_OK);
+    EXPECT_CODE(subetha_ring_register_consumer(h, &cid), SUBETHA_OK);
+
+    /* The slot's last byte holds the item's kind. */
+    uint8_t plain[SUBETHA_RING_PLAIN_ITEM_BYTES + 1];
+    memset(plain, 7, sizeof plain);
+    EXPECT_CODE(subetha_ring_try_push(h, pid, plain, sizeof plain), SUBETHA_E_RING_PAYLOAD_TOO_LARGE);
+    EXPECT_CODE(subetha_ring_try_push(h, pid, plain, SUBETHA_RING_PLAIN_ITEM_BYTES), SUBETHA_OK);
+    EXPECT_CODE(subetha_ring_send_frame(h, pid, (const uint8_t *)"small", 5, SUBETHA_LAYOUT_AUTO, NULL), SUBETHA_OK);
+    static uint8_t big[1000];
+    for (size_t i = 0; i < sizeof big; i++) {
+        big[i] = (uint8_t)(i % 251);
+    }
+    EXPECT_CODE(subetha_ring_send_frame(h, pid, big, sizeof big, SUBETHA_LAYOUT_AUTO, NULL), SUBETHA_OK);
+
+    /* A frame receive leaves a plain item where it is, on the ring and
+     * held for a consumer whose buffer had no room. */
+    static uint8_t room[4096];
+    uint8_t short_buf[16];
+    size_t len = 0;
+    uint32_t kind = 99;
+    EXPECT_CODE(subetha_ring_recv_frame(h, cid, room, sizeof room, &len), SUBETHA_E_NOT_A_FRAME);
+    EXPECT_CODE(subetha_ring_recv_any(h, cid, short_buf, sizeof short_buf, &len, &kind), SUBETHA_E_BUFFER_TOO_SMALL);
+    CHECK(len == SUBETHA_RING_PLAIN_ITEM_BYTES && kind == SUBETHA_RING_ITEM_PLAIN);
+    EXPECT_CODE(subetha_ring_recv_frame(h, cid, room, sizeof room, &len), SUBETHA_E_NOT_A_FRAME);
+    kind = 99;
+    EXPECT_CODE(subetha_ring_recv_any(h, cid, room, sizeof room, &len, &kind), SUBETHA_OK);
+    CHECK(len == SUBETHA_RING_PLAIN_ITEM_BYTES && kind == SUBETHA_RING_ITEM_PLAIN);
+    CHECK(memcmp(room, plain, SUBETHA_RING_PLAIN_ITEM_BYTES) == 0);
+
+    /* Each frame class has its own kind, distinct from its SUBETHA_FRAME_
+     * class value. */
+    EXPECT_CODE(subetha_ring_recv_any_wait(h, cid, room, sizeof room, &len, &kind, 1000), SUBETHA_OK);
+    CHECK(len == 5 && kind == SUBETHA_RING_ITEM_FRAME_INLINE && memcmp(room, "small", 5) == 0);
+    EXPECT_CODE(subetha_ring_recv_any(h, cid, room, sizeof room, &len, &kind), SUBETHA_OK);
+    CHECK(len == sizeof big && kind == SUBETHA_RING_ITEM_FRAME_OFFSET && memcmp(room, big, sizeof big) == 0);
+
+    EXPECT_CODE(subetha_ring_recv_any(h, cid, room, sizeof room, &len, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_ring_recv_any(h, cid, room, sizeof room, &len, &kind), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_ring_recv_any_wait(h, cid, room, sizeof room, &len, &kind, 20), SUBETHA_E_TIMEOUT);
     EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
 }
 
@@ -1294,6 +1398,19 @@ static void test_locale_ring(const char *scratch_prefix)
     EXPECT_CODE(subetha_locale_ring_try_push(h, pid, (const uint8_t *)"s", 1), SUBETHA_OK);
     EXPECT_CODE(subetha_locale_ring_try_pop(h, cid, out, sizeof out, &len), SUBETHA_OK);
     CHECK(out[0] == 's');
+
+    /* An id given back is handed out again; an id no ring can issue is
+     * refused. */
+    EXPECT_CODE(subetha_locale_ring_unregister_consumer(h, cid), SUBETHA_OK);
+    EXPECT_CODE(subetha_locale_ring_unregister_producer(h, pid), SUBETHA_OK);
+    uint32_t again = UINT32_MAX;
+    EXPECT_CODE(subetha_locale_ring_register_consumer(h, &again), SUBETHA_OK);
+    CHECK(again == cid);
+    again = UINT32_MAX;
+    EXPECT_CODE(subetha_locale_ring_register_producer(h, &again), SUBETHA_OK);
+    CHECK(again == pid);
+    EXPECT_CODE(subetha_locale_ring_unregister_consumer(h, 256), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_locale_ring_unregister_producer(h, 4096), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_locale_ring_migrate(h, 7), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_locale_ring_request(h, SUBETHA_LOCALE_ANON), SUBETHA_E_NOT_SUPPORTED);
     EXPECT_CODE(subetha_locale_ring_set_ordering_mode(h, SUBETHA_ORDERING_MERGE_BY_STAMP), SUBETHA_E_RING_NOT_STAMPED);
@@ -1310,21 +1427,18 @@ static void test_locale_ring(const char *scratch_prefix)
     managed.scan_interval_us = 1000;
     EXPECT_CODE(subetha_locale_ring_create(base, 1, 1, 8, &managed, &h), SUBETHA_OK);
     EXPECT_CODE(subetha_locale_ring_request(h, SUBETHA_LOCALE_FILE), SUBETHA_OK);
-    for (int i = 0; i < 2000; i++) {
+    /* The default policy holds a migration for 250 ms after the last one
+       and the scan runs every millisecond. The sidecar counts a migration
+       after the ring has moved, and the move wakes this thread's wait, so
+       the loop waits for the count as well as the locale. */
+    for (int i = 0; i < 3000; i++) {
         EXPECT_CODE(subetha_locale_ring_read_stats(h, &stats), SUBETHA_OK);
-        if (stats.current_locale == SUBETHA_LOCALE_FILE) {
+        if (stats.current_locale == SUBETHA_LOCALE_FILE && stats.sidecar_migrations >= 1) {
             break;
         }
-        subetha_locale_ring_wake_all(h);
-    }
-    /* The default policy holds a migration for 250 ms after the last one;
-       the scan runs every millisecond, so the request lands within the
-       polling above or the loop reports the miss. */
-    for (int i = 0; i < 1000 && stats.current_locale != SUBETHA_LOCALE_FILE; i++) {
         uint8_t probe[SUBETHA_RING_SLOT_BYTES];
         size_t n = 0;
         subetha_locale_ring_pop_wait(h, 0, probe, sizeof probe, &n, 1);
-        EXPECT_CODE(subetha_locale_ring_read_stats(h, &stats), SUBETHA_OK);
     }
     CHECK(stats.current_locale == SUBETHA_LOCALE_FILE);
     CHECK(stats.sidecar_migrations == 1);
@@ -1610,6 +1724,699 @@ static void test_shared_stack(const char *scratch_prefix)
     CHECK(report.removed == 3 && report.missing == 0 && report.failed == 0);
     EXPECT_CODE(subetha_stack_unlink(path, &report), SUBETHA_OK);
     CHECK(report.removed == 0 && report.missing == 3);
+}
+
+static void test_channel(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-channel.bin", scratch_prefix);
+    subetha_handle sender = SUBETHA_HANDLE_NONE;
+    subetha_handle reader = SUBETHA_HANDLE_NONE;
+    subetha_handle wrong = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_channel_create(path, 0, 1, 1, SUBETHA_MODE_STRICT, &sender), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_channel_create(path, 8, 0, 1, SUBETHA_MODE_STRICT, &sender), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_channel_create(path, 8, 1, 1, 9, &sender), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_channel_open(path, 8, SUBETHA_MODE_STRICT, &reader), SUBETHA_E_IO);
+    EXPECT_CODE(subetha_channel_create(path, 6, 2, 2, SUBETHA_MODE_STRICT, &sender), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(sender, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_CHANNEL);
+
+    /* Six rounds up to eight, so an open naming six reaches the file and
+     * one naming sixteen is refused. */
+    EXPECT_CODE(subetha_channel_open(path, 6, SUBETHA_MODE_STRICT, &reader), SUBETHA_OK);
+    EXPECT_CODE(subetha_channel_open(path, 16, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_LAYOUT_MISMATCH);
+
+    uint8_t out[SUBETHA_CHANNEL_ITEM_MAX];
+    size_t len = 0;
+    EXPECT_CODE(subetha_channel_try_recv(reader, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_channel_recv_wait(reader, out, sizeof out, &len, 20), SUBETHA_E_TIMEOUT);
+    EXPECT_CODE(subetha_channel_try_recv(reader, out, sizeof out - 1, &len), SUBETHA_E_BUFFER_TOO_SMALL);
+
+    /* An item travels with its length: the longest there is, a short one,
+     * and an empty one. */
+    uint8_t long_item[SUBETHA_CHANNEL_ITEM_MAX + 1];
+    memset(long_item, 0x5A, sizeof long_item);
+    EXPECT_CODE(subetha_channel_try_send(sender, long_item, sizeof long_item), SUBETHA_E_RING_PAYLOAD_TOO_LARGE);
+    EXPECT_CODE(subetha_channel_try_send(sender, long_item, SUBETHA_CHANNEL_ITEM_MAX), SUBETHA_OK);
+    EXPECT_CODE(subetha_channel_send_wait(sender, (const uint8_t *)"hello", 5, 1000), SUBETHA_OK);
+    EXPECT_CODE(subetha_channel_try_send(sender, NULL, 0), SUBETHA_OK);
+    for (uint8_t i = 0; i < 5; i++) {
+        EXPECT_CODE(subetha_channel_try_send(sender, &i, 1), SUBETHA_OK);
+    }
+    EXPECT_CODE(subetha_channel_try_send(sender, long_item, 1), SUBETHA_E_RING_FULL);
+    EXPECT_CODE(subetha_channel_send_wait(sender, long_item, 1, 20), SUBETHA_E_TIMEOUT);
+
+    EXPECT_CODE(subetha_channel_try_recv(reader, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(len == SUBETHA_CHANNEL_ITEM_MAX && out[0] == 0x5A && out[SUBETHA_CHANNEL_ITEM_MAX - 1] == 0x5A);
+    EXPECT_CODE(subetha_channel_recv_wait(reader, out, sizeof out, &len, 1000), SUBETHA_OK);
+    CHECK(len == 5 && memcmp(out, "hello", 5) == 0);
+    EXPECT_CODE(subetha_channel_recv_wait(reader, out, sizeof out, &len, 0), SUBETHA_OK);
+    CHECK(len == 0);
+    for (uint8_t i = 0; i < 5; i++) {
+        EXPECT_CODE(subetha_channel_recv_wait(reader, out, sizeof out, &len, SUBETHA_WAIT_FOREVER), SUBETHA_OK);
+        CHECK(len == 1 && out[0] == i);
+    }
+    EXPECT_CODE(subetha_channel_try_recv(sender, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
+
+    /* A batch carries a length per item each way. */
+    const uint8_t batch[3][8] = {{'a'}, {'b', 'b'}, {'c', 'c', 'c'}};
+    const size_t batch_lens[3] = {1, 2, 3};
+    size_t done = 0;
+    EXPECT_CODE(subetha_channel_try_send_many(sender, &batch[0][0], sizeof batch[0], batch_lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3);
+    uint8_t slots[3][SUBETHA_CHANNEL_ITEM_MAX];
+    size_t slot_lens[3] = {0, 0, 0};
+    EXPECT_CODE(subetha_channel_try_recv_many(reader, &slots[0][0], sizeof slots[0], slot_lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3 && slot_lens[0] == 1 && slot_lens[1] == 2 && slot_lens[2] == 3);
+    CHECK(slots[0][0] == 'a' && slots[1][1] == 'b' && slots[2][2] == 'c');
+    EXPECT_CODE(subetha_ring_try_push(sender, 0, out, 1), SUBETHA_E_WRONG_KIND);
+    EXPECT_CODE(subetha_handle_destroy(reader), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(sender), SUBETHA_OK);
+
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_channel_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 3 && report.missing == 0 && report.failed == 0);
+    EXPECT_CODE(subetha_channel_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 0 && report.missing == 3);
+}
+
+static void test_observe(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-observed.bin", scratch_prefix);
+    subetha_handle map = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_hashmap_create(path, 64, 4, 8, SUBETHA_MODE_STRICT, &map), SUBETHA_OK);
+    EXPECT_CODE(subetha_observation_stats(map, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_observe(map), SUBETHA_OK);
+    EXPECT_CODE(subetha_observe(map), SUBETHA_E_INVALID_ARGUMENT);
+    for (uint32_t k = 0; k < 5; k++) {
+        uint64_t value = k;
+        uint64_t got = 0;
+        size_t len = 0;
+        EXPECT_CODE(subetha_hashmap_insert(map, (const uint8_t *)&k, sizeof k, (const uint8_t *)&value, sizeof value, NULL),
+                    SUBETHA_OK);
+        EXPECT_CODE(subetha_hashmap_get(map, (const uint8_t *)&k, sizeof k, (uint8_t *)&got, sizeof got, &len), SUBETHA_OK);
+    }
+    EXPECT_CODE(subetha_sidecar_scan_now(), SUBETHA_OK);
+    subetha_instance_stats stats;
+    EXPECT_CODE(subetha_observation_stats(map, &stats), SUBETHA_OK);
+    CHECK(stats.ops_observed == 10 && stats.op_kind_counts[1] == 5 && stats.op_kind_counts[2] == 5);
+    uint64_t count = 0, cap = 0, nodes = 0;
+    EXPECT_CODE(subetha_sidecar_instance_count(&count), SUBETHA_OK);
+    CHECK(count >= 1);
+    EXPECT_CODE(subetha_sidecar_max_instances(&cap), SUBETHA_OK);
+    EXPECT_CODE(subetha_sidecar_set_max_instances(cap), SUBETHA_OK);
+    EXPECT_CODE(subetha_sidecar_node_count(&nodes), SUBETHA_OK);
+    CHECK(cap >= count && nodes >= 1);
+    EXPECT_CODE(subetha_unobserve(map), SUBETHA_OK);
+    EXPECT_CODE(subetha_unobserve(map), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_observe(map), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(map), SUBETHA_OK);
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_hashmap_unlink(path, &report), SUBETHA_OK);
+}
+
+static void test_kv_map(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-kvmap.bin", scratch_prefix);
+    subetha_handle map = SUBETHA_HANDLE_NONE;
+    subetha_handle again = SUBETHA_HANDLE_NONE;
+    subetha_handle wrong = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_kv_map_create(path, 0, 1, 1, SUBETHA_MODE_STRICT, &map), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_kv_map_create(path, 8, 0, 1, SUBETHA_MODE_STRICT, &map), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_kv_map_create(path, 6, 1, 1, SUBETHA_MODE_STRICT, &map), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(map, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_KV_MAP);
+    /* Six rounds up to eight, so a second handle naming eight attaches to
+     * the same map and one naming sixteen is refused. */
+    EXPECT_CODE(subetha_kv_map_create(path, 8, 1, 1, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
+    EXPECT_CODE(subetha_kv_map_create(path, 16, 1, 1, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_LAYOUT_MISMATCH);
+
+    bool fresh = false;
+    uint64_t value = 0;
+    EXPECT_CODE(subetha_kv_map_insert(map, 7, 70, &fresh), SUBETHA_OK);
+    CHECK(fresh);
+    EXPECT_CODE(subetha_kv_map_insert(again, 7, 71, &fresh), SUBETHA_OK);
+    CHECK(!fresh);
+    EXPECT_CODE(subetha_kv_map_get(map, 7, &value), SUBETHA_OK);
+    CHECK(value == 71);
+    EXPECT_CODE(subetha_kv_map_get(map, 8, &value), SUBETHA_E_MAP_KEY_ABSENT);
+    CHECK(value == 71);
+
+    const uint64_t keys[3] = {1, 2, 1};
+    const uint64_t values[3] = {10, 20, 11};
+    bool flags[3] = {false, false, true};
+    size_t done = 0;
+    EXPECT_CODE(subetha_kv_map_insert_many(map, keys, values, 3, flags, &done), SUBETHA_OK);
+    CHECK(done == 3 && flags[0] && flags[1] && !flags[2]);
+    const uint64_t asked[3] = {2, 9, 1};
+    uint64_t got[3] = {0, 99, 0};
+    bool present[3] = {false, true, false};
+    EXPECT_CODE(subetha_kv_map_get_many(map, asked, 3, got, present), SUBETHA_OK);
+    CHECK(present[0] && !present[1] && present[2]);
+    CHECK(got[0] == 20 && got[1] == 99 && got[2] == 11);
+
+    subetha_kv_map_stats stats;
+    EXPECT_CODE(subetha_kv_map_read_stats(map, &stats), SUBETHA_OK);
+    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.capacity == 8 && stats.len == 3);
+    EXPECT_CODE(subetha_handle_destroy(again), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(map), SUBETHA_OK);
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_kv_map_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 1);
+}
+
+static void test_handle_table(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-handletable.bin", scratch_prefix);
+    subetha_handle table = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE, wrong = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_handle_table_create(path, 0, SUBETHA_MODE_STRICT, &table), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_handle_table_open(path, 2, SUBETHA_MODE_STRICT, &table), SUBETHA_E_RING_IO);
+    EXPECT_CODE(subetha_handle_table_create(path, 2, SUBETHA_MODE_STRICT, &table), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(table, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_HANDLE_TABLE);
+    EXPECT_CODE(subetha_observe(table), SUBETHA_OK);
+    /* A second handle on the file shares the values; another capacity is
+     * refused. */
+    EXPECT_CODE(subetha_handle_table_open(path, 2, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_table_open(path, 4, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_LAYOUT_MISMATCH);
+
+    /* A handle names one value for its life: a removed one stays dead after
+     * its slot is reused, a short buffer is told the length it needs with
+     * the value left in place, and a full table is refused. */
+    uint64_t alpha = 0, beta = 0, gamma = 0;
+    uint8_t buf[SUBETHA_HANDLE_TABLE_VALUE_MAX];
+    uint8_t short_buf[2];
+    size_t len = 0;
+    bool live = false;
+    EXPECT_CODE(subetha_handle_table_insert(table, (const uint8_t *)"alpha", 5, &alpha), SUBETHA_OK);
+    CHECK(alpha != 0);
+    EXPECT_CODE(subetha_handle_table_insert(again, (const uint8_t *)"beta", 4, &beta), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_table_insert(table, (const uint8_t *)"x", 1, &gamma), SUBETHA_E_MAP_FULL);
+    EXPECT_CODE(subetha_handle_table_get(table, beta, buf, sizeof buf, &len), SUBETHA_OK);
+    CHECK(len == 4 && memcmp(buf, "beta", 4) == 0);
+    EXPECT_CODE(subetha_handle_table_remove(table, alpha, short_buf, sizeof short_buf, &len), SUBETHA_E_BUFFER_TOO_SMALL);
+    CHECK(len == 5);
+    EXPECT_CODE(subetha_handle_table_contains(table, alpha, &live), SUBETHA_OK);
+    CHECK(live);
+    EXPECT_CODE(subetha_handle_table_remove(again, alpha, buf, sizeof buf, &len), SUBETHA_OK);
+    CHECK(len == 5 && memcmp(buf, "alpha", 5) == 0);
+    EXPECT_CODE(subetha_handle_table_insert(table, (const uint8_t *)"gamma", 5, &gamma), SUBETHA_OK);
+    CHECK(gamma != alpha);
+    len = 99;
+    EXPECT_CODE(subetha_handle_table_get(table, alpha, buf, sizeof buf, &len), SUBETHA_E_MAP_KEY_ABSENT);
+    CHECK(len == 99);
+    EXPECT_CODE(subetha_handle_table_contains(table, alpha, &live), SUBETHA_OK);
+    CHECK(!live);
+
+    /* A batch insert stops at the full table; a batch get answers every
+     * handle, present or not. */
+    EXPECT_CODE(subetha_handle_table_remove(table, gamma, buf, sizeof buf, &len), SUBETHA_OK);
+    const uint8_t values[2][4] = {{'o', 'n', 'e'}, {'t', 'w', 'o', 's'}};
+    const size_t lens[2] = {3, 4};
+    uint64_t handles[2] = {0, 0};
+    size_t done = 0;
+    EXPECT_CODE(subetha_handle_table_insert_many(table, &values[0][0], sizeof values[0], lens, 2, handles, &done), SUBETHA_OK);
+    CHECK(done == 1 && handles[0] != 0 && handles[1] == 0);
+    uint64_t asked[3];
+    asked[0] = handles[0];
+    asked[1] = alpha;
+    asked[2] = beta;
+    uint8_t got[3][SUBETHA_HANDLE_TABLE_VALUE_MAX];
+    size_t got_lens[3] = {0, 99, 0};
+    bool present[3] = {false, true, false};
+    EXPECT_CODE(subetha_handle_table_get_many(table, asked, 3, &got[0][0], sizeof got[0], got_lens, present), SUBETHA_OK);
+    CHECK(present[0] && !present[1] && present[2]);
+    CHECK(got_lens[0] == 3 && got_lens[1] == 99 && got_lens[2] == 4);
+    CHECK(memcmp(got[0], "one", 3) == 0 && memcmp(got[2], "beta", 4) == 0);
+
+    subetha_handle_table_stats stats;
+    EXPECT_CODE(subetha_handle_table_read_stats(table, &stats), SUBETHA_OK);
+    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.capacity == 2 && stats.len == 2);
+    EXPECT_CODE(subetha_handle_table_flush(table), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_table_flush_async(table), SUBETHA_OK);
+    EXPECT_CODE(subetha_unobserve(table), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(again), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(table), SUBETHA_OK);
+
+    /* A reset empties the table, so no handle names anything. */
+    EXPECT_CODE(subetha_handle_table_reset(path, 2, SUBETHA_MODE_STRICT, &table), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_table_contains(table, beta, &live), SUBETHA_OK);
+    CHECK(!live);
+    EXPECT_CODE(subetha_handle_destroy(table), SUBETHA_OK);
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_handle_table_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 1 && report.failed == 0);
+}
+
+static void test_work_queue(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-workqueue.bin", scratch_prefix);
+    subetha_handle owner = SUBETHA_HANDLE_NONE;
+    subetha_handle thief = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_work_queue_create(path, 0, 1, SUBETHA_MODE_STRICT, &owner), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_work_queue_create(path, 4, 0, SUBETHA_MODE_STRICT, &owner), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_work_queue_steal_from(path, SUBETHA_MODE_STRICT, &thief), SUBETHA_E_IO);
+    EXPECT_CODE(subetha_work_queue_create(path, 3, 1, SUBETHA_MODE_STRICT, &owner), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(owner, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_WORK_QUEUE);
+    EXPECT_CODE(subetha_work_queue_steal_from(path, SUBETHA_MODE_STRICT, &thief), SUBETHA_OK);
+
+    uint8_t out[SUBETHA_WORK_QUEUE_ITEM_MAX];
+    size_t len = 0;
+    EXPECT_CODE(subetha_work_queue_pop(owner, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_work_queue_steal(thief, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_work_queue_push(owner, (const uint8_t *)"one", 3), SUBETHA_OK);
+    EXPECT_CODE(subetha_work_queue_push(owner, (const uint8_t *)"two", 3), SUBETHA_OK);
+    EXPECT_CODE(subetha_work_queue_push(thief, (const uint8_t *)"x", 1), SUBETHA_E_DEQUE_NOT_OWNER);
+    EXPECT_CODE(subetha_work_queue_pop(thief, out, sizeof out, &len), SUBETHA_E_DEQUE_NOT_OWNER);
+    /* A thief takes the oldest and the owner the newest. */
+    EXPECT_CODE(subetha_work_queue_steal(thief, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(len == 3 && memcmp(out, "one", 3) == 0);
+    EXPECT_CODE(subetha_work_queue_pop(owner, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(len == 3 && memcmp(out, "two", 3) == 0);
+
+    const uint8_t batch[3][4] = {{'a'}, {'b', 'b'}, {'c', 'c', 'c'}};
+    const size_t batch_lens[3] = {1, 2, 3};
+    size_t done = 0;
+    EXPECT_CODE(subetha_work_queue_push_many(owner, &batch[0][0], sizeof batch[0], batch_lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3);
+    EXPECT_CODE(subetha_work_queue_push_many(thief, &batch[0][0], sizeof batch[0], batch_lens, 3, &done), SUBETHA_E_DEQUE_NOT_OWNER);
+    CHECK(done == 0);
+    uint8_t slots[4][SUBETHA_WORK_QUEUE_ITEM_MAX];
+    size_t slot_lens[4] = {0, 0, 0, 0};
+    EXPECT_CODE(subetha_work_queue_steal_many(thief, &slots[0][0], sizeof slots[0], slot_lens, 4, &done), SUBETHA_OK);
+    CHECK(done == 3 && slot_lens[0] == 1 && slot_lens[1] == 2 && slot_lens[2] == 3);
+    CHECK(slots[0][0] == 'a' && memcmp(slots[2], "ccc", 3) == 0);
+
+    subetha_work_queue_stats stats;
+    EXPECT_CODE(subetha_work_queue_read_stats(thief, &stats), SUBETHA_OK);
+    CHECK(stats.role == SUBETHA_DEQUE_THIEF && stats.mode == SUBETHA_MODE_STRICT);
+    EXPECT_CODE(subetha_handle_destroy(thief), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(owner), SUBETHA_OK);
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_work_queue_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 1);
+}
+
+static void test_reorder_window(void)
+{
+    subetha_handle w = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_reorder_window_create(2, 8, SUBETHA_MODE_STRICT, &w), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(w, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_REORDER_WINDOW);
+    uint8_t out[SUBETHA_REORDER_ITEM_MAX];
+    size_t len = 0;
+    uint64_t stamp = 0;
+    EXPECT_CODE(subetha_reorder_window_push(w, 20, (const uint8_t *)"b", 1), SUBETHA_OK);
+    EXPECT_CODE(subetha_reorder_window_push(w, 10, (const uint8_t *)"a", 1), SUBETHA_OK);
+    /* Two held and a window of two: nothing is released yet. */
+    EXPECT_CODE(subetha_reorder_window_take(w, out, sizeof out, &len, &stamp), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_reorder_window_push(w, 30, (const uint8_t *)"cc", 2), SUBETHA_OK);
+    EXPECT_CODE(subetha_reorder_window_take(w, out, sizeof out, &len, &stamp), SUBETHA_OK);
+    CHECK(stamp == 10 && len == 1 && out[0] == 'a');
+    uint8_t long_item[SUBETHA_REORDER_ITEM_MAX + 1];
+    memset(long_item, 1, sizeof long_item);
+    EXPECT_CODE(subetha_reorder_window_push(w, 40, long_item, sizeof long_item), SUBETHA_E_RING_PAYLOAD_TOO_LARGE);
+    EXPECT_CODE(subetha_reorder_window_flush(w, out, sizeof out, &len, &stamp), SUBETHA_OK);
+    CHECK(stamp == 20 && len == 1);
+    EXPECT_CODE(subetha_reorder_window_flush(w, out, sizeof out, &len, &stamp), SUBETHA_OK);
+    CHECK(stamp == 30 && len == 2);
+    EXPECT_CODE(subetha_reorder_window_flush(w, out, sizeof out, &len, &stamp), SUBETHA_E_RING_EMPTY);
+
+    const uint64_t stamps[3] = {3, 1, 2};
+    const uint8_t batch[3][4] = {{'c', 'c', 'c'}, {'a'}, {'b', 'b'}};
+    const size_t batch_lens[3] = {3, 1, 2};
+    size_t done = 0;
+    EXPECT_CODE(subetha_reorder_window_push_many(w, stamps, &batch[0][0], sizeof batch[0], batch_lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3);
+    uint8_t slots[4][SUBETHA_REORDER_ITEM_MAX];
+    size_t slot_lens[4] = {0, 0, 0, 0};
+    uint64_t slot_stamps[4] = {0, 0, 0, 0};
+    EXPECT_CODE(subetha_reorder_window_flush_many(w, &slots[0][0], sizeof slots[0], slot_lens, slot_stamps, 4, &done), SUBETHA_OK);
+    CHECK(done == 3 && slot_stamps[0] == 1 && slot_stamps[1] == 2 && slot_stamps[2] == 3);
+    CHECK(slot_lens[0] == 1 && slot_lens[2] == 3 && slots[2][0] == 'c');
+
+    EXPECT_CODE(subetha_reorder_window_widen_to(w, 64), SUBETHA_OK);
+    subetha_reorder_window_stats stats;
+    EXPECT_CODE(subetha_reorder_window_read_stats(w, &stats), SUBETHA_OK);
+    CHECK(stats.window == 64 && stats.held == 0 && stats.mode == SUBETHA_MODE_STRICT);
+    EXPECT_CODE(subetha_handle_destroy(w), SUBETHA_OK);
+}
+
+static void test_adaptive_queue(const char *scratch_prefix)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s-adaptive", scratch_prefix);
+    subetha_handle q = SUBETHA_HANDLE_NONE;
+    const uint32_t per = SUBETHA_QOS_PER_PRODUCER;
+    EXPECT_CODE(subetha_adaptive_queue_create(path, 0, 1, 1, per, SUBETHA_AUTO_ORDER_NEVER, SUBETHA_MODE_STRICT, &q),
+                SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_adaptive_queue_create(path, 4, 1, 1, 7, SUBETHA_AUTO_ORDER_NEVER, SUBETHA_MODE_STRICT, &q),
+                SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_adaptive_queue_create(path, 4, 1, 1, per, -0.5, SUBETHA_MODE_STRICT, &q), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_adaptive_queue_create(path, 3, 1, 1, per, 1000.0, SUBETHA_MODE_STRICT, &q), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(q, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_ADAPTIVE_QUEUE);
+
+    uint8_t out[SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX];
+    size_t len = 0;
+    EXPECT_CODE(subetha_adaptive_queue_try_recv(q, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
+    EXPECT_CODE(subetha_adaptive_queue_recv_wait(q, out, sizeof out, &len, 20), SUBETHA_E_TIMEOUT);
+    EXPECT_CODE(subetha_adaptive_queue_try_send(q, (const uint8_t *)"first", 5), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_queue_send_wait(q, (const uint8_t *)"second", 6, 1000), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_queue_try_recv(q, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(len == 5 && memcmp(out, "first", 5) == 0);
+    EXPECT_CODE(subetha_adaptive_queue_recv_wait(q, out, sizeof out, &len, 1000), SUBETHA_OK);
+    CHECK(len == 6 && memcmp(out, "second", 6) == 0);
+
+    /* Three rounds up to four, which a batch of ten overfills. */
+    uint8_t batch[10][4];
+    size_t batch_lens[10];
+    for (int i = 0; i < 10; i++) {
+        memset(batch[i], 0, sizeof batch[i]);
+        batch[i][0] = (uint8_t)('a' + i);
+        batch_lens[i] = 1;
+    }
+    size_t done = 0;
+    EXPECT_CODE(subetha_adaptive_queue_try_send_many(q, &batch[0][0], sizeof batch[0], batch_lens, 10, &done), SUBETHA_OK);
+    size_t sent = done;
+    CHECK(sent > 0 && sent < 10);
+    EXPECT_CODE(subetha_adaptive_queue_try_send_many(q, &batch[0][0], sizeof batch[0], batch_lens, 1, &done), SUBETHA_E_RING_FULL);
+    CHECK(done == 0);
+    uint8_t slots[16][SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX];
+    size_t slot_lens[16];
+    EXPECT_CODE(subetha_adaptive_queue_try_recv_many(q, &slots[0][0], sizeof slots[0], slot_lens, 16, &done), SUBETHA_OK);
+    CHECK(done == sent && slots[0][0] == 'a' && slot_lens[0] == 1);
+
+    subetha_adaptive_queue_stats stats;
+    EXPECT_CODE(subetha_adaptive_queue_read_stats(q, &stats), SUBETHA_OK);
+    CHECK(stats.shape == SUBETHA_ADAPTIVE_SHAPE_RING && stats.ordering == per && stats.batch_share > 0.0);
+    uint64_t generation = stats.shape_generation;
+    EXPECT_CODE(subetha_adaptive_queue_change_shape_to(q, SUBETHA_ADAPTIVE_SHAPE_WORK_STEALING), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_queue_change_shape_to(q, 9), SUBETHA_E_INVALID_ARGUMENT);
+    bool changed = true;
+    uint32_t shape = 99;
+    EXPECT_CODE(subetha_adaptive_queue_maybe_change_shape(q, &changed, &shape), SUBETHA_OK);
+    CHECK(shape == SUBETHA_ADAPTIVE_SHAPE_RING || shape == SUBETHA_ADAPTIVE_SHAPE_WORK_STEALING);
+    EXPECT_CODE(subetha_adaptive_queue_set_ordering(q, SUBETHA_QOS_GLOBAL_FIFO), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_queue_read_stats(q, &stats), SUBETHA_OK);
+    CHECK(stats.shape_generation > generation && stats.ordering == SUBETHA_QOS_GLOBAL_FIFO);
+    EXPECT_CODE(subetha_handle_destroy(q), SUBETHA_OK);
+    /* Destroying the handle removed the queue's files, so an unlink finds
+     * none of them. */
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_adaptive_queue_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 0 && report.failed == 0);
+}
+
+static void test_bloom_values(void)
+{
+    /* Both filters are values the caller holds: no handle, nothing to
+     * destroy. */
+    uint64_t tiny = 0;
+    subetha_fine_bloom fine;
+    memset(&fine, 0, sizeof fine);
+    bool found = false;
+    EXPECT_CODE(subetha_tiny_bloom_insert(&tiny, (const uint8_t *)"alpha", 5), SUBETHA_OK);
+    EXPECT_CODE(subetha_tiny_bloom_contains(tiny, (const uint8_t *)"alpha", 5, &found), SUBETHA_OK);
+    CHECK(found);
+    EXPECT_CODE(subetha_tiny_bloom_insert(NULL, (const uint8_t *)"x", 1), SUBETHA_E_INVALID_ARGUMENT);
+    CHECK(subetha_tiny_bloom_set_bits(tiny) > 0 && subetha_tiny_bloom_set_bits(tiny) <= 4);
+    CHECK(subetha_tiny_bloom_false_positive_rate(SUBETHA_TINY_BLOOM_SUGGESTED_CAPACITY * 2) >
+          subetha_tiny_bloom_false_positive_rate(SUBETHA_TINY_BLOOM_SUGGESTED_CAPACITY));
+    EXPECT_CODE(subetha_fine_bloom_insert(&fine, (const uint8_t *)"alpha", 5), SUBETHA_OK);
+    found = false;
+    EXPECT_CODE(subetha_fine_bloom_contains(&fine, (const uint8_t *)"alpha", 5, &found), SUBETHA_OK);
+    CHECK(found);
+
+    const uint8_t keys[3][5] = {{'o', 'n', 'e'}, {'t', 'w', 'o'}, {'t', 'h', 'r', 'e', 'e'}};
+    const size_t lens[3] = {3, 3, 5};
+    size_t done = 0;
+    bool flags[3] = {false, false, false};
+    uint64_t tiny_many = 0;
+    subetha_fine_bloom fine_many;
+    memset(&fine_many, 0, sizeof fine_many);
+    EXPECT_CODE(subetha_tiny_bloom_insert_many(&tiny_many, &keys[0][0], sizeof keys[0], lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3);
+    EXPECT_CODE(subetha_tiny_bloom_contains_many(tiny_many, &keys[0][0], sizeof keys[0], lens, 3, flags), SUBETHA_OK);
+    CHECK(flags[0] && flags[1] && flags[2]);
+    EXPECT_CODE(subetha_fine_bloom_insert_many(&fine_many, &keys[0][0], sizeof keys[0], lens, 3, &done), SUBETHA_OK);
+    CHECK(done == 3);
+    flags[0] = flags[1] = flags[2] = false;
+    EXPECT_CODE(subetha_fine_bloom_contains_many(&fine_many, &keys[0][0], sizeof keys[0], lens, 3, flags), SUBETHA_OK);
+    CHECK(flags[0] && flags[1] && flags[2]);
+    /* A batch sets every bit the single insert of the same key sets. */
+    uint64_t one = 0;
+    EXPECT_CODE(subetha_tiny_bloom_insert(&one, (const uint8_t *)"one", 3), SUBETHA_OK);
+    CHECK((one & ~tiny_many) == 0);
+}
+
+static void test_clock_values(void)
+{
+    /* Both clocks are values the caller holds: no handle, nothing to
+     * destroy. A hybrid clock is the subetha_hlc a fence clock answers
+     * with. */
+    subetha_hlc now, next, merged, received;
+    int32_t order = 9;
+    EXPECT_CODE(subetha_hlc_now(&now), SUBETHA_OK);
+    CHECK(now.physical_us > 0 && now.logical == 0);
+    EXPECT_CODE(subetha_hlc_advance(now, now.physical_us, &next), SUBETHA_OK);
+    CHECK(next.physical_us == now.physical_us && next.logical == 1);
+    EXPECT_CODE(subetha_hlc_compare(now, next, &order), SUBETHA_OK);
+    CHECK(order == -1);
+    received.physical_us = next.physical_us;
+    received.logical = 7;
+    EXPECT_CODE(subetha_hlc_merge(next, received, 0, &merged), SUBETHA_OK);
+    CHECK(merged.physical_us == next.physical_us && merged.logical == 8);
+    EXPECT_CODE(subetha_hlc_compare(merged, received, &order), SUBETHA_OK);
+    CHECK(order == 1);
+    EXPECT_CODE(subetha_hlc_compare(merged, merged, &order), SUBETHA_OK);
+    CHECK(order == 0);
+    EXPECT_CODE(subetha_hlc_now(NULL), SUBETHA_E_INVALID_ARGUMENT);
+
+    /* A step from a logical part at UINT64_MAX is refused and writes
+     * nothing, since no reading orders after it. */
+    subetha_hlc top = {100, UINT64_MAX}, low = {100, 0};
+    next = now;
+    EXPECT_CODE(subetha_hlc_advance(top, 100, &next), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_hlc_merge(low, top, 0, &next), SUBETHA_E_INVALID_ARGUMENT);
+    CHECK(next.physical_us == now.physical_us && next.logical == now.logical);
+    EXPECT_CODE(subetha_hlc_advance(top, 101, &next), SUBETHA_OK);
+    CHECK(next.physical_us == 101 && next.logical == 0);
+
+    /* A causal clock is sixteen counts, all zero before anything has
+     * happened. Two participants that each tick are concurrent, and the
+     * merge of the two happened after both. */
+    subetha_causal_clock a, b, both;
+    memset(&a, 0, sizeof a);
+    memset(&b, 0, sizeof b);
+    EXPECT_CODE(subetha_causal_clock_tick(&a, 0), SUBETHA_OK);
+    EXPECT_CODE(subetha_causal_clock_tick(&b, SUBETHA_CAUSAL_CLOCK_NODES - 1), SUBETHA_OK);
+    EXPECT_CODE(subetha_causal_clock_compare(&a, &b, &order), SUBETHA_OK);
+    CHECK(order == SUBETHA_CAUSAL_CONCURRENT);
+    both = a;
+    EXPECT_CODE(subetha_causal_clock_merge(&both, &b), SUBETHA_OK);
+    CHECK(both.counts[0] == 1 && both.counts[SUBETHA_CAUSAL_CLOCK_NODES - 1] == 1);
+    EXPECT_CODE(subetha_causal_clock_compare(&a, &both, &order), SUBETHA_OK);
+    CHECK(order == SUBETHA_CAUSAL_BEFORE);
+    EXPECT_CODE(subetha_causal_clock_compare(&both, &b, &order), SUBETHA_OK);
+    CHECK(order == SUBETHA_CAUSAL_AFTER);
+    EXPECT_CODE(subetha_causal_clock_compare(&both, &both, &order), SUBETHA_OK);
+    CHECK(order == SUBETHA_CAUSAL_EQUAL);
+    EXPECT_CODE(subetha_causal_clock_merge(&both, &both), SUBETHA_OK);
+    CHECK(both.counts[0] == 1 && both.counts[SUBETHA_CAUSAL_CLOCK_NODES - 1] == 1);
+
+    /* A node past the sixteen, or a count at UINT64_MAX, is refused with
+     * the clock left as it was. */
+    EXPECT_CODE(subetha_causal_clock_tick(&a, SUBETHA_CAUSAL_CLOCK_NODES), SUBETHA_E_INVALID_ARGUMENT);
+    a.counts[3] = UINT64_MAX;
+    EXPECT_CODE(subetha_causal_clock_tick(&a, 3), SUBETHA_E_INVALID_ARGUMENT);
+    CHECK(a.counts[3] == UINT64_MAX && a.counts[0] == 1);
+    EXPECT_CODE(subetha_causal_clock_merge(&a, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_causal_clock_compare(&a, &b, NULL), SUBETHA_E_INVALID_ARGUMENT);
+}
+
+static void test_link_sensors(void)
+{
+    /* Eight sensors in this process's memory, each a handle of its own
+     * kind, each read in one call into a struct whose values that need
+     * enough data first carry has_ flags. */
+    subetha_handle kind = SUBETHA_HANDLE_NONE, bursts = SUBETHA_HANDLE_NONE, timing = SUBETHA_HANDLE_NONE;
+    subetha_handle shape = SUBETHA_HANDLE_NONE, beat = SUBETHA_HANDLE_NONE, capacity = SUBETHA_HANDLE_NONE;
+    subetha_handle forecast = SUBETHA_HANDLE_NONE, path = SUBETHA_HANDLE_NONE;
+    uint32_t handle_kind = 0, loss_class = 9;
+
+    EXPECT_CODE(subetha_link_loss_kind_create(SUBETHA_MODE_STRICT, &kind), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_kind(kind, &handle_kind), SUBETHA_OK);
+    CHECK(handle_kind == SUBETHA_KIND_LINK_LOSS_KIND);
+    EXPECT_CODE(subetha_link_loss_kind_observe_spacing(kind, 1000.0), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_loss_kind_observe_spacing(kind, -1.0), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_link_loss_kind_observe_delay(kind, 5000.0), SUBETHA_OK);
+    /* A spacing past the window the smallest spacing sets is a queue. */
+    EXPECT_CODE(subetha_link_loss_kind_classify(kind, 1, 5000.0, &loss_class), SUBETHA_OK);
+    CHECK(loss_class == SUBETHA_LINK_LOSS_CONGESTION);
+    subetha_link_loss_kind_reading kr;
+    EXPECT_CODE(subetha_link_loss_kind_read(kind, &kr), SUBETHA_OK);
+    CHECK(kr.mode == SUBETHA_MODE_STRICT && kr.congestion_share > 0.0);
+
+    /* No fit until enough items, losses among them, have been fed. */
+    EXPECT_CODE(subetha_link_loss_bursts_create(SUBETHA_MODE_STRICT, &bursts), SUBETHA_OK);
+    subetha_link_loss_bursts_reading br;
+    EXPECT_CODE(subetha_link_loss_bursts_read(bursts, &br), SUBETHA_OK);
+    CHECK(!br.has_fit && br.samples == 0 && br.mean_run_length == 0.0);
+    bool trace[300];
+    for (int i = 0; i < 300; i++) {
+        trace[i] = (i % 10) < 3;
+    }
+    EXPECT_CODE(subetha_link_loss_bursts_observe_many(bursts, trace, 300), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_loss_bursts_observe(bursts, false), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_loss_bursts_read(bursts, &br), SUBETHA_OK);
+    CHECK(br.has_fit && br.samples == 301 && br.mean_run_length >= 1.0);
+    EXPECT_CODE(subetha_link_timing_observe(bursts, 0, 1), SUBETHA_E_WRONG_KIND);
+
+    /* A receive time that goes back is the clock, not the link: refused
+     * and not counted. */
+    EXPECT_CODE(subetha_link_timing_create(1, SUBETHA_MODE_STRICT, &timing), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_link_timing_create(8, SUBETHA_MODE_STRICT, &timing), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_timing_observe(timing, 0, 1000), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_timing_observe(timing, 1000, 2000), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_timing_observe(timing, 2000, 1500), SUBETHA_E_INVALID_ARGUMENT);
+    subetha_link_timing_reading tr;
+    EXPECT_CODE(subetha_link_timing_read(timing, &tr), SUBETHA_OK);
+    CHECK(tr.window == 8 && tr.samples == 2 && tr.spacing > 0.0);
+
+    double rtts[100];
+    for (int i = 0; i < 100; i++) {
+        rtts[i] = (i % 2) ? 9000.0 : 1000.0;
+    }
+    EXPECT_CODE(subetha_link_round_trip_shape_create(SUBETHA_MODE_STRICT, &shape), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_round_trip_shape_observe_many(shape, rtts, 100), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_round_trip_shape_observe(shape, 1000.0), SUBETHA_OK);
+    subetha_link_round_trip_shape_reading rr;
+    EXPECT_CODE(subetha_link_round_trip_shape_read(shape, &rr), SUBETHA_OK);
+    CHECK(rr.samples == 101 && rr.has_two_groups && rr.two_groups > 5.0 / 9.0);
+
+    /* Flat delays carry no beat. */
+    EXPECT_CODE(subetha_link_periodicity_create(SUBETHA_MODE_STRICT, &beat), SUBETHA_OK);
+    for (uint64_t i = 0; i < 400; i++) {
+        EXPECT_CODE(subetha_link_periodicity_observe(beat, 40000.0, i * 100000), SUBETHA_OK);
+    }
+    subetha_link_periodicity_reading pr;
+    EXPECT_CODE(subetha_link_periodicity_read(beat, &pr), SUBETHA_OK);
+    CHECK(!pr.has_period && pr.period_seconds == 0.0 && !pr.has_seconds_to_next);
+
+    EXPECT_CODE(subetha_link_capacity_create(0, SUBETHA_MODE_STRICT, &capacity), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_link_capacity_create(1400, SUBETHA_MODE_STRICT, &capacity), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_capacity_observe_pair(capacity, 0, 1000.0), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_capacity_observe_pair(capacity, 1, 1100.0), SUBETHA_OK);
+    for (int i = 0; i < 20; i++) {
+        EXPECT_CODE(subetha_link_capacity_observe_train(capacity, 10000.0 + 400.0 * i), SUBETHA_OK);
+    }
+    subetha_link_capacity_reading cr;
+    EXPECT_CODE(subetha_link_capacity_read(capacity, &cr), SUBETHA_OK);
+    CHECK(cr.probe_bytes == 1400 && cr.pairs == 1 && cr.train_probes == 20);
+    /* 1400 bytes arriving 100 microseconds apart is 112 megabits a second. */
+    CHECK(cr.has_link_capacity && cr.link_capacity > 111.9e6 && cr.link_capacity < 112.1e6);
+    CHECK(cr.has_train_rate && cr.has_available && cr.available <= cr.link_capacity);
+    EXPECT_CODE(subetha_link_capacity_reset(capacity), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_capacity_read(capacity, &cr), SUBETHA_OK);
+    CHECK(!cr.has_link_capacity && cr.pairs == 0);
+
+    /* The forecast is in bytes a second. */
+    EXPECT_CODE(subetha_link_forecast_create(SUBETHA_MODE_STRICT, &forecast), SUBETHA_OK);
+    for (int i = 0; i < 10; i++) {
+        EXPECT_CODE(subetha_link_forecast_observe(forecast, 125000, 1.0), SUBETHA_OK);
+    }
+    EXPECT_CODE(subetha_link_forecast_observe(forecast, 1, 0.0), SUBETHA_E_INVALID_ARGUMENT);
+    subetha_link_forecast_reading fr;
+    EXPECT_CODE(subetha_link_forecast_read(forecast, &fr), SUBETHA_OK);
+    CHECK(fr.mean_rate == 125000.0 && fr.next_rate > 0.0 && fr.next_rate < fr.mean_rate);
+
+    EXPECT_CODE(subetha_link_path_changes_create(SUBETHA_MODE_STRICT, &path), SUBETHA_OK);
+    subetha_link_path_changes_reading gr;
+    EXPECT_CODE(subetha_link_path_changes_read(path, &gr), SUBETHA_OK);
+    CHECK(!gr.has_last);
+    EXPECT_CODE(subetha_link_path_changes_observe(path, 54, 0, 10), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_path_changes_observe(path, 53, 3, 11), SUBETHA_OK);
+    EXPECT_CODE(subetha_link_path_changes_read(path, &gr), SUBETHA_OK);
+    CHECK(gr.has_last && gr.last_ttl == 53 && gr.last_congestion_mark == 3 && gr.last_hops == 11);
+    CHECK(gr.route_movement == 1.0 && gr.marked_share > 0.0);
+
+    EXPECT_CODE(subetha_handle_destroy(kind), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(bursts), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(timing), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(shape), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(beat), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(capacity), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(forecast), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(path), SUBETHA_OK);
+}
+
+/* What a C policy's callbacks saw. decide runs on the sidecar's scan
+ * thread; subetha_sidecar_scan_now returns once that scan is done. */
+typedef struct policy_seen {
+    int decides;
+    int releases;
+} policy_seen;
+
+static int32_t ctest_move_to_five(void *context, const subetha_instance_stats *stats, uint32_t current_tag,
+                                  uint32_t *out_tag)
+{
+    policy_seen *seen = (policy_seen *)context;
+    (void)current_tag;
+    seen->decides++;
+    if (stats->ops_observed == 0) {
+        return SUBETHA_POLICY_STAY;
+    }
+    *out_tag = 5;
+    return SUBETHA_POLICY_MOVE;
+}
+
+static void ctest_release(void *context)
+{
+    ((policy_seen *)context)->releases++;
+}
+
+static void test_custom_policy(void)
+{
+    /* An adaptive object of the caller's own under a policy written in C:
+     * the policy moves the tag, and release runs once the registration
+     * has ended. */
+    policy_seen seen = {0, 0};
+    subetha_handle adaptive = SUBETHA_HANDLE_NONE;
+    bool taken = true;
+    uint32_t tag = 9;
+    uint64_t errors = 9;
+    EXPECT_CODE(subetha_adaptive_create(SUBETHA_MODE_STRICT, &adaptive), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_record(adaptive, 1, 10, false, false, &taken), SUBETHA_OK);
+    CHECK(!taken);
+    EXPECT_CODE(subetha_observe_with_policy(adaptive, NULL, NULL, &seen), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_observe_with_policy(adaptive, ctest_move_to_five, ctest_release, &seen), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_record(adaptive, 1, 10, true, false, &taken), SUBETHA_OK);
+    CHECK(taken);
+    EXPECT_CODE(subetha_sidecar_scan_now(), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_tag(adaptive, &tag), SUBETHA_OK);
+    CHECK(tag == 5 && seen.decides >= 1);
+    EXPECT_CODE(subetha_observation_policy_errors(adaptive, &errors), SUBETHA_OK);
+    CHECK(errors == 0);
+    CHECK(seen.releases == 0);
+    EXPECT_CODE(subetha_unobserve(adaptive), SUBETHA_OK);
+    CHECK(seen.releases == 1);
+    EXPECT_CODE(subetha_adaptive_set_tag(adaptive, 2), SUBETHA_OK);
+    EXPECT_CODE(subetha_adaptive_tag(adaptive, &tag), SUBETHA_OK);
+    CHECK(tag == 2);
+    EXPECT_CODE(subetha_handle_destroy(adaptive), SUBETHA_OK);
+    CHECK(seen.releases == 1);
 }
 
 static void test_work_deque(const char *scratch_prefix)
@@ -2010,10 +2817,10 @@ static void test_shared_vec(const char *scratch_prefix)
     const subetha_element_layout layout = {24, 8, 0x5645433234ULL};
     const subetha_element_layout other_tag = {24, 8, 1};
     const subetha_element_layout wide = {24, 128, 0x5645433234ULL};
-    EXPECT_CODE(subetha_vec_create(path, 0, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_vec_create(path, 4, NULL, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_vec_open(path, 4, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
-    EXPECT_CODE(subetha_vec_create(path, 4, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
+    EXPECT_CODE(subetha_vec_create(path, 0, 4, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_vec_create(path, 4, 4, NULL, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_vec_open(path, 4, 4, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
+    EXPECT_CODE(subetha_vec_create(path, 4, 4, &layout, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     uint32_t kind = 0;
     EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
     CHECK(kind == SUBETHA_KIND_VEC);
@@ -2044,16 +2851,17 @@ static void test_shared_vec(const char *scratch_prefix)
     CHECK(out[0] == 42);
 
     /* A second handle and a read-only one see the elements; another
-     * layout, capacity or alignment is refused. */
-    EXPECT_CODE(subetha_vec_open(path, 4, &layout, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
-    EXPECT_CODE(subetha_vec_open(path, 4, &other_tag, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
-    EXPECT_CODE(subetha_vec_open(path, 8, &layout, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
-    EXPECT_CODE(subetha_vec_open(path, 4, &wide, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
-    EXPECT_CODE(subetha_vec_open_read_only(path, 4, &layout, SUBETHA_MODE_STRICT, &reader), SUBETHA_OK);
+     * layout, capacity, writer table or alignment is refused. */
+    EXPECT_CODE(subetha_vec_open(path, 4, 4, &layout, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
+    EXPECT_CODE(subetha_vec_open(path, 4, 4, &other_tag, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_vec_open(path, 8, 4, &layout, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_vec_open(path, 4, 5, &layout, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_vec_open(path, 4, 4, &wide, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_vec_open_read_only(path, 4, 4, &layout, SUBETHA_MODE_STRICT, &reader), SUBETHA_OK);
     subetha_vec_stats stats;
     EXPECT_CODE(subetha_vec_read_stats(reader, &stats), SUBETHA_OK);
     CHECK(!stats.writable && stats.capacity == 4 && stats.len == 4 && stats.element_size == 24);
-    CHECK(stats.alignment == 8 && stats.tag == layout.tag && stats.slot_stride == 64);
+    CHECK(stats.alignment == 8 && stats.tag == layout.tag && stats.slot_stride == 128);
     EXPECT_CODE(subetha_vec_get(reader, 2, out, sizeof out, &len), SUBETHA_OK);
     CHECK(out[0] == 42);
     EXPECT_CODE(subetha_vec_push_back(reader, element, sizeof element, NULL), SUBETHA_E_READ_ONLY);
@@ -2080,9 +2888,9 @@ static void test_shared_vec(const char *scratch_prefix)
 
     /* A reset lays out an empty vec; a wide alignment gets its own slot
      * geometry. */
-    EXPECT_CODE(subetha_vec_reset(path, 2, &wide, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
+    EXPECT_CODE(subetha_vec_reset(path, 2, 4, &wide, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     EXPECT_CODE(subetha_vec_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.len == 0 && stats.capacity == 2 && stats.alignment == 128 && stats.slot_stride == 256);
+    CHECK(stats.len == 0 && stats.capacity == 2 && stats.alignment == 128 && stats.slot_stride == 384);
     EXPECT_CODE(subetha_vec_push_back(h, element, sizeof element, &index), SUBETHA_OK);
     EXPECT_CODE(subetha_vec_get(h, 0, out, sizeof out, &len), SUBETHA_OK);
     CHECK(out[0] == 42);
@@ -2142,7 +2950,7 @@ static void test_shared_slab(const char *scratch_prefix)
     subetha_slab_stats stats;
     EXPECT_CODE(subetha_slab_read_stats(reader, &stats), SUBETHA_OK);
     CHECK(!stats.writable && stats.capacity == 4 && stats.element_size == 100 && stats.alignment == 8);
-    CHECK(stats.tag == layout.tag && stats.slot_stride == 128);
+    CHECK(stats.tag == layout.tag && stats.slot_stride == 256);
     EXPECT_CODE(subetha_slab_get(reader, 3, out, sizeof out, &len), SUBETHA_OK);
     CHECK(out[0] == 7);
     EXPECT_CODE(subetha_slab_set(reader, 3, record, sizeof record), SUBETHA_E_READ_ONLY);
@@ -2160,7 +2968,7 @@ static void test_shared_slab(const char *scratch_prefix)
      * geometry. */
     EXPECT_CODE(subetha_slab_reset(path, 2, &wide, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     EXPECT_CODE(subetha_slab_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.capacity == 2 && stats.alignment == 256 && stats.slot_stride == 512);
+    CHECK(stats.capacity == 2 && stats.alignment == 256 && stats.slot_stride == 768);
     EXPECT_CODE(subetha_slab_get(h, 1, out, sizeof out, &len), SUBETHA_OK);
     CHECK(out[0] == 0);
     EXPECT_CODE(subetha_slab_set(h, 1, record, sizeof record), SUBETHA_OK);
@@ -2387,7 +3195,7 @@ static void test_shared_atomics(const char *scratch_prefix)
 static unsigned list_walk_forward(subetha_handle h, uint8_t (*out)[16], unsigned cap)
 {
     unsigned n = 0;
-    uint32_t at = SUBETHA_LIST_HEAD_INDEX;
+    uint64_t at = SUBETHA_LIST_HEAD_INDEX;
     if (subetha_list_first(h, &at) != SUBETHA_OK) {
         return 0;
     }
@@ -2418,8 +3226,8 @@ static void test_shared_list(const char *scratch_prefix)
     EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
     CHECK(kind == SUBETHA_KIND_LIST);
 
-    /* An empty list is the head pointing at itself. */
-    uint32_t first = 99, last = 99;
+    /* An empty list's first and last are the head. */
+    uint64_t first = 99, last = 99;
     uint8_t out[16], value[16];
     size_t len = 0;
     EXPECT_CODE(subetha_list_first(h, &first), SUBETHA_OK);
@@ -2428,8 +3236,8 @@ static void test_shared_list(const char *scratch_prefix)
     EXPECT_CODE(subetha_list_pop_front(h, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
     EXPECT_CODE(subetha_list_pop_back(h, out, sizeof out, &len), SUBETHA_E_RING_EMPTY);
 
-    /* Pushes at both ends; each returns the node's own index. */
-    uint32_t a = 0, b = 0, c = 0;
+    /* Pushes at both ends; each returns the node's own handle. */
+    uint64_t a = 0, b = 0, c = 0;
     memset(value, 2, sizeof value);
     EXPECT_CODE(subetha_list_push_back(h, value, 15, &b), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_list_push_back(h, value, sizeof value, NULL), SUBETHA_E_INVALID_ARGUMENT);
@@ -2443,11 +3251,11 @@ static void test_shared_list(const char *scratch_prefix)
     CHECK(walked[0][0] == 1 && walked[1][0] == 2 && walked[2][0] == 3);
     subetha_list_stats stats;
     EXPECT_CODE(subetha_list_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.capacity == 8 && stats.len == 3 && stats.element_size == 16 && stats.node_size == 24);
+    CHECK(stats.capacity == 8 && stats.len == 3 && stats.element_size == 16 && stats.node_size == 64);
     CHECK(stats.alignment == 4 && stats.tag == layout.tag && stats.mode == SUBETHA_MODE_STRICT);
 
     /* A walk from the back crosses the same nodes in reverse. */
-    uint32_t at = SUBETHA_LIST_HEAD_INDEX;
+    uint64_t at = SUBETHA_LIST_HEAD_INDEX;
     unsigned back = 0;
     EXPECT_CODE(subetha_list_last(h, &at), SUBETHA_OK);
     while (at != SUBETHA_LIST_HEAD_INDEX) {
@@ -2458,7 +3266,7 @@ static void test_shared_list(const char *scratch_prefix)
     }
     CHECK(back == 3);
 
-    /* A removal from the middle keeps the ring whole. */
+    /* A removal from the middle keeps the list whole. */
     EXPECT_CODE(subetha_list_remove(h, b, out, sizeof out, &len), SUBETHA_OK);
     CHECK(len == 16 && out[0] == 2);
     CHECK(list_walk_forward(h, walked, 8) == 2);
@@ -2500,7 +3308,17 @@ static void test_shared_list(const char *scratch_prefix)
     EXPECT_CODE(subetha_list_push_back(h, value, sizeof value, &c), SUBETHA_E_RING_FULL);
     EXPECT_CODE(subetha_list_remove(h, a, out, sizeof out, &len), SUBETHA_OK);
     EXPECT_CODE(subetha_list_push_front(h, value, sizeof value, &c), SUBETHA_OK);
-    CHECK(c == a);
+    /* The freed slot is handed out again, in its next generation, so the
+     * removed node's handle names nothing. */
+    CHECK((uint32_t)c == (uint32_t)a && c != a);
+    EXPECT_CODE(subetha_list_get(h, a, out, sizeof out, &len), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_list_remove(h, a, out, sizeof out, &len), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_list_get(h, c, out, sizeof out, &len), SUBETHA_OK);
+    /* No process died holding anything, so a sweep frees nothing. */
+    uint64_t freed = 99;
+    EXPECT_CODE(subetha_list_reclaim(h, &freed), SUBETHA_OK);
+    CHECK(freed == 0);
+    EXPECT_CODE(subetha_list_reclaim(h, NULL), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
     subetha_unlink_report report;
     EXPECT_CODE(subetha_list_unlink(path, &report), SUBETHA_OK);
@@ -2860,26 +3678,26 @@ static void test_shared_cell(const char *scratch_prefix)
     EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
     CHECK(kind == SUBETHA_KIND_CELL);
 
-    /* A fresh cell reads as zeros at version zero. */
+    /* A fresh cell reads as zeros at generation zero. */
     uint8_t out[8];
     size_t len = 0;
-    uint32_t version = 99;
+    uint64_t version = 99;
     EXPECT_CODE(subetha_cell_get(h, out, sizeof out, &len), SUBETHA_OK);
     CHECK(len == 8 && out[0] == 0 && out[7] == 0);
     EXPECT_CODE(subetha_cell_version(h, &version), SUBETHA_OK);
     CHECK(version == 0);
 
-    /* A write is one version step of two, and the value comes back. */
+    /* A write moves the generation by one, and the value comes back. */
     EXPECT_CODE(subetha_cell_set(h, (const uint8_t *)"abcdefg", 7), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_cell_set(h, (const uint8_t *)"abcdefgh", 8), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_version(h, &version), SUBETHA_OK);
-    CHECK(version == 2);
+    CHECK(version == 1);
     EXPECT_CODE(subetha_cell_get(h, out, 7, &len), SUBETHA_E_BUFFER_TOO_SMALL);
     EXPECT_CODE(subetha_cell_get(h, out, sizeof out, &len), SUBETHA_OK);
     CHECK(len == 8 && memcmp(out, "abcdefgh", 8) == 0);
     EXPECT_CODE(subetha_cell_set(h, (const uint8_t *)"12345678", 8), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_version(h, &version), SUBETHA_OK);
-    CHECK(version == 4);
+    CHECK(version == 2);
     EXPECT_CODE(subetha_cell_get(h, out, sizeof out, &len), SUBETHA_OK);
     CHECK(memcmp(out, "12345678", 8) == 0);
 
@@ -2891,10 +3709,25 @@ static void test_shared_cell(const char *scratch_prefix)
     CHECK(memcmp(out, "12345678", 8) == 0);
     subetha_cell_stats stats;
     EXPECT_CODE(subetha_cell_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(stats.value_size == 8 && stats.version == 4 && stats.mode == SUBETHA_MODE_STRICT);
+    CHECK(stats.value_size == 8 && stats.version == 2 && stats.mode == SUBETHA_MODE_STRICT);
     EXPECT_CODE(subetha_cell_set(again, (const uint8_t *)"secondly", 8), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_get(h, out, sizeof out, &len), SUBETHA_OK);
     CHECK(memcmp(out, "secondly", 8) == 0);
+
+    /* A load answers the generation with the value, and a compare-and-set
+     * lands only on the generation it saw; the loser learns the winner's. */
+    uint64_t generation = 0, made = 0;
+    EXPECT_CODE(subetha_cell_load(h, out, sizeof out, &len, &generation), SUBETHA_OK);
+    CHECK(generation == 3 && len == 8 && memcmp(out, "secondly", 8) == 0);
+    EXPECT_CODE(subetha_cell_compare_and_set(h, generation, (const uint8_t *)"thirdly!", 8, &made), SUBETHA_OK);
+    CHECK(made == generation + 1);
+    EXPECT_CODE(subetha_cell_compare_and_set(again, generation, (const uint8_t *)"too late", 8, &made),
+                SUBETHA_E_WRITE_CONFLICT);
+    CHECK(made == generation + 1);
+    EXPECT_CODE(subetha_cell_get(again, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(memcmp(out, "thirdly!", 8) == 0);
+    EXPECT_CODE(subetha_cell_load(h, out, sizeof out, &len, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_cell_compare_and_set(h, made, (const uint8_t *)"short", 5, &made), SUBETHA_E_INVALID_ARGUMENT);
     EXPECT_CODE(subetha_cell_flush(h), SUBETHA_OK);
     EXPECT_CODE(subetha_ring_try_push(h, 0, out, 1), SUBETHA_E_WRONG_KIND);
     EXPECT_CODE(subetha_cell_version(h, NULL), SUBETHA_E_INVALID_ARGUMENT);
@@ -2905,7 +3738,7 @@ static void test_shared_cell(const char *scratch_prefix)
      * a size of its own. */
     EXPECT_CODE(subetha_cell_create(path, 8, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_get(h, out, sizeof out, &len), SUBETHA_OK);
-    CHECK(memcmp(out, "secondly", 8) == 0);
+    CHECK(memcmp(out, "thirdly!", 8) == 0);
     EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_reset(path, 4, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     EXPECT_CODE(subetha_cell_read_stats(h, &stats), SUBETHA_OK);
@@ -2938,7 +3771,9 @@ static void test_frame_region(const char *scratch_prefix)
     subetha_frame_region_stats stats;
     EXPECT_CODE(subetha_frame_region_read_stats(h, &stats), SUBETHA_OK);
     CHECK(stats.block_size == 64 && stats.block_count == 4 && stats.mode == SUBETHA_MODE_STRICT);
-    CHECK(stats.file_size == 192 + 64 * 4);
+    /* The header, a cache line holding the four blocks' 64-bit allocation
+     * tags, then the blocks. */
+    CHECK(stats.file_size == 192 + 64 + 64 * 4);
 
     /* The bump cursor hands out consecutive blocks; an exhausted region
      * refuses the next one. */
@@ -3156,105 +3991,321 @@ static void test_epoch_table(const char *scratch_prefix)
     CHECK(report.removed == 0 && report.missing == 1);
 }
 
-static void test_rwlock(const char *scratch_prefix)
+/* Big-endian bytes order as the numbers they hold, which is the order a
+ * versioned index keeps its keys in. */
+static void be64_put(uint64_t v, uint8_t out[8])
 {
-    char path[1024];
-    snprintf(path, sizeof path, "%s-rwlock.bin", scratch_prefix);
-    subetha_handle h = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE;
-    EXPECT_CODE(subetha_rwlock_open(path, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
-    EXPECT_CODE(subetha_rwlock_create(path, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
+    for (int i = 7; i >= 0; i--) {
+        out[i] = (uint8_t)(v & 0xff);
+        v >>= 8;
+    }
+}
+
+static uint64_t be64_get(const uint8_t in[8])
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v = (v << 8) | in[i];
+    }
+    return v;
+}
+
+/* Removes an index's main file and the chunk files beside it, which are
+ * named after it and numbered from zero with no gap: `<path>.keys<n>`,
+ * `.tall<n>`, `.versions<n>` and `.writes<n>`. */
+/* Whether a file can be opened at `path`. */
+static bool file_exists(const char *path)
+{
+    FILE *f = NULL;
+#ifdef _WIN32
+    if (fopen_s(&f, path, "rb") != 0) {
+        return false;
+    }
+#else
+    f = fopen(path, "rb");
+#endif
+    if (!f) {
+        return false;
+    }
+    fclose(f);
+    return true;
+}
+
+/* How many files the index at `path` has: its main file and each pool's
+ * chunks, which run from 0 with no gap. */
+static unsigned count_index_files(const char *path)
+{
+    static const char *const pools[] = {"keys", "tall", "versions", "writes"};
+    char chunk[1100];
+    unsigned count = file_exists(path) ? 1 : 0;
+    for (size_t p = 0; p < sizeof pools / sizeof pools[0]; p++) {
+        for (unsigned n = 0;; n++) {
+            snprintf(chunk, sizeof chunk, "%s.%s%u", path, pools[p], n);
+            if (!file_exists(chunk)) {
+                break;
+            }
+            count++;
+        }
+    }
+    return count;
+}
+
+/* A statement's pin, then its ticket, so the pin sits below the epoch the
+ * ticket reserves. */
+static void index_begin(subetha_handle epochs, uint64_t *pin, uint64_t *ticket)
+{
+    EXPECT_CODE(subetha_epochs_pin(epochs, pin), SUBETHA_OK);
+    EXPECT_CODE(subetha_epochs_begin(epochs, ticket), SUBETHA_OK);
+}
+
+static void index_publish(subetha_handle epochs, uint64_t pin, uint64_t ticket)
+{
+    EXPECT_CODE(subetha_ticket_publish(epochs, ticket), SUBETHA_OK);
+    EXPECT_CODE(subetha_pin_release(epochs, pin), SUBETHA_OK);
+}
+
+/* The value statement A wrote at key `k`, as the later statements leave
+ * it: key 1 rewritten to 11, every other key at ten times itself. */
+static uint64_t index_value_of(uint64_t k)
+{
+    return k == 1 ? 11 : k * 10;
+}
+
+static void test_versioned_index(const char *scratch_prefix)
+{
+    char path[1024], epochs_path[1024], other_path[1024];
+    snprintf(path, sizeof path, "%s-vindex.bin", scratch_prefix);
+    snprintf(epochs_path, sizeof epochs_path, "%s-vindex.epochs", scratch_prefix);
+    snprintf(other_path, sizeof other_path, "%s-vindex-other.epochs", scratch_prefix);
+    subetha_handle epochs = SUBETHA_HANDLE_NONE, other = SUBETHA_HANDLE_NONE;
+    subetha_handle idx = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE, wrong = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_epochs_create(epochs_path, 8, SUBETHA_MODE_STRICT, &epochs), SUBETHA_OK);
+    EXPECT_CODE(subetha_epochs_create(other_path, 8, SUBETHA_MODE_STRICT, &other), SUBETHA_OK);
+
+    /* Refused before any file is made: a zero key, a chunk outside 2^4 to
+     * 2^20 slots, a handle that is not an epoch table, an absent file. */
+    EXPECT_CODE(subetha_versioned_index_create(path, epochs, 0, 8, 6, SUBETHA_MODE_STRICT, &idx), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_versioned_index_create(path, epochs, 8, 8, 3, SUBETHA_MODE_STRICT, &idx), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_versioned_index_open(path, epochs, 8, 8, SUBETHA_MODE_STRICT, &idx), SUBETHA_E_IO);
+    EXPECT_CODE(subetha_versioned_index_create(path, epochs, 8, 8, 6, SUBETHA_MODE_STRICT, &idx), SUBETHA_OK);
+    EXPECT_CODE(subetha_versioned_index_create(path, idx, 8, 8, 6, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_WRONG_KIND);
     uint32_t kind = 0;
-    EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
-    CHECK(kind == SUBETHA_KIND_RWLOCK);
-    subetha_rwlock_stats stats;
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.readers == 0 && !stats.has_writer && stats.waiting_writers == 0);
-    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.timeouts == 0);
+    EXPECT_CODE(subetha_handle_kind(idx, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_VERSIONED_INDEX);
 
-    /* Readers share the lock and a writer waits them out. */
-    uint64_t r1 = 0, r2 = 0, w = 0;
-    EXPECT_CODE(subetha_rwlock_try_read(h, &r1), SUBETHA_OK);
-    uint32_t hold_kind = 99;
-    EXPECT_CODE(subetha_rwlock_hold_kind(h, r1, &hold_kind), SUBETHA_OK);
-    CHECK(hold_kind == SUBETHA_LOCK_READ);
-    EXPECT_CODE(subetha_rwlock_try_read(h, &r2), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.readers == 2);
-    EXPECT_CODE(subetha_rwlock_try_write(h, &w), SUBETHA_E_WOULD_BLOCK);
+    /* Statement A writes keys 0 to 9. */
+    uint8_t key[8], value[8], out[8];
+    uint64_t pin = 0, ticket = 0, conflict = 0;
+    size_t len = 0;
+    index_begin(epochs, &pin, &ticket);
+    for (uint64_t k = 0; k < 10; k++) {
+        be64_put(k, key);
+        be64_put(k * 10, value);
+        EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 8, &conflict), SUBETHA_OK);
+    }
+    /* A key or value of another size, a write with no ticket, and tokens
+     * from another table are refused without touching the index. */
+    be64_put(1, key);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 7, value, 8, &conflict), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 4, &conflict), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, 0, pin, key, 8, value, 8, &conflict), SUBETHA_E_INVALID_ARGUMENT);
+    uint64_t other_pin = 0, other_ticket = 0;
+    index_begin(other, &other_pin, &other_ticket);
+    EXPECT_CODE(subetha_versioned_index_write(idx, other, other_ticket, other_pin, key, 8, value, 8, &conflict), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_versioned_index_get(idx, other, 0, other_pin, key, 8, out, sizeof out, &len), SUBETHA_E_INVALID_ARGUMENT);
+    index_publish(other, other_pin, other_ticket);
+    index_publish(epochs, pin, ticket);
 
-    /* A bounded wait against a held lock gives up and says so. */
-    EXPECT_CODE(subetha_rwlock_write(h, 20, &w), SUBETHA_E_TIMEOUT);
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.timeouts == 1 && stats.waiting_writers == 0);
-    EXPECT_CODE(subetha_rwlock_try_read(h, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    /* A version born after a pin, by another epoch, refuses a write made
+     * at that pin, and names the epoch. */
+    uint64_t stale = 0, won = 0, late = 0, late_epoch = 0;
+    EXPECT_CODE(subetha_epochs_pin(epochs, &stale), SUBETHA_OK);
+    index_begin(epochs, &pin, &ticket);
+    EXPECT_CODE(subetha_ticket_epoch(epochs, ticket, &won), SUBETHA_OK);
+    be64_put(11, value);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 8, &conflict), SUBETHA_OK);
+    index_publish(epochs, pin, ticket);
+    EXPECT_CODE(subetha_epochs_begin(epochs, &late), SUBETHA_OK);
+    EXPECT_CODE(subetha_ticket_epoch(epochs, late, &late_epoch), SUBETHA_OK);
+    be64_put(12, value);
+    conflict = 0;
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, late, stale, key, 8, value, 8, &conflict), SUBETHA_E_WRITE_CONFLICT);
+    CHECK(conflict == won);
+    char detail[512];
+    CHECK(subetha_last_error_detail(detail, sizeof detail) > 1 && strstr(detail, "epoch") != NULL);
 
-    /* Releasing every reader opens it to a writer, which then excludes
-     * everyone. */
-    EXPECT_CODE(subetha_rwlock_unlock(h, r1), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_unlock(h, r2), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.readers == 0);
-    EXPECT_CODE(subetha_rwlock_write(h, 1000, &w), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_hold_kind(h, w, &hold_kind), SUBETHA_OK);
-    CHECK(hold_kind == SUBETHA_LOCK_WRITE);
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.has_writer && stats.waiting_writers == 0);
-    EXPECT_CODE(subetha_rwlock_try_read(h, &r1), SUBETHA_E_WOULD_BLOCK);
-    EXPECT_CODE(subetha_rwlock_try_write(h, &r1), SUBETHA_E_WOULD_BLOCK);
-    EXPECT_CODE(subetha_rwlock_read(h, 20, &r1), SUBETHA_E_TIMEOUT);
+    /* The refused statement reads its own write and the stale pin's view
+     * of everything else. */
+    be64_put(2, key);
+    be64_put(22, value);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, late, stale, key, 8, value, 8, &conflict), SUBETHA_OK);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, late, stale, key, 8, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(len == 8 && be64_get(out) == 22);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, 0, stale, key, 8, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(be64_get(out) == 20);
+    be64_put(1, key);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, 0, stale, key, 8, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(be64_get(out) == 10);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, 0, stale, key, 8, out, 4, &len), SUBETHA_E_BUFFER_TOO_SMALL);
+    CHECK(len == 8);
+    be64_put(99, key);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, 0, stale, key, 8, out, sizeof out, &len), SUBETHA_E_MAP_KEY_ABSENT);
 
-    /* A second handle sees the same state. Destroying the handle that
-     * issued a hold gives that hold back rather than leaving the lock
-     * held with nothing able to release it - a token belongs to its
-     * handle, so nothing else could. */
-    EXPECT_CODE(subetha_rwlock_open(path, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(stats.has_writer && stats.timeouts == 0);
-    EXPECT_CODE(subetha_rwlock_try_read(again, &r1), SUBETHA_E_WOULD_BLOCK);
-    EXPECT_CODE(subetha_rwlock_hold_kind(h, w, &hold_kind), SUBETHA_OK);
-    CHECK(hold_kind == SUBETHA_LOCK_WRITE);
-    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(!stats.has_writer);
-    EXPECT_CODE(subetha_rwlock_try_read(again, &r1), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_unlock(again, r1), SUBETHA_OK);
+    /* void takes one version back and revives what it superseded. */
+    bool voided = false;
+    be64_put(2, key);
+    EXPECT_CODE(subetha_versioned_index_void(idx, key, 8, late_epoch, &voided), SUBETHA_OK);
+    CHECK(voided);
+    EXPECT_CODE(subetha_versioned_index_void(idx, key, 8, late_epoch, &voided), SUBETHA_OK);
+    CHECK(!voided);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, late, stale, key, 8, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(be64_get(out) == 20);
 
-    uint8_t byte = 0;
-    EXPECT_CODE(subetha_ring_try_push(again, 0, &byte, 1), SUBETHA_E_WRONG_KIND);
-    EXPECT_CODE(subetha_rwlock_flush(again), SUBETHA_OK);
+    /* void_epoch takes back everything the statement still has written: a
+     * value at key 3 and a deletion at key 4, but not key 2, voided above. */
+    be64_put(3, key);
+    be64_put(33, value);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, late, stale, key, 8, value, 8, &conflict), SUBETHA_OK);
+    be64_put(4, key);
+    EXPECT_CODE(subetha_versioned_index_delete(idx, epochs, late, stale, key, 8, &conflict), SUBETHA_OK);
+    EXPECT_CODE(subetha_versioned_index_get(idx, epochs, late, stale, key, 8, out, sizeof out, &len), SUBETHA_E_MAP_KEY_ABSENT);
+    uint64_t taken = 0;
+    EXPECT_CODE(subetha_versioned_index_void_epoch(idx, late_epoch, &taken), SUBETHA_OK);
+    CHECK(taken == 2);
+    EXPECT_CODE(subetha_ticket_publish(epochs, late), SUBETHA_OK);
+    EXPECT_CODE(subetha_pin_release(epochs, stale), SUBETHA_OK);
+
+    /* Three versions examined a page, each page resumed past the last key
+     * the one before examined, reach every key once and in order. */
+    EXPECT_CODE(subetha_epochs_pin(epochs, &pin), SUBETHA_OK);
+    uint8_t page[3 * 16], big[16 * 16], cursor[8], next[8], lo[8], hi[8];
+    size_t count = 0, seen = 0;
+    bool has_cursor = false, resume = false;
+    int pages = 0;
+    do {
+        EXPECT_CODE(subetha_versioned_index_range(idx, epochs, 0, pin, resume ? cursor : NULL, resume, NULL, false, 3,
+                                                  page, sizeof page, &len, &count, next, &has_cursor),
+                    SUBETHA_OK);
+        CHECK(len == count * 16);
+        for (size_t i = 0; i < count; i++) {
+            CHECK(be64_get(page + i * 16) == seen);
+            CHECK(be64_get(page + i * 16 + 8) == index_value_of(seen));
+            seen++;
+        }
+        memcpy(cursor, next, sizeof cursor);
+        resume = true;
+        pages++;
+    } while (has_cursor && pages < 16);
+    CHECK(!has_cursor && seen == 10 && pages == 4);
+    /* A buffer short of a page refuses with the bytes it needs. */
+    EXPECT_CODE(subetha_versioned_index_range(idx, epochs, 0, pin, NULL, false, NULL, false, 3, page, 16, &len, &count,
+                                              next, &has_cursor),
+                SUBETHA_E_BUFFER_TOO_SMALL);
+    CHECK(len == 3 * 16 && count == 3 && has_cursor);
+    /* An excluded high bound leaves its own key out, and crossed bounds
+     * read as no rows. */
+    be64_put(2, lo);
+    be64_put(5, hi);
+    EXPECT_CODE(subetha_versioned_index_range(idx, epochs, 0, pin, lo, false, hi, true, 100, big, sizeof big, &len,
+                                              &count, next, &has_cursor),
+                SUBETHA_OK);
+    CHECK(count == 3 && !has_cursor && be64_get(big) == 2 && be64_get(big + 32) == 4);
+    EXPECT_CODE(subetha_versioned_index_range(idx, epochs, 0, pin, hi, false, lo, false, 100, big, sizeof big, &len,
+                                              &count, next, &has_cursor),
+                SUBETHA_OK);
+    CHECK(count == 0 && len == 0 && !has_cursor);
+    EXPECT_CODE(subetha_pin_release(epochs, pin), SUBETHA_OK);
+
+    /* changed_since reports another epoch's version in a range, and not
+     * one the asking statement wrote itself. */
+    uint64_t since = 0, mid = 0;
+    bool changed = false;
+    EXPECT_CODE(subetha_epochs_now(epochs, &since), SUBETHA_OK);
+    index_begin(epochs, &pin, &ticket);
+    be64_put(7, key);
+    be64_put(77, value);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 8, &conflict), SUBETHA_OK);
+    index_publish(epochs, pin, ticket);
+    be64_put(0, lo);
+    be64_put(9, hi);
+    EXPECT_CODE(subetha_versioned_index_changed_since(idx, epochs, 0, lo, false, hi, false, since, &changed), SUBETHA_OK);
+    CHECK(changed);
+    be64_put(8, lo);
+    EXPECT_CODE(subetha_versioned_index_changed_since(idx, epochs, 0, lo, false, hi, false, since, &changed), SUBETHA_OK);
+    CHECK(!changed);
+    index_begin(epochs, &pin, &ticket);
+    EXPECT_CODE(subetha_epochs_now(epochs, &mid), SUBETHA_OK);
+    be64_put(9, key);
+    be64_put(99, value);
+    EXPECT_CODE(subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 8, &conflict), SUBETHA_OK);
+    EXPECT_CODE(subetha_versioned_index_changed_since(idx, epochs, ticket, lo, false, hi, false, mid, &changed), SUBETHA_OK);
+    CHECK(!changed);
+    EXPECT_CODE(subetha_versioned_index_changed_since(idx, epochs, 0, lo, false, hi, false, mid, &changed), SUBETHA_OK);
+    CHECK(changed);
+    index_publish(epochs, pin, ticket);
+
+    /* With no pin held a sweep drops the three superseded values, at keys
+     * 1, 7 and 9, and leaves one version a key. */
+    uint64_t versions = 0, live = 0, dropped = 0;
+    EXPECT_CODE(subetha_versioned_index_live_count(idx, &live), SUBETHA_OK);
+    CHECK(live == 10);
+    EXPECT_CODE(subetha_versioned_index_version_count(idx, &versions), SUBETHA_OK);
+    CHECK(versions == 13);
+    EXPECT_CODE(subetha_versioned_index_sweep(idx, &dropped), SUBETHA_OK);
+    CHECK(dropped == 3);
+    EXPECT_CODE(subetha_versioned_index_version_count(idx, &versions), SUBETHA_OK);
+    CHECK(versions == 10);
+    subetha_versioned_index_stats stats;
+    uint64_t now = 0;
+    EXPECT_CODE(subetha_versioned_index_read_stats(idx, &stats), SUBETHA_OK);
+    EXPECT_CODE(subetha_epochs_now(epochs, &now), SUBETHA_OK);
+    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.key_size == 8 && stats.value_size == 8 && stats.epoch == now);
+
+    /* A second handle reads the first one's writes; another value size is
+     * refused as another layout. */
+    EXPECT_CODE(subetha_versioned_index_open(path, epochs, 8, 16, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_versioned_index_open(path, epochs, 8, 8, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
+    EXPECT_CODE(subetha_epochs_pin(epochs, &pin), SUBETHA_OK);
+    be64_put(7, key);
+    EXPECT_CODE(subetha_versioned_index_get(again, epochs, 0, pin, key, 8, out, sizeof out, &len), SUBETHA_OK);
+    CHECK(be64_get(out) == 77);
+    EXPECT_CODE(subetha_pin_release(epochs, pin), SUBETHA_OK);
+
+    /* The index keeps its own reference to the table, so the calls that
+     * take no tokens outlive the epoch table handle. */
+    EXPECT_CODE(subetha_handle_destroy(epochs), SUBETHA_OK);
+    EXPECT_CODE(subetha_versioned_index_live_count(idx, &live), SUBETHA_OK);
+    CHECK(live == 10);
+    EXPECT_CODE(subetha_versioned_index_sweep(idx, &dropped), SUBETHA_OK);
+
     EXPECT_CODE(subetha_handle_destroy(again), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(idx), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(other), SUBETHA_OK);
 
-    /* A reset lays out an unheld lock. Every handle goes first, because
-     * Windows refuses to truncate a file a mapping still covers. */
-    EXPECT_CODE(subetha_rwlock_reset(path, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(!stats.has_writer && stats.readers == 0);
-    EXPECT_CODE(subetha_rwlock_try_write(h, &w), SUBETHA_OK);
-    /* A token and a handle are both 64 bits and both carry an index and a
-     * generation, so each entry point is given the other's value here. The
-     * tag is what makes these refusals rather than a plausible decode
-     * against the wrong table. */
-    EXPECT_CODE(subetha_handle_destroy(w), SUBETHA_E_INVALID_HANDLE);
-    EXPECT_CODE(subetha_rwlock_unlock(h, h), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_rwlock_hold_kind(h, h, &hold_kind), SUBETHA_E_INVALID_ARGUMENT);
-    /* The hold survived all three refusals and still releases exactly once. */
-    EXPECT_CODE(subetha_rwlock_unlock(h, w), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_unlock(h, w), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
-    subetha_unlink_report report;
-    EXPECT_CODE(subetha_rwlock_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 1 && report.failed == 0);
-    EXPECT_CODE(subetha_rwlock_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 0 && report.missing == 1);
+    /* Unlinking removes the main file and every chunk file beside it, and
+     * leaves the epoch tables, which are files of their own. */
+    unsigned files = count_index_files(path);
+    CHECK(files >= 5); /* the main file and at least one chunk of each pool */
+    subetha_unlink_report report = {99, 99, 99};
+    EXPECT_CODE(subetha_versioned_index_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == files && report.missing == 0 && report.failed == 0);
+    CHECK(count_index_files(path) == 0);
+    EXPECT_CODE(subetha_versioned_index_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed == 0 && report.missing == 1 && report.failed == 0);
+    EXPECT_CODE(subetha_versioned_index_unlink(NULL, &report), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_epochs_unlink(epochs_path, &report), SUBETHA_OK);
+    CHECK(report.removed == 1);
+    EXPECT_CODE(subetha_epochs_unlink(other_path, &report), SUBETHA_OK);
+    CHECK(report.removed == 1);
 }
 
 /* The named releases: what a caller in a hot loop uses instead of
  * destroying the handle, because a destroy runs a process-wide barrier
  * for one handle where these pay one for a batch of them. What has to
- * hold is that they release just as immediately - a caller in another
- * process must be able to take the lock the instant this returns, and
- * must not have to wait for a batch to fill - and that the primitive
- * comes back exactly once however the handle is closed. */
+ * hold is that they release just as immediately - the reclaim horizon
+ * moves the instant a pin is released, and a ticket publishes at once -
+ * and that each slot comes back exactly once however the handle is
+ * closed. */
 /* The barrier through the ABI, without a second process: what one
  * process can show is that the arguments are checked, that a wait with
  * nobody else coming gives the deadline back rather than blocking, and
@@ -3301,6 +4352,17 @@ static void test_tcp_bridge(const char *scratch_prefix)
         EXPECT_CODE(subetha_handle_destroy(ring), SUBETHA_OK);
         return;
     }
+
+    /* A handle of another kind is refused by the borrow, whose detail
+     * names the kind it found. */
+    subetha_handle other = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_spsc_create_anon(64, SUBETHA_MODE_STRICT, &other), SUBETHA_OK);
+    char kind_detail[512];
+    EXPECT_CODE(subetha_tcp_bridge_server(other, "127.0.0.1:0", SUBETHA_MODE_STRICT, &bridge), SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_tcp_bridge_client(other, "127.0.0.1:9", SUBETHA_MODE_STRICT, &bridge), SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_handle_destroy(other), SUBETHA_OK);
 
     /* Built with the feature: a server on a port the system picks, a
      * client aimed at it, and a ring carried between them. `ring` is the
@@ -3423,11 +4485,17 @@ static void test_blocking_tcp_bridge(const char *scratch_prefix)
     }
 
     /* A ring of another kind is refused by name: the halves take a
-     * blocking SPSC ring and nothing else. */
+     * blocking SPSC ring and nothing else, and the detail is the borrow's
+     * own, naming the kind it found. */
     subetha_handle adaptive = SUBETHA_HANDLE_NONE;
     EXPECT_CODE(subetha_ring_create_anon(1, 1, 64, &strict_options, &adaptive), SUBETHA_OK);
+    char kind_detail[512];
     EXPECT_CODE(subetha_blocking_tcp_bridge_server(adaptive, "127.0.0.1:0", SUBETHA_MODE_MANAGED, &bridge),
                 SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_blocking_tcp_bridge_client(adaptive, "127.0.0.1:9", SUBETHA_MODE_STRICT, &bridge),
+                SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
     EXPECT_CODE(subetha_handle_destroy(adaptive), SUBETHA_OK);
     EXPECT_CODE(subetha_blocking_tcp_bridge_server(sink, "not-an-address", SUBETHA_MODE_MANAGED, &bridge),
                 SUBETHA_E_INVALID_ARGUMENT);
@@ -3536,6 +4604,21 @@ static void test_quic_bridge(const char *scratch_prefix)
     }
     EXPECT_CODE(minted, SUBETHA_OK);
     CHECK(cert_len > 0 && key_len > 0);
+
+    /* A handle of another kind is refused by the borrow, whose detail
+     * names the kind it found. */
+    subetha_handle other = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_spsc_create_anon(64, SUBETHA_MODE_STRICT, &other), SUBETHA_OK);
+    char kind_detail[512];
+    EXPECT_CODE(subetha_quic_bridge_server(other, "127.0.0.1:0", cert, cert_len, key, key_len, SUBETHA_MODE_STRICT,
+                                           &bridge),
+                SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_quic_bridge_client(other, "127.0.0.1:9", "127.0.0.1:0", "localhost", cert, cert_len,
+                                           SUBETHA_MODE_STRICT, &bridge),
+                SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_handle_destroy(other), SUBETHA_OK);
 
     /* The bridge pops the source as its consumer 0 and pushes the sink as
      * its producer 0; this thread pushes the source and pops the sink. */
@@ -3885,6 +4968,81 @@ static int carry_one_item(subetha_handle tx, subetha_handle rx,
     return 0;
 }
 
+/* A sender's loss estimate is a value with a presence. has_loss is false,
+ * and loss reads 0.0, until the receiver's reports from a second into the
+ * link have covered 30 datagrams the sender sent; a receiver measures loss
+ * for its sender and never has one. The flag sits in the padding after
+ * code, so the struct keeps the size and the offsets the Rust side
+ * asserts.
+ *
+ * Both halves are strict: each pass's send samples the estimate and its
+ * polls drive the receiver. The loop streams through the warm-up and stops
+ * at the first estimate; the bound is generous because a loaded gate host
+ * stretches the second it waits out. */
+static void test_sens_loss_estimate(void)
+{
+    /* Through variables: a constant condition is a warning, and every
+     * warning here is an error. */
+    size_t size = sizeof(subetha_sens_stats);
+    size_t has_loss_at = offsetof(subetha_sens_stats, has_loss);
+    size_t switches_at = offsetof(subetha_sens_stats, switches);
+    CHECK(size == 104);
+    CHECK(has_loss_at == 12);
+    CHECK(switches_at == 16);
+
+    subetha_handle rx = SUBETHA_HANDLE_NONE, tx = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_sens_receiver("127.0.0.1:0", 1200, SUBETHA_MODE_STRICT, &rx), SUBETHA_OK);
+    uint16_t port = 0;
+    EXPECT_CODE(subetha_sens_local_port(rx, &port), SUBETHA_OK);
+    char peer[64];
+    snprintf(peer, sizeof peer, "127.0.0.1:%u", (unsigned)port);
+    EXPECT_CODE(subetha_sens_sender("127.0.0.1:0", peer, 1200, SUBETHA_MODE_STRICT, &tx), SUBETHA_OK);
+
+    subetha_sens_stats stats;
+    EXPECT_CODE(subetha_sens_read_stats(tx, &stats), SUBETHA_OK);
+    CHECK(!stats.has_loss);
+    CHECK(stats.loss == 0.0);
+    EXPECT_CODE(subetha_sens_read_stats(rx, &stats), SUBETHA_OK);
+    CHECK(!stats.has_loss);
+    CHECK(stats.loss == 0.0);
+
+    static const uint8_t item[64] = {0};
+    uint8_t got[2048];
+    size_t got_len = 0;
+    bool measured = false;
+    for (int i = 0; i < 5000 && !measured; i++) {
+        int32_t rc = subetha_sens_send(tx, item, sizeof item);
+        if (rc != SUBETHA_OK) {
+            EXPECT_CODE(rc, SUBETHA_OK);
+            break;
+        }
+        while ((rc = subetha_sens_poll(rx, got, sizeof got, &got_len)) == SUBETHA_OK) {
+            /* Drained: only the reports matter here. */
+        }
+        if (rc != SUBETHA_E_RING_EMPTY) {
+            EXPECT_CODE(rc, SUBETHA_E_RING_EMPTY);
+            break;
+        }
+        rc = subetha_sens_read_stats(tx, &stats);
+        if (rc != SUBETHA_OK) {
+            EXPECT_CODE(rc, SUBETHA_OK);
+            break;
+        }
+        measured = stats.has_loss;
+        sleep_us(1000);
+    }
+    CHECK(measured);
+    CHECK(stats.loss >= 0.0 && stats.loss <= 1.0);
+
+    /* The receiver still has none of its own. */
+    EXPECT_CODE(subetha_sens_read_stats(rx, &stats), SUBETHA_OK);
+    CHECK(!stats.has_loss);
+    CHECK(stats.loss == 0.0);
+
+    EXPECT_CODE(subetha_handle_destroy(tx), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_destroy(rx), SUBETHA_OK);
+}
+
 /* Each erasure code on its own, with no switching. These are the same
  * family as the unified endpoint above and share its send, poll, port and
  * stats calls, so what is asserted here is what pinning a code changes:
@@ -4108,6 +5266,13 @@ static void test_endpoint_registry(const char *scratch_prefix)
     /* A handle of another kind is refused wherever a registry is wanted. */
     EXPECT_CODE(subetha_endpoint_count(ring, &count), SUBETHA_E_WRONG_KIND);
     EXPECT_CODE(subetha_endpoint_bind_local(reg, 8, reg), SUBETHA_E_WRONG_KIND);
+    /* A call borrowing two handles reports the refusal of the one that was
+     * wrong, in either position: the borrow's own text, naming the kind it
+     * found, and not the bare code's. */
+    char kind_detail[512];
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_endpoint_bind_local(ring, 8, ring), SUBETHA_E_WRONG_KIND);
+    CHECK(subetha_last_error_detail(kind_detail, sizeof kind_detail) > 0 && strstr(kind_detail, "is kind") != NULL);
 
     EXPECT_CODE(subetha_endpoint_unbind(reg, 7), SUBETHA_OK);
     EXPECT_CODE(subetha_endpoint_count(reg, &count), SUBETHA_OK);
@@ -4653,12 +5818,12 @@ static void test_nan_value(const char *scratch_prefix)
     CHECK(out_index == 5);
 }
 
-/* The LRU cache: the two reads are the point. One inspects without
- * reordering, the other promotes what it reads, and choosing wrong
- * evicts the wrong entry later rather than corrupting anything - which is
- * why the distinction is in the names. What is asserted is recency
- * order, that a miss leaves the value buffer untouched, and that every
- * refusal is a refusal. */
+/* The cache: the two reads are the point. One inspects without marking,
+ * the other marks what it reads, and choosing wrong evicts the wrong entry
+ * later rather than corrupting anything - which is why the distinction is
+ * in the names. What is asserted is the order eviction takes entries in,
+ * that a miss leaves the value buffer untouched, and that every refusal is
+ * a refusal. */
 static void test_lru_cache(const char *scratch_prefix)
 {
     char base[1024];
@@ -4673,7 +5838,7 @@ static void test_lru_cache(const char *scratch_prefix)
     EXPECT_CODE(subetha_handle_kind(c, &kind), SUBETHA_OK);
     CHECK(kind == SUBETHA_KIND_LRU_CACHE);
 
-    uint64_t k0 = 0, k1 = 1, k2 = 2, k3 = 3;
+    uint64_t k0 = 0, k1 = 1, k2 = 2, k3 = 3, k4 = 4, k5 = 5;
     uint64_t v = 0;
     bool flag = true;
     for (uint64_t i = 0; i < 3; i++) {
@@ -4687,7 +5852,6 @@ static void test_lru_cache(const char *scratch_prefix)
     EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&short_key, 4, (uint8_t *)&v, 8, NULL),
                 SUBETHA_E_INVALID_ARGUMENT);
 
-    /* Inspect without promoting: k0 stays the least recent. */
     uint64_t out = 0xFFFFFFFFFFFFFFFFull;
     bool found = false;
     EXPECT_CODE(subetha_lru_get(c, (uint8_t *)&k0, 8, (uint8_t *)&out, 8, &found), SUBETHA_OK);
@@ -4699,39 +5863,57 @@ static void test_lru_cache(const char *scratch_prefix)
     CHECK(!found);
     CHECK(out == 0xABCDABCDABCDABCDull);
 
-    /* Promote k0, then insert a fourth: k1 is now the oldest and goes. */
-    EXPECT_CODE(subetha_lru_touch(c, (uint8_t *)&k0, 8, &flag), SUBETHA_OK);
-    CHECK(flag);
+    /* Every entry is marked as it lands, so the first overflow clears each
+     * mark once around and evicts k0, the first entry it reaches again. */
     v = 30;
     EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&k3, 8, (uint8_t *)&v, 8, NULL), SUBETHA_OK);
     bool present = true;
-    EXPECT_CODE(subetha_lru_contains(c, (uint8_t *)&k1, 8, &present), SUBETHA_OK);
-    CHECK(!present); /* evicted */
     EXPECT_CODE(subetha_lru_contains(c, (uint8_t *)&k0, 8, &present), SUBETHA_OK);
+    CHECK(!present);
+
+    /* Touch k1: the next overflow passes it and takes k2. */
+    EXPECT_CODE(subetha_lru_touch(c, (uint8_t *)&k1, 8, &flag), SUBETHA_OK);
+    CHECK(flag);
+    v = 40;
+    EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&k4, 8, (uint8_t *)&v, 8, NULL), SUBETHA_OK);
+    EXPECT_CODE(subetha_lru_contains(c, (uint8_t *)&k2, 8, &present), SUBETHA_OK);
+    CHECK(!present); /* evicted */
+    EXPECT_CODE(subetha_lru_contains(c, (uint8_t *)&k1, 8, &present), SUBETHA_OK);
     CHECK(present); /* touched, so kept */
-    (void)k2;
+
+    /* Read k1 without marking it: the next overflow takes it. */
+    EXPECT_CODE(subetha_lru_get(c, (uint8_t *)&k1, 8, (uint8_t *)&out, 8, &found), SUBETHA_OK);
+    CHECK(found && out == 10);
+    v = 50;
+    EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&k5, 8, (uint8_t *)&v, 8, NULL), SUBETHA_OK);
+    EXPECT_CODE(subetha_lru_contains(c, (uint8_t *)&k1, 8, &present), SUBETHA_OK);
+    CHECK(!present); /* read, not touched, so evicted */
 
     /* Replace reports the previous presence. */
     v = 99;
-    EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&k3, 8, (uint8_t *)&v, 8, &flag), SUBETHA_OK);
+    EXPECT_CODE(subetha_lru_put(c, (uint8_t *)&k4, 8, (uint8_t *)&v, 8, &flag), SUBETHA_OK);
     CHECK(flag);
 
-    /* Evict the oldest by hand and read both halves back. */
+    /* Evict by hand: k3, unmarked since the hand last passed it, goes, and
+     * both halves come back. */
     uint64_t ek = 0, ev = 0;
     bool evicted = false;
     EXPECT_CODE(subetha_lru_evict_oldest(c, (uint8_t *)&ek, 8, (uint8_t *)&ev, 8, &evicted), SUBETHA_OK);
     CHECK(evicted);
+    CHECK(ek == 3 && ev == 30);
 
     subetha_lru_stats st;
     EXPECT_CODE(subetha_lru_read_stats(c, &st), SUBETHA_OK);
     CHECK(st.capacity == 3 && st.key_size == 8 && st.value_size == 8);
     CHECK(st.len == 2);
 
-    /* A second handle on the same files sees the same entries. */
+    /* A second handle on the same file sees the same entries. */
     subetha_handle other = SUBETHA_HANDLE_NONE;
     EXPECT_CODE(subetha_lru_open(base, 3, 8, 8, SUBETHA_MODE_STRICT, &other), SUBETHA_OK);
-    EXPECT_CODE(subetha_lru_contains(other, (uint8_t *)&k3, 8, &present), SUBETHA_OK);
+    EXPECT_CODE(subetha_lru_contains(other, (uint8_t *)&k4, 8, &present), SUBETHA_OK);
     CHECK(present);
+    EXPECT_CODE(subetha_lru_get(other, (uint8_t *)&k4, 8, (uint8_t *)&out, 8, &found), SUBETHA_OK);
+    CHECK(found && out == 99);
     EXPECT_CODE(subetha_handle_destroy(other), SUBETHA_OK);
 
     EXPECT_CODE(subetha_lru_flush(c), SUBETHA_OK);
@@ -4952,9 +6134,9 @@ static void test_umbra_pointer(const char *scratch_prefix)
 }
 
 /* The strategy-switching set: nothing migrates on its own, a migration
- * carries every element across, and the stamp moves on a migration and
- * on nothing else - including a migration to the strategy already in
- * force, which must not burn a version. */
+ * carries every element across, and the stamp moves on a migration or a
+ * clear and on nothing else - a migration to the strategy already in
+ * force must not burn a version. */
 static void test_universal(const char *scratch_prefix)
 {
     char base[1024];
@@ -4990,8 +6172,8 @@ static void test_universal(const char *scratch_prefix)
     CHECK(mid.stamp == before.stamp && mid.contains == 1);
 
     /* A second handle, attached before the migration, declares no
-     * strategy of its own: the state file beside the backings is what
-     * it reads. */
+     * strategy of its own: the state file beside the tables is what it
+     * reads. */
     subetha_handle v = SUBETHA_HANDLE_NONE;
     EXPECT_CODE(subetha_universal_open(base, 64, 8, SUBETHA_MODE_STRICT, &v), SUBETHA_E_RING_LAYOUT_MISMATCH);
     EXPECT_CODE(subetha_universal_open(base, 16, 4, SUBETHA_MODE_STRICT, &v), SUBETHA_E_RING_LAYOUT_MISMATCH);
@@ -5014,8 +6196,8 @@ static void test_universal(const char *scratch_prefix)
     /* The other handle reads the migration it did not make: its stamp
      * moved with the word, every element is where it now looks, and an
      * element added through either handle is found through the other. A
-     * handle that kept a belief of its own would go on scanning an
-     * emptied vector, which is how a workload found this. */
+     * handle that kept a belief of its own would go on scanning the table
+     * the set has left. */
     EXPECT_CODE(subetha_universal_read_stats(v, &other), SUBETHA_OK);
     CHECK(other.strategy == SUBETHA_UNIVERSAL_MAP && other.stamp == after.stamp && other.len == 5);
     for (uint64_t i = 0; i < 5; i++) {
@@ -5044,19 +6226,33 @@ static void test_universal(const char *scratch_prefix)
 
     EXPECT_CODE(subetha_universal_migrate(u, 99), SUBETHA_E_INVALID_ARGUMENT);
 
+    /* A clear moves the set to the next round of its own table, which
+     * starts empty, so the stamp moves as it does for a migration. */
     EXPECT_CODE(subetha_universal_clear(u), SUBETHA_OK);
-    EXPECT_CODE(subetha_universal_read_stats(u, &same), SUBETHA_OK);
-    CHECK(same.len == 0);
+    subetha_universal_stats cleared;
+    EXPECT_CODE(subetha_universal_read_stats(u, &cleared), SUBETHA_OK);
+    CHECK(cleared.strategy == SUBETHA_UNIVERSAL_MAP && cleared.len == 0);
+    CHECK(cleared.stamp != same.stamp && cleared.version == 2);
 
     EXPECT_CODE(subetha_universal_flush(u), SUBETHA_OK);
     EXPECT_CODE(subetha_handle_destroy(u), SUBETHA_OK);
 
-    /* Obtaining the set again attaches to the strategy in force, not the
-     * one this caller would have started it on. */
+    /* Obtaining the set again attaches to the strategy and the table in
+     * force, not the ones this caller would have started it on. */
     EXPECT_CODE(subetha_universal_create(base, 16, 8, SUBETHA_UNIVERSAL_VEC, SUBETHA_MODE_STRICT, &u), SUBETHA_OK);
     EXPECT_CODE(subetha_universal_read_stats(u, &same), SUBETHA_OK);
-    CHECK(same.strategy == SUBETHA_UNIVERSAL_MAP && same.version == 1);
+    CHECK(same.strategy == SUBETHA_UNIVERSAL_MAP && same.stamp == cleared.stamp && same.len == 0);
     EXPECT_CODE(subetha_handle_destroy(u), SUBETHA_OK);
+
+    /* Unlinking removes the state file and the table of each strategy; a
+     * second unlink finds only the state file missing, since the tables
+     * are found by name. */
+    subetha_unlink_report report = {99, 99, 99};
+    EXPECT_CODE(subetha_universal_unlink(base, &report), SUBETHA_OK);
+    CHECK(report.removed == 3 && report.missing == 0 && report.failed == 0);
+    EXPECT_CODE(subetha_universal_unlink(base, &report), SUBETHA_OK);
+    CHECK(report.removed == 0 && report.missing == 1 && report.failed == 0);
+    EXPECT_CODE(subetha_universal_unlink(NULL, &report), SUBETHA_E_INVALID_ARGUMENT);
 }
 
 /* The cascade tower: depth comes from how many levels the caller
@@ -5361,6 +6557,30 @@ static void test_fence_clock(const char *scratch_prefix)
     EXPECT_CODE(subetha_fence_clock_get_local(h, b, &local), SUBETHA_OK);
     CHECK(local.physical_us == got.physical_us && local.logical == got.logical);
 
+    /* A refused step leaves the slot as it was, and a step from a logical
+     * part at UINT64_MAX is refused, since no reading orders after it. A
+     * physical part past the shared clock keeps every step on the logical
+     * part. */
+    uint32_t top = 99;
+    EXPECT_CODE(subetha_fence_clock_register(h, 55, &top), SUBETHA_OK);
+    EXPECT_CODE(subetha_fence_clock_tick(h, top, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fence_clock_get_local(h, top, &local), SUBETHA_OK);
+    CHECK(local.physical_us == 0 && local.logical == 0);
+    subetha_hlc ceiling = {UINT64_MAX / 2, UINT64_MAX};
+    EXPECT_CODE(subetha_fence_clock_merge(h, top, ceiling, &got), SUBETHA_E_INVALID_ARGUMENT);
+    ceiling.logical = UINT64_MAX - 1;
+    EXPECT_CODE(subetha_fence_clock_merge(h, top, ceiling, NULL), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fence_clock_get_local(h, top, &local), SUBETHA_OK);
+    CHECK(local.physical_us == 0 && local.logical == 0);
+    EXPECT_CODE(subetha_fence_clock_merge(h, top, ceiling, &got), SUBETHA_OK);
+    CHECK(got.physical_us == UINT64_MAX / 2 && got.logical == UINT64_MAX);
+    subetha_hlc early = {1, 0};
+    EXPECT_CODE(subetha_fence_clock_tick(h, top, &local), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fence_clock_merge(h, top, early, &local), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fence_clock_get_local(h, top, &local), SUBETHA_OK);
+    CHECK(local.physical_us == UINT64_MAX / 2 && local.logical == UINT64_MAX);
+    EXPECT_CODE(subetha_fence_clock_unregister(h, top), SUBETHA_OK);
+
     /* The fence is the latest clock across registered slots, so every
      * participant's work stands at or below it. */
     subetha_hlc fence, published, read_back;
@@ -5422,102 +6642,8 @@ static void test_fence_clock(const char *scratch_prefix)
 
 static void test_named_releases(const char *scratch_prefix)
 {
-    char lock_path[1024], sem_path[1024], epoch_path[1024];
-    snprintf(lock_path, sizeof lock_path, "%s-relock", scratch_prefix);
-    snprintf(sem_path, sizeof sem_path, "%s-resem", scratch_prefix);
+    char epoch_path[1024];
     snprintf(epoch_path, sizeof epoch_path, "%s-reepoch.bin", scratch_prefix);
-
-    /* The lock is free again the instant the unlock returns, and the
-     * token names nothing. */
-    subetha_handle l = SUBETHA_HANDLE_NONE;
-    uint64_t w = 0, w2 = 0;
-    EXPECT_CODE(subetha_rwlock_create(lock_path, SUBETHA_MODE_STRICT, &l), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_try_write(l, &w), SUBETHA_OK);
-    subetha_rwlock_stats lstats;
-    EXPECT_CODE(subetha_rwlock_read_stats(l, &lstats), SUBETHA_OK);
-    CHECK(lstats.has_writer);
-    EXPECT_CODE(subetha_rwlock_try_write(l, &w2), SUBETHA_E_WOULD_BLOCK);
-    EXPECT_CODE(subetha_rwlock_unlock(l, w), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(l, &lstats), SUBETHA_OK);
-    CHECK(!lstats.has_writer);
-    EXPECT_CODE(subetha_rwlock_try_write(l, &w2), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_unlock(l, w2), SUBETHA_OK);
-
-    /* A spent token is refused, by every route into it. Because the two
-     * writes above reused the one write slot, the first token is now
-     * stale rather than merely unheld - which a bare slot index could not
-     * have told apart. */
-    uint32_t hold_kind = 99;
-    EXPECT_CODE(subetha_rwlock_hold_kind(l, w, &hold_kind), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_rwlock_unlock(l, w), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_rwlock_unlock(l, w2), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_rwlock_unlock(l, 0), SUBETHA_E_INVALID_ARGUMENT);
-
-    /* A live token answers with the kind it was taken as. */
-    EXPECT_CODE(subetha_rwlock_try_write(l, &w), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_hold_kind(l, w, &hold_kind), SUBETHA_OK);
-    CHECK(hold_kind == SUBETHA_LOCK_WRITE);
-    EXPECT_CODE(subetha_rwlock_unlock(l, w), SUBETHA_OK);
-    EXPECT_CODE(subetha_rwlock_read_stats(l, &lstats), SUBETHA_OK);
-    CHECK(!lstats.has_writer);
-
-    /* Readers have no ceiling in the lock, so the table grows rather than
-     * refusing: two hundred at once, all of them live at the same time. */
-    uint64_t readers[200];
-    for (int i = 0; i < 200; i++) {
-        EXPECT_CODE(subetha_rwlock_try_read(l, &readers[i]), SUBETHA_OK);
-    }
-    EXPECT_CODE(subetha_rwlock_read_stats(l, &lstats), SUBETHA_OK);
-    CHECK(lstats.readers == 200);
-    for (int i = 0; i < 200; i++) {
-        EXPECT_CODE(subetha_rwlock_hold_kind(l, readers[i], &hold_kind), SUBETHA_OK);
-        CHECK(hold_kind == SUBETHA_LOCK_READ);
-        EXPECT_CODE(subetha_rwlock_unlock(l, readers[i]), SUBETHA_OK);
-    }
-    EXPECT_CODE(subetha_rwlock_read_stats(l, &lstats), SUBETHA_OK);
-    CHECK(lstats.readers == 0 && !lstats.has_writer);
-    EXPECT_CODE(subetha_handle_destroy(l), SUBETHA_OK);
-
-    /* A permit comes back exactly once, so the count does not grow past
-     * the ceiling and no overflow is recorded. */
-    subetha_handle s = SUBETHA_HANDLE_NONE;
-    uint64_t p = 0;
-    bool holds = false;
-    uint64_t held = 99;
-    EXPECT_CODE(subetha_semaphore_create(sem_path, 2, 2, SUBETHA_MODE_STRICT, &s), SUBETHA_OK);
-    subetha_semaphore_stats sstats;
-    EXPECT_CODE(subetha_semaphore_try_acquire(s, &p), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(s, &sstats), SUBETHA_OK);
-    CHECK(sstats.available == 1);
-    EXPECT_CODE(subetha_semaphore_holds(s, p, &holds), SUBETHA_OK);
-    CHECK(holds);
-    EXPECT_CODE(subetha_semaphore_held(s, &held), SUBETHA_OK);
-    CHECK(held == 1);
-    EXPECT_CODE(subetha_semaphore_release(s, p), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(s, &sstats), SUBETHA_OK);
-    CHECK(sstats.available == 2 && sstats.release_overflows == 0);
-    EXPECT_CODE(subetha_semaphore_holds(s, p, &holds), SUBETHA_OK);
-    CHECK(!holds);
-
-    /* The second release is refused, so the count stays at the ceiling
-     * rather than the semaphore lending a permit it never had. */
-    EXPECT_CODE(subetha_semaphore_release(s, p), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_semaphore_release(s, 0), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_semaphore_read_stats(s, &sstats), SUBETHA_OK);
-    CHECK(sstats.available == 2 && sstats.release_overflows == 0);
-    EXPECT_CODE(subetha_semaphore_held(s, &held), SUBETHA_OK);
-    CHECK(held == 0);
-    for (int i = 0; i < 200; i++) {
-        uint64_t permit = 0;
-        EXPECT_CODE(subetha_semaphore_try_acquire(s, &permit), SUBETHA_OK);
-        EXPECT_CODE(subetha_semaphore_release(s, permit), SUBETHA_OK);
-    }
-    EXPECT_CODE(subetha_semaphore_read_stats(s, &sstats), SUBETHA_OK);
-    CHECK(sstats.available == 2 && sstats.release_overflows == 0);
-    EXPECT_CODE(subetha_semaphore_held(s, &held), SUBETHA_OK);
-    /* Every token taken was given back. */
-    CHECK(held == 0);
-    EXPECT_CODE(subetha_handle_destroy(s), SUBETHA_OK);
 
     /* A pin lets the reclaim horizon go the instant it is released, not
      * when its slot is swept. */
@@ -5577,77 +6703,8 @@ static void test_named_releases(const char *scratch_prefix)
     EXPECT_CODE(subetha_handle_destroy(e), SUBETHA_OK);
 
     subetha_unlink_report report;
-    EXPECT_CODE(subetha_rwlock_unlink(lock_path, &report), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_unlink(sem_path, &report), SUBETHA_OK);
     EXPECT_CODE(subetha_epochs_unlink(epoch_path, &report), SUBETHA_OK);
     CHECK(report.removed == 1 && report.failed == 0);
-}
-
-static void test_semaphore(const char *scratch_prefix)
-{
-    char path[1024];
-    snprintf(path, sizeof path, "%s-sem", scratch_prefix);
-    subetha_handle h = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE;
-    EXPECT_CODE(subetha_semaphore_create(path, 1, 0, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_semaphore_create(path, 3, 2, SUBETHA_MODE_STRICT, &h), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_semaphore_open(path, 2, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
-    EXPECT_CODE(subetha_semaphore_create(path, 2, 2, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
-    uint32_t kind = 0;
-    EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
-    CHECK(kind == SUBETHA_KIND_SEMAPHORE);
-    subetha_semaphore_stats stats;
-    EXPECT_CODE(subetha_semaphore_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.available == 2 && stats.max_permits == 2 && stats.waiters == 0);
-    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.timeouts == 0 && stats.release_overflows == 0);
-
-    /* Permits run out, and giving one back lets the next caller take it. */
-    uint64_t p1 = 0, p2 = 0, p3 = 0;
-    EXPECT_CODE(subetha_semaphore_try_acquire(h, &p1), SUBETHA_OK);
-    uint64_t held = 0;
-    EXPECT_CODE(subetha_semaphore_held(h, &held), SUBETHA_OK);
-    CHECK(held == 1);
-    EXPECT_CODE(subetha_semaphore_try_acquire(h, &p2), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.available == 0);
-    EXPECT_CODE(subetha_semaphore_try_acquire(h, &p3), SUBETHA_E_WOULD_BLOCK);
-
-    /* A bounded wait against an empty count gives up and says so, and
-     * leaves the waiter count back where it was. */
-    EXPECT_CODE(subetha_semaphore_acquire(h, 20, &p3), SUBETHA_E_TIMEOUT);
-    EXPECT_CODE(subetha_semaphore_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.timeouts == 1 && stats.waiters == 0 && stats.available == 0);
-    EXPECT_CODE(subetha_semaphore_try_acquire(h, NULL), SUBETHA_E_INVALID_ARGUMENT);
-
-    EXPECT_CODE(subetha_semaphore_release(h, p2), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.available == 1);
-    EXPECT_CODE(subetha_semaphore_acquire(h, 1000, &p3), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.available == 0);
-
-    /* A second handle shares the count. Destroying the handle that lent
-     * the permits gives both back, rather than leaving the count short
-     * with nothing able to return them - a token belongs to its handle,
-     * so nothing else could. */
-    EXPECT_CODE(subetha_semaphore_open(path, 2, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(stats.available == 0 && stats.max_permits == 2);
-    uint64_t spare = 0;
-    EXPECT_CODE(subetha_semaphore_try_acquire(again, &spare), SUBETHA_E_WOULD_BLOCK);
-    EXPECT_CODE(subetha_semaphore_held(h, &held), SUBETHA_OK);
-    CHECK(held == 2);
-    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
-    EXPECT_CODE(subetha_semaphore_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(stats.available == 2 && stats.release_overflows == 0);
-
-    uint8_t byte = 0;
-    EXPECT_CODE(subetha_ring_try_push(again, 0, &byte, 1), SUBETHA_E_WRONG_KIND);
-    EXPECT_CODE(subetha_handle_destroy(again), SUBETHA_OK);
-    subetha_unlink_report report;
-    EXPECT_CODE(subetha_semaphore_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 3 && report.failed == 0);
-    EXPECT_CODE(subetha_semaphore_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 0 && report.missing == 3);
 }
 
 static void test_condvar(const char *scratch_prefix)
@@ -5719,124 +6776,18 @@ static void test_condvar(const char *scratch_prefix)
     CHECK(report.removed == 0 && report.missing == 2);
 }
 
-static void test_owner_lease(const char *scratch_prefix)
-{
-    char path[1024];
-    snprintf(path, sizeof path, "%s-lease.bin", scratch_prefix);
-    subetha_handle h = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE;
-    const uint8_t initial[8] = {1, 1, 1, 1, 1, 1, 1, 1};
-    EXPECT_CODE(subetha_owner_lease_create(path, initial, sizeof initial, 0, SUBETHA_MODE_STRICT, &h),
-                SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_owner_lease_create(path, initial, sizeof initial, SUBETHA_LEASE_PAYLOAD_MAX + 1,
-                                           SUBETHA_MODE_STRICT, &h),
-                SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_owner_lease_open(path, 8, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
-    EXPECT_CODE(subetha_owner_lease_create(path, initial, sizeof initial, 8, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
-    uint32_t kind = 0;
-    EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
-    CHECK(kind == SUBETHA_KIND_OWNER_LEASE);
-    subetha_owner_lease_stats stats;
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.payload_size == 8 && stats.owner_pid == SUBETHA_LEASE_NO_OWNER && stats.lease_term == 0);
-    CHECK(stats.mode == SUBETHA_MODE_STRICT && stats.global_epoch == 0);
-
-    /* pid 0 is the value that means nobody, so every call taking a pid
-     * refuses it rather than reading it as a release. */
-    bool got = true;
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 0, 3, &got), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_owner_lease_release(h, 0, NULL), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_owner_lease_beat(h, 0, NULL), SUBETHA_E_INVALID_ARGUMENT);
-
-    /* Only the holder reads or writes the payload. */
-    uint8_t out[8];
-    size_t len = 0;
-    EXPECT_CODE(subetha_owner_lease_read(h, 100, out, sizeof out, &len), SUBETHA_E_NOT_OWNER);
-    EXPECT_CODE(subetha_owner_lease_write(h, 100, initial, sizeof initial), SUBETHA_E_NOT_OWNER);
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 100, 3, &got), SUBETHA_OK);
-    CHECK(got);
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == 100 && stats.lease_term == 1);
-    EXPECT_CODE(subetha_owner_lease_read(h, 100, out, 7, &len), SUBETHA_E_BUFFER_TOO_SMALL);
-    EXPECT_CODE(subetha_owner_lease_read(h, 100, out, sizeof out, &len), SUBETHA_OK);
-    CHECK(len == 8 && out[0] == 1);
-    const uint8_t second[8] = {2, 2, 2, 2, 2, 2, 2, 2};
-    EXPECT_CODE(subetha_owner_lease_write(h, 100, second, 9), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_owner_lease_write(h, 100, second, sizeof second), SUBETHA_OK);
-    EXPECT_CODE(subetha_owner_lease_read(h, 200, out, sizeof out, &len), SUBETHA_E_NOT_OWNER);
-
-    /* A higher pid waits; a lower one preempts and finds the payload the
-     * last holder left. */
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 200, 3, &got), SUBETHA_OK);
-    CHECK(!got);
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 50, 3, &got), SUBETHA_OK);
-    CHECK(got);
-    EXPECT_CODE(subetha_owner_lease_read(h, 50, out, sizeof out, &len), SUBETHA_OK);
-    CHECK(out[0] == 2);
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == 50 && stats.lease_term == 2);
-
-    /* Nothing advances the epoch on its own, so a holder that never
-     * beats keeps the lease until something ticks past the window. */
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 200, 2, &got), SUBETHA_OK);
-    CHECK(!got);
-    uint64_t epoch = 0;
-    for (int i = 0; i < 3; i++) {
-        EXPECT_CODE(subetha_owner_lease_tick_epoch(h, &epoch), SUBETHA_OK);
-    }
-    CHECK(epoch == 3);
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 200, 2, &got), SUBETHA_OK);
-    CHECK(got);
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == 200 && stats.heartbeat_epoch == 3);
-
-    /* A beat puts the holder back out of reach. */
-    EXPECT_CODE(subetha_owner_lease_tick_epoch(h, &epoch), SUBETHA_OK);
-    bool still = false;
-    EXPECT_CODE(subetha_owner_lease_beat(h, 200, &still), SUBETHA_OK);
-    CHECK(still);
-    EXPECT_CODE(subetha_owner_lease_beat(h, 300, &still), SUBETHA_OK);
-    CHECK(!still);
-    EXPECT_CODE(subetha_owner_lease_try_acquire(h, 300, 2, &got), SUBETHA_OK);
-    CHECK(!got);
-
-    /* A second handle shares the region; another payload size does not. */
-    EXPECT_CODE(subetha_owner_lease_open(path, 8, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
-    EXPECT_CODE(subetha_owner_lease_read_stats(again, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == 200 && stats.payload_size == 8);
-    subetha_handle wrong = SUBETHA_HANDLE_NONE;
-    EXPECT_CODE(subetha_owner_lease_open(path, 4, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_RING_LAYOUT_MISMATCH);
-    bool released = false;
-    EXPECT_CODE(subetha_owner_lease_release(again, 200, &released), SUBETHA_OK);
-    CHECK(released);
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == SUBETHA_LEASE_NO_OWNER);
-
-    uint32_t mine = 0;
-    EXPECT_CODE(subetha_current_pid(&mine), SUBETHA_OK);
-    CHECK(mine != 0);
-    EXPECT_CODE(subetha_current_pid(NULL), SUBETHA_E_INVALID_ARGUMENT);
-    EXPECT_CODE(subetha_ring_try_push(h, 0, out, 1), SUBETHA_E_WRONG_KIND);
-    EXPECT_CODE(subetha_owner_lease_flush(h), SUBETHA_OK);
-    EXPECT_CODE(subetha_handle_destroy(again), SUBETHA_OK);
-    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
-
-    /* A reset strips whatever a holder left. */
-    EXPECT_CODE(subetha_owner_lease_reset(path, initial, sizeof initial, 8, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
-    EXPECT_CODE(subetha_owner_lease_read_stats(h, &stats), SUBETHA_OK);
-    CHECK(stats.owner_pid == SUBETHA_LEASE_NO_OWNER && stats.lease_term == 0 && stats.global_epoch == 0);
-    EXPECT_CODE(subetha_handle_destroy(h), SUBETHA_OK);
-    subetha_unlink_report report;
-    EXPECT_CODE(subetha_owner_lease_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 1 && report.failed == 0);
-    EXPECT_CODE(subetha_owner_lease_unlink(path, &report), SUBETHA_OK);
-    CHECK(report.removed == 0 && report.missing == 1);
-}
-
 static void test_leader_election(const char *scratch_prefix)
 {
     char path[1024];
     snprintf(path, sizeof path, "%s-leader.bin", scratch_prefix);
     subetha_handle h = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE;
+
+    /* The pid a caller claims with, from the ABI itself. */
+    uint32_t mine = 0;
+    EXPECT_CODE(subetha_current_pid(&mine), SUBETHA_OK);
+    CHECK(mine != 0);
+    EXPECT_CODE(subetha_current_pid(NULL), SUBETHA_E_INVALID_ARGUMENT);
+
     EXPECT_CODE(subetha_leader_open(path, SUBETHA_MODE_STRICT, &h), SUBETHA_E_RING_IO);
     EXPECT_CODE(subetha_leader_create(path, SUBETHA_MODE_STRICT, &h), SUBETHA_OK);
     uint32_t kind = 0;
@@ -6147,7 +7098,7 @@ static void test_batch_shared_state(const char *scratch_prefix)
 
     /* The vec answers with the index each element landed at. */
     subetha_handle v = SUBETHA_HANDLE_NONE;
-    EXPECT_CODE(subetha_vec_create(vec_path, 6, &layout, SUBETHA_MODE_STRICT, &v), SUBETHA_OK);
+    EXPECT_CODE(subetha_vec_create(vec_path, 6, 4, &layout, SUBETHA_MODE_STRICT, &v), SUBETHA_OK);
     uint64_t indices[4] = {99, 99, 99, 99};
     size_t done = 99;
     EXPECT_CODE(subetha_vec_push_back_many(v, (const uint8_t *)items, sizeof items[0], 16, 4, indices, &done),
@@ -6273,6 +7224,173 @@ static void test_batch_shared_state(const char *scratch_prefix)
     CHECK(report.removed == 1);
 }
 
+/* The forkable arena: a fork keeps the two handles' writes apart, a frozen
+ * snapshot is published and read through a second open, a thaw writes on
+ * from it, a merge takes a range of another handle, and a shared arena's
+ * handles all see one set of elements. */
+static void test_fork_arena(const char *scratch_prefix)
+{
+    char path[1024], shared_path[1024];
+    snprintf(path, sizeof path, "%s-fork", scratch_prefix);
+    snprintf(shared_path, sizeof shared_path, "%s-fork-shared", scratch_prefix);
+    subetha_fork_arena_config config;
+    EXPECT_CODE(subetha_fork_arena_config_default(8, 8, &config), SUBETHA_OK);
+    CHECK(config.element_size == 8 && config.chunk_bytes == 4096 && config.fanout == 64);
+    CHECK(config.root_slots == 8 && config.compact_percent == 100 && !config.shared);
+    subetha_handle arena = SUBETHA_HANDLE_NONE, again = SUBETHA_HANDLE_NONE, wrong = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_fork_arena_open(path, &config, SUBETHA_MODE_STRICT, &arena), SUBETHA_E_IO);
+    EXPECT_CODE(subetha_fork_arena_create(path, NULL, SUBETHA_MODE_STRICT, &arena), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_arena_create(path, &config, SUBETHA_MODE_STRICT, &arena), SUBETHA_OK);
+    uint32_t kind = 0;
+    EXPECT_CODE(subetha_handle_kind(arena, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_FORK_ARENA);
+
+    /* A handle takes pushes and forks in one step; neither side of the
+     * fork sees what the other writes after it. */
+    subetha_handle h = SUBETHA_HANDLE_NONE, twin = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_fork_arena_handle(arena, &h), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_kind(h, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_FORK_HANDLE);
+    uint64_t words[300];
+    for (uint64_t i = 0; i < 300; i++) {
+        words[i] = i;
+    }
+    size_t done = 0, got = 0;
+    uint64_t len = 0, value = 0, index = 0;
+    EXPECT_CODE(subetha_fork_handle_push_many(h, (const uint8_t *)words, 8, 8, 300, &done), SUBETHA_OK);
+    CHECK(done == 300);
+    EXPECT_CODE(subetha_fork_handle_len(h, &len), SUBETHA_OK);
+    CHECK(len == 300);
+    EXPECT_CODE(subetha_fork_handle_fork(h, &twin), SUBETHA_OK);
+    value = 3000;
+    EXPECT_CODE(subetha_fork_handle_set(h, 3, (const uint8_t *)&value, 8), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_get(twin, 3, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(got == 8 && value == 3);
+    EXPECT_CODE(subetha_fork_handle_get(h, 3, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 3000);
+    EXPECT_CODE(subetha_fork_handle_get(h, 300, (uint8_t *)&value, 8, &got), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_fork_handle_get(h, 0, (uint8_t *)&value, 4, &got), SUBETHA_E_BUFFER_TOO_SMALL);
+    EXPECT_CODE(subetha_fork_handle_set(h, 300, (const uint8_t *)&value, 8), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_fork_handle_set(h, 0, (const uint8_t *)&value, 4), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_handle_pop(twin, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 299);
+    EXPECT_CODE(subetha_fork_handle_truncate(twin, 10), SUBETHA_OK);
+    uint64_t range[4] = {0, 0, 0, 0};
+    EXPECT_CODE(subetha_fork_handle_read_range(twin, 8, (uint8_t *)range, 8, 4, &done), SUBETHA_OK);
+    CHECK(done == 2 && range[0] == 8 && range[1] == 9);
+    EXPECT_CODE(subetha_fork_handle_read_range(twin, 10, (uint8_t *)range, 8, 4, &done), SUBETHA_E_OUT_OF_BOUNDS);
+    CHECK(done == 0);
+
+    /* A merge takes a range of another handle as this one's own. */
+    EXPECT_CODE(subetha_fork_handle_merge(twin, h, 2, 5), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_get(twin, 3, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 3000);
+    EXPECT_CODE(subetha_fork_handle_merge(twin, twin, 0, 1), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_handle_merge(twin, arena, 0, 1), SUBETHA_E_WRONG_KIND);
+    char detail[512];
+    /* The borrow that refused keeps its own detail, not the code's name. */
+    CHECK(subetha_last_error_detail(detail, sizeof detail) > 1 && strstr(detail, "is kind") != NULL);
+    EXPECT_CODE(subetha_fork_handle_compact(twin), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_get(twin, 3, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 3000);
+    EXPECT_CODE(subetha_fork_handle_share(twin, &wrong), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_handle_len(twin, &len), SUBETHA_OK);
+    CHECK(len == 10);
+
+    /* A frozen handle is used up; its snapshot is published, attached
+     * through a second open and thawed. */
+    subetha_handle snapshot = SUBETHA_HANDLE_NONE, reader = SUBETHA_HANDLE_NONE, thawed = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_fork_handle_freeze(h, &snapshot), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_kind(snapshot, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_FORK_SNAPSHOT);
+    EXPECT_CODE(subetha_fork_handle_len(h, &len), SUBETHA_E_INVALID_HANDLE);
+    EXPECT_CODE(subetha_fork_snapshot_len(snapshot, &len), SUBETHA_OK);
+    CHECK(len == 300);
+    EXPECT_CODE(subetha_fork_snapshot_publish(snapshot, 0), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_snapshot_publish(snapshot, 99), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_arena_open(path, &config, SUBETHA_MODE_STRICT, &again), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_arena_attach(again, 1, &reader), SUBETHA_OK);
+    CHECK(reader == SUBETHA_HANDLE_NONE);
+    EXPECT_CODE(subetha_fork_arena_attach(again, 0, &reader), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_snapshot_get(reader, 3, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 3000);
+    EXPECT_CODE(subetha_fork_snapshot_read_range(reader, 298, (uint8_t *)range, 8, 4, &done), SUBETHA_OK);
+    CHECK(done == 2 && range[0] == 298 && range[1] == 299);
+    EXPECT_CODE(subetha_fork_snapshot_thaw(reader, &thawed), SUBETHA_OK);
+    value = 300;
+    EXPECT_CODE(subetha_fork_handle_push(thawed, (const uint8_t *)&value, 8, &index), SUBETHA_OK);
+    CHECK(index == 300);
+    EXPECT_CODE(subetha_fork_handle_push(thawed, (const uint8_t *)&value, 8, NULL), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_len(thawed, &len), SUBETHA_OK);
+    CHECK(len == 302);
+
+    /* A shared arena's handles all see one set of elements; a fork holds
+     * what they held, and a published shared handle is taken from its
+     * slot. */
+    subetha_fork_arena_config shared_config = config;
+    shared_config.shared = true;
+    subetha_handle sarena = SUBETHA_HANDLE_NONE, base = SUBETHA_HANDLE_NONE, s1 = SUBETHA_HANDLE_NONE;
+    subetha_handle s2 = SUBETHA_HANDLE_NONE, s3 = SUBETHA_HANDLE_NONE, held = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_fork_arena_create(shared_path, &shared_config, SUBETHA_MODE_STRICT, &sarena), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_arena_open(shared_path, &config, SUBETHA_MODE_STRICT, &wrong), SUBETHA_E_LAYOUT_MISMATCH);
+    EXPECT_CODE(subetha_fork_arena_handle(sarena, &base), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_share(base, &s1), SUBETHA_OK);
+    EXPECT_CODE(subetha_handle_kind(s1, &kind), SUBETHA_OK);
+    CHECK(kind == SUBETHA_KIND_SHARED_FORK_HANDLE);
+    value = 1;
+    EXPECT_CODE(subetha_shared_fork_handle_push(s1, (const uint8_t *)&value, 8, &index), SUBETHA_OK);
+    CHECK(index == 0);
+    EXPECT_CODE(subetha_shared_fork_handle_share_again(s1, &s2), SUBETHA_OK);
+    value = 2;
+    EXPECT_CODE(subetha_shared_fork_handle_set(s2, 0, (const uint8_t *)&value, 8), SUBETHA_OK);
+    EXPECT_CODE(subetha_shared_fork_handle_get(s1, 0, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(got == 8 && value == 2);
+    EXPECT_CODE(subetha_shared_fork_handle_len(s2, &len), SUBETHA_OK);
+    CHECK(len == 1);
+    EXPECT_CODE(subetha_shared_fork_handle_get(s1, 1, (uint8_t *)&value, 8, &got), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_shared_fork_handle_set(s1, 1, (const uint8_t *)&value, 8), SUBETHA_E_OUT_OF_BOUNDS);
+    EXPECT_CODE(subetha_shared_fork_handle_publish(s1, 2), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_arena_attach(sarena, 2, &wrong), SUBETHA_E_INVALID_ARGUMENT);
+    EXPECT_CODE(subetha_fork_arena_attach_shared(sarena, 3, &s3), SUBETHA_OK);
+    CHECK(s3 == SUBETHA_HANDLE_NONE);
+    EXPECT_CODE(subetha_fork_arena_attach_shared(sarena, 2, &s3), SUBETHA_OK);
+    CHECK(s3 != SUBETHA_HANDLE_NONE);
+    EXPECT_CODE(subetha_shared_fork_handle_fork(s3, &held), SUBETHA_OK);
+    value = 3;
+    EXPECT_CODE(subetha_shared_fork_handle_set(s3, 0, (const uint8_t *)&value, 8), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_handle_get(held, 0, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 2);
+    EXPECT_CODE(subetha_shared_fork_handle_compact(s2), SUBETHA_OK);
+    EXPECT_CODE(subetha_shared_fork_handle_get(s2, 0, (uint8_t *)&value, 8, &got), SUBETHA_OK);
+    CHECK(value == 3);
+
+    subetha_fork_arena_stats stats;
+    EXPECT_CODE(subetha_fork_arena_read_stats(sarena, &stats), SUBETHA_OK);
+    CHECK(stats.shared && stats.element_size == 8 && stats.root_slots == 8 && stats.records_in_use >= 4);
+    CHECK(stats.drop_failures == 0);
+    subetha_fork_arena_sweep_report sweep;
+    EXPECT_CODE(subetha_fork_arena_sweep(sarena, &sweep), SUBETHA_OK);
+    CHECK(sweep.dead_holders == 0);
+    EXPECT_CODE(subetha_fork_arena_sweep(sarena, NULL), SUBETHA_OK);
+
+    subetha_handle all[] = {held, s3, s2, s1, base, sarena, thawed, reader, snapshot, twin, h, again, arena};
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+        EXPECT_CODE(subetha_handle_destroy(all[i]), SUBETHA_OK);
+    }
+    /* A reset, with no handle left on the arena, makes it afresh: the
+     * snapshot published in root slot 0 is gone. */
+    subetha_handle fresh = SUBETHA_HANDLE_NONE, none = SUBETHA_HANDLE_NONE;
+    EXPECT_CODE(subetha_fork_arena_reset(path, &config, SUBETHA_MODE_STRICT, &fresh), SUBETHA_OK);
+    EXPECT_CODE(subetha_fork_arena_attach(fresh, 0, &none), SUBETHA_OK);
+    CHECK(none == SUBETHA_HANDLE_NONE);
+    EXPECT_CODE(subetha_handle_destroy(fresh), SUBETHA_OK);
+    subetha_unlink_report report;
+    EXPECT_CODE(subetha_fork_arena_unlink(path, &report), SUBETHA_OK);
+    CHECK(report.removed >= 4 && report.failed == 0);
+    EXPECT_CODE(subetha_fork_arena_unlink(shared_path, &report), SUBETHA_OK);
+    CHECK(report.removed >= 4 && report.failed == 0);
+}
+
 int subetha_ctest_run(const char *scratch_prefix)
 {
     failures = 0;
@@ -6283,10 +7401,12 @@ int subetha_ctest_run(const char *scratch_prefix)
     test_file_ring_two_handles(scratch_prefix);
     test_ring_last_holder(scratch_prefix);
     test_shm_ring();
+    test_shm_objects_of_another_capacity();
     test_shm_ring_last_holder();
     test_shm_ring_open_keeps_the_creators_stamps();
     test_shm_appcontainer_namespace();
     test_frames_on_the_ring();
+    test_recv_any_on_the_ring();
     test_spsc_ring();
     test_spsc_file_two_handles(scratch_prefix);
     test_mpsc_pool(scratch_prefix);
@@ -6302,6 +7422,17 @@ int subetha_ctest_run(const char *scratch_prefix)
     test_capacity_pubsub(scratch_prefix);
     test_ordered_receiver();
     test_shared_stack(scratch_prefix);
+    test_channel(scratch_prefix);
+    test_observe(scratch_prefix);
+    test_kv_map(scratch_prefix);
+    test_handle_table(scratch_prefix);
+    test_work_queue(scratch_prefix);
+    test_reorder_window();
+    test_adaptive_queue(scratch_prefix);
+    test_bloom_values();
+    test_clock_values();
+    test_link_sensors();
+    test_custom_policy();
     test_work_deque(scratch_prefix);
     test_notifier(scratch_prefix);
     test_shared_hashmap(scratch_prefix);
@@ -6316,8 +7447,7 @@ int subetha_ctest_run(const char *scratch_prefix)
     test_shared_cell(scratch_prefix);
     test_frame_region(scratch_prefix);
     test_epoch_table(scratch_prefix);
-    test_rwlock(scratch_prefix);
-    test_semaphore(scratch_prefix);
+    test_versioned_index(scratch_prefix);
     test_named_releases(scratch_prefix);
     test_fence_clock(scratch_prefix);
     test_epoch_barrier(scratch_prefix);
@@ -6327,6 +7457,7 @@ int subetha_ctest_run(const char *scratch_prefix)
     test_blocking_tcp_bridge(scratch_prefix);
     test_quic_bridge(scratch_prefix);
     test_sens(scratch_prefix);
+    test_sens_loss_estimate();
     test_sens_standalone_codes(scratch_prefix);
     test_endpoint_registry(scratch_prefix);
     test_qos_policy(scratch_prefix);
@@ -6340,11 +7471,11 @@ int subetha_ctest_run(const char *scratch_prefix)
     test_universal(scratch_prefix);
     test_k_tower(scratch_prefix);
     test_condvar(scratch_prefix);
-    test_owner_lease(scratch_prefix);
     test_leader_election(scratch_prefix);
     test_heartbeat_table(scratch_prefix);
     test_holder_table(scratch_prefix);
     test_batch_shared_state(scratch_prefix);
+    test_fork_arena(scratch_prefix);
 #if defined(SUBETHA_TEST_HOOKS)
     test_panic_poisons_only_its_handle();
 #endif
@@ -6860,7 +7991,7 @@ int subetha_ctest_peer_vec(const char *path, uint32_t expect)
     int problems = 0;
     const subetha_element_layout layout = {16, 1, 0x494e4445583136ULL};
     subetha_handle h = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_vec_open(path, 2 * expect, &layout, SUBETHA_MODE_STRICT, &h);
+    int32_t rc = subetha_vec_open(path, 2 * expect, 4, &layout, SUBETHA_MODE_STRICT, &h);
     if (rc != SUBETHA_OK) {
         fprintf(stderr, "  vec peer: open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
         report_detail();
@@ -6962,7 +8093,8 @@ int subetha_ctest_peer_list(const char *path, uint32_t expect)
         report_detail();
         return 1;
     }
-    uint32_t at = SUBETHA_LIST_HEAD_INDEX, seen = 0;
+    uint64_t at = SUBETHA_LIST_HEAD_INDEX;
+    uint32_t seen = 0;
     rc = subetha_list_first(h, &at);
     while (rc == SUBETHA_OK && at != SUBETHA_LIST_HEAD_INDEX) {
         uint8_t out[16];
@@ -6996,7 +8128,7 @@ int subetha_ctest_peer_list(const char *path, uint32_t expect)
     }
     for (uint32_t i = expect; i < 2 * expect; i++) {
         uint8_t value[16];
-        uint32_t index = 0;
+        uint64_t index = 0;
         sixteen_of_index(value, i);
         rc = subetha_list_push_back(h, value, sizeof value, &index);
         if (rc != SUBETHA_OK) {
@@ -7013,9 +8145,9 @@ int subetha_ctest_peer_list(const char *path, uint32_t expect)
 
 /* Opens the eight-byte cell at `path`, waits for the other process to
  * publish each of `expect` values, and writes each one back with its
- * bytes reversed. The two take turns through the version: the writer's
- * value is even-numbered, the reply odd, so neither reads a value it
- * wrote itself. */
+ * bytes reversed. The two take turns through the generation: the writer's
+ * value makes an odd one, the reply an even one, so neither reads a value
+ * it wrote itself. */
 int subetha_ctest_peer_cell(const char *path, uint32_t expect)
 {
     int problems = 0;
@@ -7027,10 +8159,10 @@ int subetha_ctest_peer_cell(const char *path, uint32_t expect)
         return 1;
     }
     for (uint32_t i = 0; i < expect; i++) {
-        /* A write is two version steps, so a round of two writes is four,
-         * and the creator's value lands on the second of this round's. */
-        uint32_t want = i * 4 + 2;
-        uint32_t version = 0;
+        /* A write moves the generation by one, so a round of two writes is
+         * two, and the creator's value lands on the first of this round's. */
+        uint64_t want = (uint64_t)i * 2 + 1;
+        uint64_t version = 0;
         uint8_t value[8];
         size_t len = 0;
         /* Wait for the other process's write to land. */
@@ -7316,6 +8448,43 @@ int subetha_ctest_peer_stack(const char *path, uint32_t expect)
     return problems;
 }
 
+/* Opens the channel at `path` and receives `expect` items, each the decimal
+ * index the sender gave it at exactly that string's length, in order. */
+int subetha_ctest_peer_channel(const char *path, uint32_t expect)
+{
+    int problems = 0;
+    subetha_handle h = SUBETHA_HANDLE_NONE;
+    int32_t rc = subetha_channel_open(path, 64, SUBETHA_MODE_STRICT, &h);
+    if (rc != SUBETHA_OK) {
+        fprintf(stderr, "  channel peer: open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        return 1;
+    }
+    uint8_t out[SUBETHA_CHANNEL_ITEM_MAX];
+    for (uint32_t i = 0; i < expect; i++) {
+        size_t len = 0;
+        rc = subetha_channel_recv_wait(h, out, sizeof out, &len, 10000);
+        if (rc != SUBETHA_OK) {
+            fprintf(stderr, "  channel peer: item %u: recv_wait -> %d (%s)\n", (unsigned)i, (int)rc,
+                    subetha_strerror(rc));
+            report_detail();
+            problems++;
+            break;
+        }
+        char want[32];
+        int wlen = snprintf(want, sizeof want, "%u", (unsigned)i);
+        if (len != (size_t)wlen || memcmp(out, want, (size_t)wlen) != 0) {
+            fprintf(stderr, "  channel peer: item %u: got %zu bytes %.*s\n", (unsigned)i, len, (int)len,
+                    (const char *)out);
+            problems++;
+        }
+    }
+    if (subetha_handle_destroy(h) != SUBETHA_OK) {
+        problems++;
+    }
+    return problems;
+}
+
 /* Opens the deque at `path` as a thief and steals `expect` elements, which
  * arrive in the order the owner pushed them. */
 int subetha_ctest_peer_deque(const char *path, uint32_t expect)
@@ -7515,6 +8684,56 @@ int subetha_ctest_peer_epochs(const char *path, uint32_t expect)
     return problems;
 }
 
+/* Plays a writer that dies mid-statement: opens the epoch table at
+ * `<path>.epochs` and the versioned index at `path` over it, takes a pin
+ * and a ticket, writes keys 0 to `expect` - 1, each holding itself plus
+ * 5000, and ends the process with the ticket still open. Returning would
+ * let shutdown destroy the epoch table handle, and destroying it publishes
+ * every ticket it holds, so the peer exits here, as a writer that dies
+ * does. */
+int subetha_ctest_peer_versioned_index(const char *path, uint32_t expect)
+{
+    char epochs_path[1024];
+    snprintf(epochs_path, sizeof epochs_path, "%s.epochs", path);
+    subetha_handle epochs = SUBETHA_HANDLE_NONE, idx = SUBETHA_HANDLE_NONE;
+    int32_t rc = subetha_epochs_open(epochs_path, 4, SUBETHA_MODE_STRICT, &epochs);
+    if (rc != SUBETHA_OK) {
+        fprintf(stderr, "  vindex peer: epochs open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        return 1;
+    }
+    rc = subetha_versioned_index_open(path, epochs, 8, 8, SUBETHA_MODE_STRICT, &idx);
+    if (rc != SUBETHA_OK) {
+        fprintf(stderr, "  vindex peer: index open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        subetha_handle_destroy(epochs);
+        return 1;
+    }
+    uint64_t pin = 0, ticket = 0;
+    rc = subetha_epochs_pin(epochs, &pin);
+    if (rc == SUBETHA_OK) {
+        rc = subetha_epochs_begin(epochs, &ticket);
+    }
+    if (rc != SUBETHA_OK) {
+        fprintf(stderr, "  vindex peer: pin or ticket -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        return 1;
+    }
+    uint8_t key[8], value[8];
+    for (uint32_t k = 0; k < expect; k++) {
+        be64_put(k, key);
+        be64_put((uint64_t)k + 5000, value);
+        rc = subetha_versioned_index_write(idx, epochs, ticket, pin, key, 8, value, 8, NULL);
+        if (rc != SUBETHA_OK) {
+            fprintf(stderr, "  vindex peer: write %u -> %d (%s)\n", (unsigned)k, (int)rc, subetha_strerror(rc));
+            report_detail();
+            return 1;
+        }
+    }
+    fflush(stderr);
+    exit(0);
+}
+
 /* Plays a worker that joins a fleet and then dies mid-job: it registers
  * in the heartbeat table at `<path>.hb`, takes leadership of the election
  * at `<path>.elect`, marks `expect` work units in flight, beats once, and
@@ -7582,55 +8801,6 @@ int subetha_ctest_peer_fleet(const char *path, uint32_t expect)
      * the leadership are deliberately left held: this process is about
      * to go, and that is the state under test. */
     if (subetha_handle_destroy(elect) != SUBETHA_OK || subetha_handle_destroy(hb) != SUBETHA_OK) {
-        problems++;
-    }
-    return problems;
-}
-
-/* Opens the lease at `path`, takes it under this process's own pid, and
- * exits still holding it. Nothing releases it and nothing beats for it
- * afterward, which is the failure a lock cannot survive and a lease is
- * built for: the creator ticks the epoch past the grace window and takes
- * it back.
- *
- * `expect` is the payload byte to leave behind, so the creator can check
- * that what a dead holder wrote is still there when the lease changes
- * hands. */
-int subetha_ctest_peer_owner_lease(const char *path, uint32_t expect)
-{
-    int problems = 0;
-    subetha_handle h = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_owner_lease_open(path, 8, SUBETHA_MODE_STRICT, &h);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  lease peer: open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        return 1;
-    }
-    uint32_t mine = 0;
-    rc = subetha_current_pid(&mine);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  lease peer: pid -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        problems++;
-    }
-    bool got = false;
-    rc = subetha_owner_lease_try_acquire(h, mine, 2, &got);
-    if (rc != SUBETHA_OK || !got) {
-        fprintf(stderr, "  lease peer: acquire -> %d (%s), got=%d\n", (int)rc, subetha_strerror(rc), (int)got);
-        report_detail();
-        problems++;
-    } else {
-        uint8_t mark[8];
-        memset(mark, (uint8_t)expect, sizeof mark);
-        rc = subetha_owner_lease_write(h, mine, mark, sizeof mark);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  lease peer: write -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-            problems++;
-        }
-    }
-    /* The handle is destroyed so shutdown is clean, but the lease itself
-     * is deliberately left held: this process is about to go, and that
-     * is the state under test. */
-    if (subetha_handle_destroy(h) != SUBETHA_OK) {
         problems++;
     }
     return problems;
@@ -7715,243 +8885,6 @@ int subetha_ctest_peer_condvar(const char *path, uint32_t expect)
         }
     }
     if (subetha_handle_destroy(turn) != SUBETHA_OK || subetha_handle_destroy(h) != SUBETHA_OK) {
-        problems++;
-    }
-    return problems;
-}
-
-/* Raises the peak at `peak` to `value` if it stands above it. A plain
- * load-then-store loses a raise from the other process; the loop retries
- * on whatever the compare-exchange found instead. */
-static void raise_peak(subetha_handle peak, uint32_t value, const char *who)
-{
-    uint32_t current = 0;
-    int32_t rc = subetha_atomic_u32_load(peak, &current);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  %s: peak load -> %d (%s)\n", who, (int)rc, subetha_strerror(rc));
-        return;
-    }
-    while (value > current) {
-        bool swapped = false;
-        rc = subetha_atomic_u32_compare_exchange(peak, current, value, &current, &swapped);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  %s: peak swap -> %d (%s)\n", who, (int)rc, subetha_strerror(rc));
-            return;
-        }
-        if (swapped) {
-            return;
-        }
-    }
-}
-
-/* Waits at `counter` until both sides have reached it. Returns zero when
- * they met and nonzero when they did not.
- *
- * A peer starts a process spawn behind the side that launched it, so work
- * that is evidence about two processes acting at the same time has to
- * begin after both are there. Thirty seconds is a spawn on a host under
- * load; past it the other side is gone, and failing beats waiting. */
-static int meet_at(subetha_handle counter, const char *who)
-{
-    uint32_t arrived = 0;
-    int32_t rc = subetha_atomic_u32_fetch_add(counter, 1, &arrived);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  %s: rendezvous -> %d (%s)\n", who, (int)rc, subetha_strerror(rc));
-        return 1;
-    }
-    for (uint32_t waited = 0; ; waited++) {
-        uint32_t here = 0;
-        rc = subetha_atomic_u32_load(counter, &here);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  %s: rendezvous read -> %d (%s)\n", who, (int)rc, subetha_strerror(rc));
-            return 1;
-        }
-        if (here >= 2) {
-            return 0;
-        }
-        if (waited >= 30000) {
-            fprintf(stderr, "  %s: the other side did not reach the rendezvous\n", who);
-            return 1;
-        }
-        sleep_us(1000);
-    }
-}
-
-/* Opens the semaphore at `path` (two permits) and takes one `expect`
- * times, counting itself in and out of the shared holder count at
- * `<path>.live` and raising the peak at `<path>.peak` while it holds one.
- *
- * The other process does the same. A peak above two means the semaphore
- * let more processes in than it has permits; a peak of exactly two is
- * also what proves the two ran at the same time, so the bound is evidence
- * rather than an artifact of them never overlapping.
- *
- * Both sides meet at `<path>.ready` before either takes a permit. This
- * side starts a process spawn behind the other, and a side that has not
- * started cannot overlap with anything. */
-int subetha_ctest_peer_semaphore(const char *path, uint32_t expect)
-{
-    int problems = 0;
-    char live_path[1024], peak_path[1024], ready_path[1024];
-    snprintf(live_path, sizeof live_path, "%s.live", path);
-    snprintf(peak_path, sizeof peak_path, "%s.peak", path);
-    snprintf(ready_path, sizeof ready_path, "%s.ready", path);
-    subetha_handle h = SUBETHA_HANDLE_NONE, live = SUBETHA_HANDLE_NONE, peak = SUBETHA_HANDLE_NONE;
-    subetha_handle ready = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_semaphore_open(path, 2, SUBETHA_MODE_STRICT, &h);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  semaphore peer: open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        return 1;
-    }
-    if ((rc = subetha_atomic_u32_open(live_path, SUBETHA_MODE_STRICT, &live)) != SUBETHA_OK
-        || (rc = subetha_atomic_u32_open(peak_path, SUBETHA_MODE_STRICT, &peak)) != SUBETHA_OK
-        || (rc = subetha_atomic_u32_open(ready_path, SUBETHA_MODE_STRICT, &ready)) != SUBETHA_OK) {
-        fprintf(stderr, "  semaphore peer: counter open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        subetha_handle_destroy(h);
-        return 1;
-    }
-    if (meet_at(ready, "semaphore peer") != 0) {
-        problems++;
-    }
-    for (uint32_t i = 0; i < expect && problems == 0; i++) {
-        uint64_t p = 0;
-        rc = subetha_semaphore_acquire(h, 30000, &p);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  semaphore peer: round %u: acquire -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            report_detail();
-            problems++;
-            break;
-        }
-        uint32_t before = 0;
-        rc = subetha_atomic_u32_fetch_add(live, 1, &before);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  semaphore peer: round %u: count in -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            problems++;
-            subetha_semaphore_release(h, p);
-            break;
-        }
-        raise_peak(peak, before + 1, "semaphore peer");
-        /* Held long enough that the other process has a real chance to
-         * be inside at the same moment. */
-        sleep_us(200);
-        uint32_t after = 0;
-        rc = subetha_atomic_u32_fetch_sub(live, 1, &after);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  semaphore peer: round %u: count out -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            problems++;
-            subetha_semaphore_release(h, p);
-            break;
-        }
-        if (subetha_semaphore_release(h, p) != SUBETHA_OK) {
-            fprintf(stderr, "  semaphore peer: round %u: the permit did not go back\n", (unsigned)i);
-            problems++;
-            break;
-        }
-    }
-    if (subetha_handle_destroy(ready) != SUBETHA_OK || subetha_handle_destroy(peak) != SUBETHA_OK
-        || subetha_handle_destroy(live) != SUBETHA_OK || subetha_handle_destroy(h) != SUBETHA_OK) {
-        problems++;
-    }
-    return problems;
-}
-
-/* Opens the lock at `path` and takes the write hold `expect` times,
- * incrementing the shared counter at `<path>.count` under each one. The
- * other process does the same, so the counter lands at twice `expect`
- * only if the two never held it at once: the increment is a read, a
- * pause and a write, which loses one of any overlapping pair.
- *
- * The counter is an eight-byte cell, and a torn or lost update shows up
- * as a total below the sum.
- *
- * Both sides meet at `<path>.ready` before the rounds. Two sides that
- * never run at the same time keep the count whatever the lock does, so
- * without the rendezvous a correct total says nothing. */
-int subetha_ctest_peer_rwlock(const char *path, uint32_t expect)
-{
-    int problems = 0;
-    char count_path[1024], ready_path[1024];
-    snprintf(count_path, sizeof count_path, "%s.count", path);
-    snprintf(ready_path, sizeof ready_path, "%s.ready", path);
-    subetha_handle h = SUBETHA_HANDLE_NONE, cell = SUBETHA_HANDLE_NONE;
-    subetha_handle ready = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_rwlock_open(path, SUBETHA_MODE_STRICT, &h);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  rwlock peer: open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        return 1;
-    }
-    rc = subetha_cell_open(count_path, 8, SUBETHA_MODE_STRICT, &cell);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  rwlock peer: counter open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        subetha_handle_destroy(h);
-        return 1;
-    }
-    rc = subetha_atomic_u32_open(ready_path, SUBETHA_MODE_STRICT, &ready);
-    if (rc != SUBETHA_OK) {
-        fprintf(stderr, "  rwlock peer: rendezvous open -> %d (%s)\n", (int)rc, subetha_strerror(rc));
-        report_detail();
-        subetha_handle_destroy(cell);
-        subetha_handle_destroy(h);
-        return 1;
-    }
-    if (meet_at(ready, "rwlock peer") != 0) {
-        problems++;
-    }
-    for (uint32_t i = 0; i < expect && problems == 0; i++) {
-        uint64_t w = 0;
-        rc = subetha_rwlock_write(h, 30000, &w);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  rwlock peer: round %u: write -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            report_detail();
-            problems++;
-            break;
-        }
-        uint8_t bytes[8];
-        size_t len = 0;
-        rc = subetha_cell_get(cell, bytes, sizeof bytes, &len);
-        if (rc != SUBETHA_OK || len != 8) {
-            fprintf(stderr, "  rwlock peer: round %u: get -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            problems++;
-            subetha_rwlock_unlock(h, w);
-            break;
-        }
-        uint64_t seen = 0;
-        for (int b = 0; b < 8; b++) {
-            seen |= (uint64_t)bytes[b] << (8 * b);
-        }
-        /* The pause is what makes an overlapping pair lose an update, so
-         * the counter is evidence about the lock rather than about how
-         * fast the two processes happen to run. */
-        sleep_us(1);
-        seen++;
-        for (int b = 0; b < 8; b++) {
-            bytes[b] = (uint8_t)(seen >> (8 * b));
-        }
-        rc = subetha_cell_set(cell, bytes, sizeof bytes);
-        if (rc != SUBETHA_OK) {
-            fprintf(stderr, "  rwlock peer: round %u: set -> %d (%s)\n", (unsigned)i, (int)rc,
-                    subetha_strerror(rc));
-            problems++;
-            subetha_rwlock_unlock(h, w);
-            break;
-        }
-        if (subetha_rwlock_unlock(h, w) != SUBETHA_OK) {
-            fprintf(stderr, "  rwlock peer: round %u: the hold did not release\n", (unsigned)i);
-            problems++;
-            break;
-        }
-    }
-    if (subetha_handle_destroy(ready) != SUBETHA_OK || subetha_handle_destroy(cell) != SUBETHA_OK
-        || subetha_handle_destroy(h) != SUBETHA_OK) {
         problems++;
     }
     return problems;
@@ -8370,6 +9303,64 @@ int subetha_ctest_peer_frame_region(const char *path, uint32_t expect)
     free(taken);
     if (subetha_handle_destroy(h) != SUBETHA_OK) {
         problems++;
+    }
+    return problems;
+}
+
+/* Opens the forkable arena at `path` (eight-byte elements holding their own
+ * index), checks the `expect` elements of the snapshot in root slot 0,
+ * thaws it, pushes the next `expect` indexes, and publishes that frozen in
+ * root slot 1 for the other process to check. */
+int subetha_ctest_peer_fork_arena(const char *path, uint32_t expect)
+{
+    int problems = 0;
+    subetha_fork_arena_config config;
+    subetha_handle arena = SUBETHA_HANDLE_NONE, reader = SUBETHA_HANDLE_NONE;
+    subetha_handle thawed = SUBETHA_HANDLE_NONE, frozen = SUBETHA_HANDLE_NONE;
+    int32_t rc = subetha_fork_arena_config_default(8, 8, &config);
+    if (rc == SUBETHA_OK) {
+        rc = subetha_fork_arena_open(path, &config, SUBETHA_MODE_STRICT, &arena);
+    }
+    if (rc == SUBETHA_OK) {
+        rc = subetha_fork_arena_attach(arena, 0, &reader);
+    }
+    if (rc != SUBETHA_OK || reader == SUBETHA_HANDLE_NONE) {
+        fprintf(stderr, "  fork arena peer: open and attach -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        return 1;
+    }
+    for (uint32_t i = 0; i < expect; i++) {
+        uint64_t value = 0;
+        size_t len = 0;
+        rc = subetha_fork_snapshot_get(reader, i, (uint8_t *)&value, sizeof value, &len);
+        if (rc != SUBETHA_OK || value != i) {
+            fprintf(stderr, "  fork arena peer: element %u: get -> %d, holding %llu\n", (unsigned)i, (int)rc,
+                    (unsigned long long)value);
+            problems++;
+            break;
+        }
+    }
+    rc = subetha_fork_snapshot_thaw(reader, &thawed);
+    for (uint32_t i = expect; rc == SUBETHA_OK && i < 2 * expect; i++) {
+        uint64_t value = i;
+        rc = subetha_fork_handle_push(thawed, (const uint8_t *)&value, sizeof value, NULL);
+    }
+    if (rc == SUBETHA_OK) {
+        rc = subetha_fork_handle_freeze(thawed, &frozen);
+    }
+    if (rc == SUBETHA_OK) {
+        rc = subetha_fork_snapshot_publish(frozen, 1);
+    }
+    if (rc != SUBETHA_OK) {
+        fprintf(stderr, "  fork arena peer: thaw, push, freeze and publish -> %d (%s)\n", (int)rc, subetha_strerror(rc));
+        report_detail();
+        problems++;
+    }
+    subetha_handle held[] = {frozen, thawed, reader, arena};
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++) {
+        if (held[i] != SUBETHA_HANDLE_NONE && subetha_handle_destroy(held[i]) != SUBETHA_OK) {
+            problems++;
+        }
     }
     return problems;
 }

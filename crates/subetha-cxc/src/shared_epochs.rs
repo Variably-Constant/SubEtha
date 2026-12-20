@@ -78,10 +78,10 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::holder_table::{holder_table_size, HolderTable};
 
-/// "EPOCHS_2": a header followed by the pin table and the ticket table.
+/// "EPOCHS_3": a header followed by the pin table and the ticket table.
 /// A table laid out before tickets existed carries a different magic
 /// and is refused as a [`EpochError::LayoutMismatch`].
-pub const EPOCH_MAGIC: u64 = 0x4550_4F43_4853_5F32;
+pub const EPOCH_MAGIC: u64 = 0x4550_4F43_4853_5F33;
 
 /// A monotonic point in the store's history.
 pub type Epoch = u64;
@@ -118,19 +118,21 @@ pub const fn epoch_file_size(capacity: usize) -> usize {
     size_of::<EpochHeader>() + 2 * holder_table_size(capacity)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum EpochError {
     /// Every pin slot is held by a live process.
     PinsExhausted,
     /// Every ticket slot is held by a live process.
     TicketsExhausted,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
 }
 
 impl From<std::io::Error> for EpochError {
     fn from(e: std::io::Error) -> Self {
-        EpochError::IoError(e.kind())
+        EpochError::IoError(e)
     }
 }
 
@@ -139,18 +141,27 @@ impl std::fmt::Display for EpochError {
         match self {
             EpochError::PinsExhausted => write!(f, "every pin slot is held"),
             EpochError::TicketsExhausted => write!(f, "every ticket slot is held"),
-            EpochError::LayoutMismatch => write!(f, "epoch table layout mismatch"),
-            EpochError::IoError(k) => write!(f, "epoch table io error: {k:?}"),
+            EpochError::LayoutMismatch(m) => write!(f, "an epoch table of another shape: {m}"),
+            EpochError::IoError(e) => write!(f, "epoch table io: {e}"),
         }
     }
 }
 
-impl std::error::Error for EpochError {}
+impl std::error::Error for EpochError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            EpochError::IoError(e) => Some(e),
+            EpochError::PinsExhausted | EpochError::TicketsExhausted | EpochError::LayoutMismatch(_) => {
+                None
+            }
+        }
+    }
+}
 
 /// The current epoch and every pin held against it, shared by every
 /// process mapped onto the same table.
 pub struct SharedEpochs {
-    _file: Option<File>,
+    _file: Option<crate::region_file::MappedFile>,
     mmap: MmapMut,
     capacity: usize,
     pins: HolderTable,
@@ -171,7 +182,8 @@ impl SharedEpochs {
             path.as_ref(),
             epoch_file_size(capacity),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const EpochHeader)).magic == EPOCH_MAGIC },
+            |ptr| unsafe { (*(ptr as *const EpochHeader)).magic },
+            EPOCH_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, EpochError::LayoutMismatch))?;
         let this = Self::attach(Some(file), mmap, capacity);
@@ -183,8 +195,13 @@ impl SharedEpochs {
     pub fn open(path: impl AsRef<Path>, expected_capacity: usize) -> Result<Self, EpochError> {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let total = epoch_file_size(expected_capacity);
-        if file.metadata()?.len() < total as u64 {
-            return Err(EpochError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(EpochError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let this = Self::attach(Some(file), mmap, expected_capacity);
@@ -202,13 +219,13 @@ impl SharedEpochs {
 
     /// Build the views over the two tables behind the header: pins first,
     /// tickets after them.
-    fn attach(_file: Option<File>, mmap: MmapMut, capacity: usize) -> Self {
+    fn attach(file: Option<File>, mmap: MmapMut, capacity: usize) -> Self {
         let pins_base = unsafe { mmap.as_ptr().add(size_of::<EpochHeader>()) };
         let pins = unsafe { HolderTable::from_ptr(pins_base, capacity) };
         let tickets = unsafe {
             HolderTable::from_ptr(pins_base.add(holder_table_size(capacity)), capacity)
         };
-        Self { _file, mmap, capacity, pins, tickets }
+        Self { _file: file.map(crate::region_file::MappedFile::kept), mmap, capacity, pins, tickets }
     }
 
     /// Lay out an empty table: sizes first, magic last, because
@@ -228,10 +245,11 @@ impl SharedEpochs {
 
     fn validate(&self, expected_capacity: usize) -> Result<(), EpochError> {
         let h = self.header();
-        if h.magic != EPOCH_MAGIC || h.capacity != expected_capacity as u64 {
-            return Err(EpochError::LayoutMismatch);
-        }
-        Ok(())
+        crate::layout::Mismatch::first(&[
+            ("magic", h.magic, EPOCH_MAGIC),
+            ("capacity", h.capacity, expected_capacity as u64),
+        ])
+        .map_err(EpochError::LayoutMismatch)
     }
 
     #[inline]
@@ -333,6 +351,9 @@ impl SharedEpochs {
 
     /// Release a ticket slot [`claim_ticket`](Self::claim_ticket) handed
     /// out, which publishes the write it stamped.
+    ///
+    /// # Panics
+    /// If `slot` is not below the capacity.
     pub fn publish_ticket(&self, slot: usize) {
         self.tickets.release(slot);
     }
@@ -351,8 +372,8 @@ impl SharedEpochs {
             {
                 continue;
             }
-            let pid = slot.owner_pid.load(Ordering::Acquire);
-            if pid != 0 && !crate::peer_directory::process_alive(pid) {
+            let owner = slot.owner.load(Ordering::Acquire);
+            if owner != 0 && crate::process_identity::holder_gone(owner) {
                 out.push(state - 1);
             }
         }
@@ -369,8 +390,8 @@ impl SharedEpochs {
             if slot.state.load(Ordering::Acquire) != epoch + 1 {
                 continue;
             }
-            let pid = slot.owner_pid.load(Ordering::Acquire);
-            if pid == 0 || crate::peer_directory::process_alive(pid) {
+            let owner = slot.owner.load(Ordering::Acquire);
+            if owner == 0 || !crate::process_identity::holder_gone(owner) {
                 return false;
             }
             return slot
@@ -417,6 +438,9 @@ impl SharedEpochs {
     }
 
     /// Release a pin slot [`claim_pin`](Self::claim_pin) handed out.
+    ///
+    /// # Panics
+    /// If `slot` is not below the capacity.
     pub fn release_pin(&self, slot: usize) {
         self.release(slot);
     }
@@ -547,6 +571,13 @@ impl EpochTicket<'_> {
     #[inline]
     pub fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// The ticket table slot this write holds, the index a structure keys
+    /// per-write state by so a dead writer's epoch can be found again.
+    #[inline]
+    pub fn slot(&self) -> usize {
+        self.slot
     }
 
     /// Make the write visible: every entry stamped with this epoch is
@@ -754,7 +785,7 @@ mod tests {
 
         // Stand in for a pinner between its reserve and its publish.
         e.pins().slot(1).state.store(HOLDER_RESERVED, Ordering::Release);
-        e.pins().slot(1).owner_pid.store(std::process::id(), Ordering::Release);
+        e.pins().slot(1).owner.store(crate::process_identity::current(), Ordering::Release);
 
         let reader = std::sync::Arc::clone(&e);
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -785,7 +816,7 @@ mod tests {
         e.advance();
         e.advance();
         e.pins().slot(0).state.store(HOLDER_RESERVED, Ordering::Release);
-        e.pins().slot(0).owner_pid.store(u32::MAX - 1, Ordering::Release);
+        e.pins().slot(0).owner.store(crate::process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         assert_eq!(
             e.reclaim_horizon(),
             2,
@@ -799,7 +830,7 @@ mod tests {
         let e = table(2);
         let _a = e.pin().unwrap();
         let _b = e.pin().unwrap();
-        assert_eq!(e.pin().unwrap_err(), EpochError::PinsExhausted);
+        assert!(matches!(e.pin().unwrap_err(), EpochError::PinsExhausted));
         assert_eq!(e.live_pins(), 2, "the refusal left both live pins alone");
     }
 
@@ -814,7 +845,7 @@ mod tests {
         // with a pid that cannot be running.
         let dead = e.pins().slot(1);
         dead.state.store(1, Ordering::Release);
-        dead.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        dead.owner.store(crate::process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         assert_eq!(e.live_pins(), 2);
         assert_eq!(e.reap_dead_pins(), 1, "the dead owner's slot is freed");
         assert_eq!(e.live_pins(), 1, "the live pin is untouched");
@@ -825,7 +856,7 @@ mod tests {
         let e = table(1);
         let slot = e.pins().slot(0);
         slot.state.store(1, Ordering::Release);
-        slot.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        slot.owner.store(crate::process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         let p = e.pin().expect("pin reaps the dead owner rather than reporting full");
         assert_eq!(p.epoch(), e.now());
     }
@@ -909,7 +940,7 @@ mod tests {
         let e = table(2);
         let _a = e.begin().unwrap();
         let _b = e.begin().unwrap();
-        assert_eq!(e.begin().err(), Some(EpochError::TicketsExhausted));
+        assert!(matches!(e.begin().err(), Some(EpochError::TicketsExhausted)));
         assert_eq!(e.open_tickets(), 2);
     }
 
@@ -923,7 +954,7 @@ mod tests {
         // Stand in for a writer that died mid-compound at epoch 2.
         let dead = e.tickets.slot(0);
         dead.state.store(2 + 1, Ordering::Release);
-        dead.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        dead.owner.store(crate::process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         e.header().now.store(2, Ordering::Release);
         assert_eq!(e.now(), 1, "the dead ticket still holds the published epoch down");
         assert_eq!(e.dead_tickets(), vec![2]);
@@ -943,7 +974,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("epochs.bin");
         let a = SharedEpochs::create(&path, 8).unwrap();
-        assert_eq!(SharedEpochs::open(&path, 16).unwrap_err(), EpochError::LayoutMismatch);
+        assert!(matches!(
+            SharedEpochs::open(&path, 16).unwrap_err(),
+            EpochError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                "length",
+                epoch_file_size(8) as u64,
+                epoch_file_size(16) as u64,
+            ),
+        ));
         drop(a);
         std::fs::remove_dir_all(&dir).expect("the table is unmapped and the directory removable");
     }

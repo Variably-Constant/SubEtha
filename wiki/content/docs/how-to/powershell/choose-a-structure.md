@@ -5,7 +5,7 @@ weight: 20
 
 # Choose a structure
 
-The module exports 135 cmdlets, and most scripts need two or three of
+The module exports 144 cmdlets, and most scripts need two or three of
 them. This page goes the other way round from the
 [reference](../../../reference/subetha-pwrs/): name the shape you have,
 and read off what fits it.
@@ -153,18 +153,17 @@ and `SweepSlot` reclaim.
 
 | You want | Take |
 |---|---|
-| exclusive or shared access to something | `New-SubEthaRWLock` |
-| at most N processes doing something at once | `New-SubEthaSemaphore` |
+| at most N processes doing something at once | `New-SubEthaHolderTable` |
 | to wait until a condition holds | `Wait-SubEthaCondition` |
 | one process to compute a value the rest use | `New-SubEthaLazyValue` |
-| one process to own something, another to take over when it dies | `New-SubEthaOwnerLease` |
+| one process to hold a role, another to take over when it stops | `New-SubEthaLeaderElection` |
 | everyone to reach the same point before continuing | `New-SubEthaEpochBarrier` |
 | to know which processes are alive | `New-SubEthaHeartbeat` |
-| to agree which process leads | `New-SubEthaLeaderElection` |
 
-Every waiting form that takes a timeout sleeps rather than spins, so a
-long wait costs no processor, and none of them waits past its deadline
-even if whoever holds the lock never gives it back.
+A `LeaderElection` claim and a `HolderTable` claim answer at once, so no
+process waits on another to have its turn. Every waiting form that takes
+a timeout sleeps rather than spins, so a long wait costs no processor,
+and none of them waits past its deadline.
 
 The condition variable is a cmdlet rather than a method because its
 condition is a script block, and a script block runs only on the

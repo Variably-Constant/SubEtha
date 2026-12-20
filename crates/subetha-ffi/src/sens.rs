@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::sens_rlc::{SensOMaticRlcReceiver, SensOMaticRlcSender};
 use subetha_cxc::sens_unified::{SensCode, UnifiedConfig, UnifiedSensReceiver, UnifiedSensSender};
 use subetha_cxc::udp_bridge::{SensOMaticRsReceiver, SensOMaticRsSender};
@@ -78,12 +78,18 @@ pub struct subetha_sens_stats {
     /// The code carrying the stream now: `SUBETHA_SENS_CODE_RLC` or
     /// `SUBETHA_SENS_CODE_RS`.
     pub code: u32,
+    /// Whether `loss` holds an estimate. A unified sender has one once its
+    /// receiver's reports, from a second into the link, have covered 30
+    /// datagrams it sent. Before that, and on every other half, this is
+    /// false and `loss` reads 0.0.
+    pub has_loss: bool,
     /// Times the code has changed since the link came up.
     pub switches: u64,
     /// Items sent, or items delivered on a receiver.
     pub items: u64,
-    /// The sender's forward-loss estimate, from zero to one. Zero on a
-    /// receiver, which measures loss for the sender rather than itself.
+    /// The sender's forward-loss estimate, from zero to one, when
+    /// `has_loss` is true, and 0.0 when it is false. A receiver measures
+    /// loss for the sender rather than itself, so it never has one.
     pub loss: f64,
     /// Datagrams this half put on the wire that the far end never reported
     /// receiving, whatever became of them: a slow reader there, a full
@@ -125,6 +131,12 @@ pub struct subetha_sens_stats {
     pub handshake_failures: u64,
 }
 
+// 104 bytes on every supported target, with `has_loss` in the padding
+// after `code` and `switches` at 16.
+const _: () = assert!(size_of::<subetha_sens_stats>() == 104);
+const _: () = assert!(std::mem::offset_of!(subetha_sens_stats, has_loss) == 12);
+const _: () = assert!(std::mem::offset_of!(subetha_sens_stats, switches) == 16);
+
 fn code_of(code: SensCode) -> u32 {
     match code {
         SensCode::Rlc => SUBETHA_SENS_CODE_RLC,
@@ -141,12 +153,12 @@ fn code_of(code: SensCode) -> u32 {
 /// `subetha_sens_poll`, `subetha_sens_local_port` and
 /// `subetha_sens_read_stats` serve all six.
 enum Half {
-    Sender(Box<Mutex<UnifiedSensSender>>),
-    Receiver(Box<Mutex<UnifiedSensReceiver>>),
-    RlcSender(Box<Mutex<SensOMaticRlcSender>>),
-    RlcReceiver(Box<Mutex<SensOMaticRlcReceiver>>),
-    RsSender(Box<Mutex<SensOMaticRsSender>>),
-    RsReceiver(Box<Mutex<SensOMaticRsReceiver>>),
+    Sender(Box<Claim<UnifiedSensSender>>),
+    Receiver(Box<Claim<UnifiedSensReceiver>>),
+    RlcSender(Box<Claim<SensOMaticRlcSender>>),
+    RlcReceiver(Box<Claim<SensOMaticRlcReceiver>>),
+    RsSender(Box<Claim<SensOMaticRsSender>>),
+    RsReceiver(Box<Claim<SensOMaticRsReceiver>>),
 }
 
 impl Half {
@@ -154,8 +166,8 @@ impl Half {
     /// one it was built with and cannot change.
     fn code(&self) -> u32 {
         match self {
-            Half::Sender(s) => code_of(s.lock().active_code()),
-            Half::Receiver(r) => code_of(r.lock().active_code()),
+            Half::Sender(s) => code_of(s.claim().active_code()),
+            Half::Receiver(r) => code_of(r.claim().active_code()),
             Half::RlcSender(_) | Half::RlcReceiver(_) => SUBETHA_SENS_CODE_RLC,
             Half::RsSender(_) | Half::RsReceiver(_) => SUBETHA_SENS_CODE_RS,
         }
@@ -176,9 +188,9 @@ pub(crate) struct SensObject {
     items: Arc<AtomicU64>,
     /// What a receiver has delivered and no caller has taken yet. A poll
     /// yields one item, and the decoder hands them over in batches.
-    delivered: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    delivered: Arc<Claim<VecDeque<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Claim<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SensObject {
@@ -186,7 +198,7 @@ impl SensObject {
     /// a poll running against a socket that is about to close.
     pub(crate) fn interrupt(&self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.lock().take()
+        if let Some(handle) = self.worker.claim().take()
             && handle.join().is_err()
         {
             eprintln!("subetha: a Sens-O-Matic poll thread panicked");
@@ -221,21 +233,21 @@ unsafe fn address(addr: *const c_char, what: &str) -> Result<SocketAddr, i32> {
 /// entry point, where the caller can be told.
 fn drain_into(
     half: &Half,
-    queue: &Mutex<VecDeque<Vec<u8>>>,
+    queue: &Claim<VecDeque<Vec<u8>>>,
     items: &AtomicU64,
 ) -> Result<(), i32> {
     let io = |e: std::io::Error| fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind()));
     let ready = match half {
-        Half::Receiver(r) => r.lock().poll().map_err(io)?,
-        Half::RlcReceiver(r) => r.lock().poll().map_err(io)?,
-        Half::RsReceiver(r) => r.lock().poll().map_err(io)?,
+        Half::Receiver(r) => r.claim().poll().map_err(io)?,
+        Half::RlcReceiver(r) => r.claim().poll().map_err(io)?,
+        Half::RsReceiver(r) => r.claim().poll().map_err(io)?,
         _ => return Ok(()),
     };
     if ready.is_empty() {
         return Ok(());
     }
     items.fetch_add(ready.len() as u64, Ordering::Relaxed);
-    queue.lock().extend(ready);
+    queue.claim().extend(ready);
     Ok(())
 }
 
@@ -244,7 +256,7 @@ fn drain_into(
 /// # Safety
 /// `out` is a valid pointer.
 unsafe fn issue_sender(sender: UnifiedSensSender, mode: u32, out: *mut subetha_handle) -> i32 {
-    unsafe { issue_half(Half::Sender(Box::new(Mutex::new(sender))), mode, out) }
+    unsafe { issue_half(Half::Sender(Box::new(Claim::new(sender))), mode, out) }
 }
 
 /// Issue a handle for a built receiving half.
@@ -252,7 +264,7 @@ unsafe fn issue_sender(sender: UnifiedSensSender, mode: u32, out: *mut subetha_h
 /// # Safety
 /// `out` is a valid pointer.
 unsafe fn issue_receiver(receiver: UnifiedSensReceiver, mode: u32, out: *mut subetha_handle) -> i32 {
-    unsafe { issue_half(Half::Receiver(Box::new(Mutex::new(receiver))), mode, out) }
+    unsafe { issue_half(Half::Receiver(Box::new(Claim::new(receiver))), mode, out) }
 }
 
 /// Issue a handle for any built half, and where it receives in managed
@@ -269,9 +281,9 @@ unsafe fn issue_half(half: Half, mode: u32, out: *mut subetha_handle) -> i32 {
         mode,
         role: if receives { SUBETHA_SENS_RECEIVER } else { SUBETHA_SENS_SENDER },
         items: Arc::new(AtomicU64::new(0)),
-        delivered: Arc::new(Mutex::new(VecDeque::new())),
+        delivered: Arc::new(Claim::new(VecDeque::new())),
         stop: Arc::new(AtomicBool::new(false)),
-        worker: Mutex::new(None),
+        worker: Claim::new(None),
     };
     if !receives {
         return unsafe { issue(Object::Sens(object), out) };
@@ -301,7 +313,7 @@ unsafe fn issue_half(half: Half, mode: u32, out: *mut subetha_handle) -> i32 {
             });
         match spawned {
             Ok(h) => {
-                *s.worker.lock() = Some(h);
+                *s.worker.claim() = Some(h);
                 SUBETHA_OK
             }
             Err(e) => fail(SUBETHA_E_RING_IO, format!("no thread for the poll: {e}")),
@@ -415,9 +427,9 @@ pub unsafe extern "C" fn subetha_sens_send(
         // The caller guarantees `len` readable bytes at a non-null pointer.
         let item = unsafe { std::slice::from_raw_parts(bytes, len) };
         let sent = match &*s.half {
-            Half::Sender(sender) => sender.lock().send_item(item),
-            Half::RlcSender(sender) => sender.lock().send_item(item),
-            Half::RsSender(sender) => sender.lock().send_item(item),
+            Half::Sender(sender) => sender.claim().send_item(item),
+            Half::RlcSender(sender) => sender.claim().send_item(item),
+            Half::RsSender(sender) => sender.claim().send_item(item),
             // Refused above by role, so this arm is unreachable rather
             // than a case that needs an answer.
             _ => return fail(SUBETHA_E_INVALID_ARGUMENT, "a receiving half sends nothing"),
@@ -455,7 +467,7 @@ pub extern "C" fn subetha_sens_flush(handle: subetha_handle) -> i32 {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "a receiving half holds nothing back");
         }
         match &*s.half {
-            Half::RsSender(sender) => match sender.lock().flush() {
+            Half::RsSender(sender) => match sender.claim().flush() {
                 Ok(()) => SUBETHA_OK,
                 Err(e) => fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind())),
             },
@@ -487,7 +499,7 @@ pub unsafe extern "C" fn subetha_sens_poll(
         {
             return code;
         }
-        let Some(item) = s.delivered.lock().pop_front() else {
+        let Some(item) = s.delivered.claim().pop_front() else {
             return SUBETHA_E_RING_EMPTY;
         };
         let buf = match unsafe { out_buffer(out, cap, out_len, item.len()) } {
@@ -495,7 +507,7 @@ pub unsafe extern "C" fn subetha_sens_poll(
             Err(code) => {
                 // The item is not lost for want of a buffer: it goes back
                 // at the front so the next call with room still gets it.
-                s.delivered.lock().push_front(item);
+                s.delivered.claim().push_front(item);
                 return code;
             }
         };
@@ -517,12 +529,12 @@ pub unsafe extern "C" fn subetha_sens_local_port(handle: subetha_handle, out: *m
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
         }
         let addr = match &*s.half {
-            Half::Sender(sender) => sender.lock().local_addr(),
-            Half::Receiver(receiver) => receiver.lock().local_addr(),
-            Half::RlcSender(sender) => sender.lock().local_addr(),
-            Half::RlcReceiver(receiver) => receiver.lock().local_addr(),
-            Half::RsSender(sender) => sender.lock().local_addr(),
-            Half::RsReceiver(receiver) => receiver.lock().local_addr(),
+            Half::Sender(sender) => sender.claim().local_addr(),
+            Half::Receiver(receiver) => receiver.claim().local_addr(),
+            Half::RlcSender(sender) => sender.claim().local_addr(),
+            Half::RlcReceiver(receiver) => receiver.claim().local_addr(),
+            Half::RsSender(sender) => sender.claim().local_addr(),
+            Half::RsReceiver(receiver) => receiver.claim().local_addr(),
         };
         match addr {
             Ok(a) => {
@@ -554,42 +566,46 @@ pub unsafe extern "C" fn subetha_sens_read_stats(
         //
         // `missed` needs both what was sent and what arrived, and only a
         // unified sender learns the second, so every other half says it
-        // does not know rather than reporting a zero.
+        // does not know rather than reporting a zero. The loss estimate is
+        // that sender's too, and it has none until its receiver's reports
+        // have covered enough traffic, which the Rust says with a negative
+        // estimate.
         let (switches, loss, missed, missed_report, drops) = match &*s.half {
             Half::Sender(sender) => {
-                let sender = sender.lock();
+                let sender = sender.claim();
+                let estimate = sender.raw_loss_estimate();
                 (
                     sender.switches(),
-                    sender.raw_loss_estimate(),
+                    (estimate >= 0.0).then_some(estimate),
                     sender.missed(),
                     SUBETHA_DROPS_EXACT,
                     sender.kernel_drops(),
                 )
             }
             Half::Receiver(receiver) => {
-                let receiver = receiver.lock();
+                let receiver = receiver.claim();
                 (
                     receiver.switches(),
-                    0.0,
+                    None,
                     0,
                     SUBETHA_DROPS_UNKNOWN,
                     receiver.kernel_drops(),
                 )
             }
-            Half::RlcReceiver(r) => (0, 0.0, 0, SUBETHA_DROPS_UNKNOWN, r.lock().kernel_drops()),
-            Half::RsReceiver(r) => (0, 0.0, 0, SUBETHA_DROPS_UNKNOWN, r.lock().kernel_drops()),
+            Half::RlcReceiver(r) => (0, None, 0, SUBETHA_DROPS_UNKNOWN, r.claim().kernel_drops()),
+            Half::RsReceiver(r) => (0, None, 0, SUBETHA_DROPS_UNKNOWN, r.claim().kernel_drops()),
             // A standalone sender's socket carries feedback rather than
             // data, and neither code reports the far end's arrival count,
             // so there is nothing here either half can answer with.
             Half::RlcSender(_) | Half::RsSender(_) => {
-                (0, 0.0, 0, SUBETHA_DROPS_UNKNOWN, (0, subetha_cxc::dgram::DropReport::Unknown))
+                (0, None, 0, SUBETHA_DROPS_UNKNOWN, (0, subetha_cxc::dgram::DropReport::Unknown))
             }
         };
         // Where an item went that was not delivered: read only from a
         // unified receiver, which is the half that demuxes and, sealed,
         // handshakes. Every other half has none of these to count.
         let (unroutable, sealed) = if let Half::Receiver(receiver) = &*s.half {
-            let receiver = receiver.lock();
+            let receiver = receiver.claim();
             // A receiver fed by a demux outside it has no count of its own.
             // The ABI builds none of those, so a missing count is a
             // receiver this layer did not make.
@@ -606,9 +622,10 @@ pub unsafe extern "C" fn subetha_sens_read_stats(
             mode: s.mode,
             role: s.role,
             code,
+            has_loss: loss.is_some(),
             switches,
             items: s.items.load(Ordering::Relaxed),
-            loss,
+            loss: loss.unwrap_or(0.0),
             missed,
             missed_report,
             kernel_dropped: drops.0,
@@ -672,13 +689,13 @@ pub unsafe extern "C" fn subetha_sens_finish(
         let deadline = std::time::Duration::from_millis(timeout_ms);
         let io = |e: std::io::Error| fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind()));
         let acked = if let Half::Sender(sender) = &*s.half {
-            sender.lock().finish_within(deadline).map_err(io)
+            sender.claim().finish_within(deadline).map_err(io)
         } else if let Half::RlcSender(sender) = &*s.half {
-            let mut sender = sender.lock();
+            let mut sender = sender.claim();
             let target = sender.next_source_id();
             sender.drain_until_acked(target, deadline).map_err(io)
         } else if let Half::RsSender(sender) = &*s.half {
-            let mut sender = sender.lock();
+            let mut sender = sender.claim();
             match sender.flush() {
                 Ok(()) => sender.drain_until_acked(deadline).map_err(io),
                 Err(e) => Err(io(e)),
@@ -738,7 +755,7 @@ pub unsafe extern "C" fn subetha_sens_rlc_sender(
             return fail(SUBETHA_E_INVALID_ARGUMENT, "window and step are each at least 1");
         }
         match SensOMaticRlcSender::bind(local, peer, window, step, density, symbol_len) {
-            Ok(s) => unsafe { issue_half(Half::RlcSender(Box::new(Mutex::new(s))), mode, out) },
+            Ok(s) => unsafe { issue_half(Half::RlcSender(Box::new(Claim::new(s))), mode, out) },
             Err(e) => fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind())),
         }
     })
@@ -767,7 +784,7 @@ pub unsafe extern "C" fn subetha_sens_rlc_receiver(
                 Err(code) => return code,
             };
         match SensOMaticRlcReceiver::bind(local, symbol_len) {
-            Ok(r) => unsafe { issue_half(Half::RlcReceiver(Box::new(Mutex::new(r))), mode, out) },
+            Ok(r) => unsafe { issue_half(Half::RlcReceiver(Box::new(Claim::new(r))), mode, out) },
             Err(e) => fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind())),
         }
     })
@@ -811,7 +828,7 @@ pub unsafe extern "C" fn subetha_sens_rs_sender(
             );
         }
         match SensOMaticRsSender::bind(local, peer, k, r, max_item) {
-            Ok(s) => unsafe { issue_half(Half::RsSender(Box::new(Mutex::new(s))), mode, out) },
+            Ok(s) => unsafe { issue_half(Half::RsSender(Box::new(Claim::new(s))), mode, out) },
             Err(e) => fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind())),
         }
     })
@@ -841,7 +858,7 @@ pub unsafe extern "C" fn subetha_sens_rs_receiver(
             Err(code) => return code,
         };
         match SensOMaticRsReceiver::bind(local) {
-            Ok(r) => unsafe { issue_half(Half::RsReceiver(Box::new(Mutex::new(r))), mode, out) },
+            Ok(r) => unsafe { issue_half(Half::RsReceiver(Box::new(Claim::new(r))), mode, out) },
             Err(e) => fail(SUBETHA_E_RING_IO, format!("io error: {}", e.kind())),
         }
     })

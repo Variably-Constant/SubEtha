@@ -33,7 +33,7 @@
 //! | StackHeader (64B)         |
 //! |   magic, capacity         |
 //! |   head: AtomicU64         |  // (counter << 32) | top_index, NIL when empty
-//! |   free_head: AtomicU64    |  // free-list of returned slots
+//! |   free_head: AtomicU64    |  // free-list of returned slots, STACK_EXHAUSTED at the bottom once a push finds bump_next at capacity
 //! |   bump_next: AtomicU32    |
 //! +---------------------------+
 //! | next[capacity: AtomicU32] |  // chain pointers (overlap usage as free + occupied)
@@ -50,8 +50,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
-pub const STACK_MAGIC: u32 = 0x4150_5354;
+use crate::bump::Refusal;
+
+pub const STACK_MAGIC: u32 = 0x4150_5432;
 pub const STACK_NIL: u32 = u32::MAX;
+
+/// The free-list head's index once the list is empty and a push has found
+/// the bump cursor spent: a push that finds it refuses with no locked
+/// operation. No slot has this index, since a stack holds fewer than
+/// [`STACK_NIL`] slots. A slot released onto it carries it as its link, so
+/// the list empties back to it.
+pub(crate) const STACK_EXHAUSTED: u32 = STACK_NIL - 1;
 
 #[repr(C, align(64))]
 pub struct StackHeader {
@@ -60,7 +69,7 @@ pub struct StackHeader {
     pub slot_size: u32,
     _pad1: u32,
     pub head: AtomicU64,       // (counter << 32) | top_index (NIL when empty)
-    pub free_head: AtomicU64,  // free-list of returned slots
+    pub free_head: AtomicU64,  // free-list of returned slots, STACK_EXHAUSTED at the bottom once a push finds bump_next at capacity
     pub bump_next: AtomicU32,
     _pad3: u32,
     /// The element layout the creator declared: a caller-chosen tag and
@@ -82,15 +91,39 @@ pub fn stack_file_size(capacity: usize, slot_size: usize) -> usize {
         + capacity * slot_size
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum StackError {
     Full,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// A payload longer than a slot.
+    PayloadTooLarge,
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for StackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "every slot is in use"),
+            Self::LayoutMismatch(m) => write!(f, "a stack of another shape: {m}"),
+            Self::PayloadTooLarge => write!(f, "the payload is longer than a slot"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StackError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full | Self::LayoutMismatch(_) | Self::PayloadTooLarge => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for StackError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 #[inline]
@@ -102,12 +135,34 @@ pub(crate) fn unpack(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
 }
 
+/// Put [`STACK_EXHAUSTED`] in the free-list head `free` while the list is
+/// empty, after the bump cursor refused a push. A slot released first leaves
+/// the mark to the next push that finds the list empty and the cursor spent.
+#[cold]
+#[inline(never)]
+pub(crate) fn mark_exhausted(free: &AtomicU64) {
+    let mut head = free.load(Ordering::Acquire);
+    loop {
+        let (counter, idx) = unpack(head);
+        if idx != STACK_NIL {
+            return;
+        }
+        let marked = pack(counter.wrapping_add(1), STACK_EXHAUSTED);
+        match free.compare_exchange_weak(head, marked, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => head = now,
+        }
+    }
+}
+
 pub struct SharedTreiberStack<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     next_offset: usize,
     slots_offset: usize,
+    /// The bump cursor's limit, the capacity, as a take reads it.
+    bump: crate::bump::Limit,
     _phantom: PhantomData<T>,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -139,7 +194,8 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
             path.as_ref(),
             stack_file_size(capacity, size_of::<T>()),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const StackHeader)).magic == STACK_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const StackHeader)).magic) },
+            u64::from(STACK_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, StackError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -188,16 +244,17 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
         capacity: usize,
     ) -> Result<Self, StackError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const StackHeader) };
-        if hdr.magic != STACK_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size != size_of::<T>() as u32
-        {
-            return Err(StackError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", u64::from(hdr.magic), u64::from(STACK_MAGIC)),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("slot size", u64::from(hdr.slot_size), size_of::<T>() as u64),
+        ])
+        .map_err(StackError::LayoutMismatch)?;
         let next_offset = size_of::<StackHeader>();
         let slots_offset = next_offset + capacity * size_of::<AtomicU32>();
         Ok(Self {
-            _file: file, mmap, capacity, next_offset, slots_offset,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, next_offset, slots_offset,
+            bump: crate::bump::Limit::new(capacity as u64),
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -209,8 +266,13 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
     ) -> Result<Self, StackError> {
         let total = stack_file_size(expected_capacity, size_of::<T>());
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(StackError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(StackError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -234,28 +296,47 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
     }
 
     /// Acquire a slot index via the free list, falling back to bump
-    /// alloc. Returns `Err(Full)` when capacity is exhausted.
-    fn acquire_slot(&self) -> Result<u32, StackError> {
+    /// alloc. Refuses when capacity is exhausted: the free-list head holds
+    /// [`STACK_EXHAUSTED`], read with no locked operation, or the bump
+    /// cursor refused.
+    fn acquire_slot(&self) -> Result<u32, Refusal> {
         // Try free-list pop.
         loop {
             let head = self.header().free_head.load(Ordering::Acquire);
             let (counter, idx) = unpack(head);
-            if idx == STACK_NIL { break; }
-            let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
-            let new_head = pack(counter.wrapping_add(1), next_idx);
-            if self.header().free_head.compare_exchange(
-                head, new_head, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
-                return Ok(idx);
+            // Both tests compare with STACK_EXHAUSTED, so one compare's flags
+            // serve them; above it is STACK_NIL, the empty list.
+            if idx < STACK_EXHAUSTED {
+                let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
+                let new_head = pack(counter.wrapping_add(1), next_idx);
+                if self.header().free_head.compare_exchange(
+                    head, new_head, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok() {
+                    return Ok(idx);
+                }
+                continue;
             }
+            if idx == STACK_EXHAUSTED {
+                return Err(Refusal::Recorded);
+            }
+            break;
         }
         // Bump allocation.
-        let idx = self.header().bump_next.fetch_add(1, Ordering::AcqRel);
-        if (idx as usize) >= self.capacity {
-            self.header().bump_next.fetch_sub(1, Ordering::AcqRel);
-            return Err(StackError::Full);
+        crate::bump::take32(&self.header().bump_next, &self.bump).ok_or(Refusal::Counter)
+    }
+
+    /// A refused push's return: marks the free-list head exhausted when the
+    /// bump cursor refused, then records the refusal. Out of line, so a
+    /// push holds nothing across a call.
+    #[cold]
+    #[inline(never)]
+    fn refuse_push(&self, why: Refusal) -> Result<(), StackError> {
+        if why == Refusal::Counter {
+            mark_exhausted(&self.header().free_head);
         }
-        Ok(idx)
+        self.ring_sidecar
+            .push_op(crate::sidecar_ops::ordered::OP_INSERT, 1); // full
+        Err(StackError::Full)
     }
 
     /// Return a slot to the free list (Treiber push onto free_head).
@@ -277,11 +358,7 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
     pub fn push(&self, value: T) -> Result<(), StackError> {
         let idx = match self.acquire_slot() {
             Ok(i) => i,
-            Err(e) => {
-                self.ring_sidecar
-                    .push_op(crate::sidecar_ops::ordered::OP_INSERT, 1); // full
-                return Err(e);
-            }
+            Err(why) => return self.refuse_push(why),
         };
         unsafe { std::ptr::write(self.slot_ptr(idx as usize), value); }
         // Treiber push: CAS head from (c, old_top) to (c+1, idx),
@@ -404,7 +481,7 @@ mod tests {
         assert_eq!(s2.peek(), Some(777), "attach lost a pushed entry");
         assert!(matches!(
             SharedTreiberStack::<u64>::create(&p, 8),
-            Err(StackError::LayoutMismatch),
+            Err(StackError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 16, wanted: 8 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -445,7 +522,7 @@ mod tests {
         let p = tmp("full");
         let s: SharedTreiberStack<u32> = SharedTreiberStack::create(&p, 4).unwrap();
         for i in 0..4 { s.push(i).unwrap(); }
-        assert_eq!(s.push(99).err(), Some(StackError::Full));
+        assert!(matches!(s.push(99).err(), Some(StackError::Full)));
         // After popping, can push again.
         s.pop();
         s.push(99).unwrap();
@@ -461,6 +538,64 @@ mod tests {
         for i in 100..104 { s.push(i).unwrap(); }
         assert_eq!(s.pop(), Some(103));
         assert_eq!(s.pop(), Some(102));
+    }
+
+    /// The push the bump cursor refuses puts the exhausted mark in the
+    /// free-list head: a later push refuses without moving the cursor, a slot
+    /// a pop releases onto the mark is taken again, and the list empties back
+    /// to the mark.
+    #[test]
+    fn an_exhausted_stack_refuses_from_its_free_list_head() {
+        let p = tmp("exhausted");
+        let s: SharedTreiberStack<u32> = SharedTreiberStack::create(&p, 4).unwrap();
+        for i in 0..4 { s.push(i).unwrap(); }
+        let free = || unpack(s.header().free_head.load(Ordering::Acquire)).1;
+        let cursor = || s.header().bump_next.load(Ordering::Acquire);
+        assert_eq!(free(), STACK_NIL, "taking the last slot leaves the list empty, unmarked");
+        assert_eq!(cursor(), 4, "no take passed the capacity");
+        assert!(matches!(s.push(8), Err(StackError::Full)));
+        assert_eq!(free(), STACK_EXHAUSTED, "the refused push left the mark");
+        assert_eq!(cursor(), 4, "the refused take was given back");
+        assert!(matches!(s.push(9), Err(StackError::Full)));
+        assert_eq!(cursor(), 4, "a refusal from the mark moves no counter");
+        assert_eq!(s.pop(), Some(3));
+        s.push(9).unwrap();
+        assert_eq!(free(), STACK_EXHAUSTED, "the list empties back to the mark");
+        assert!(matches!(s.push(10), Err(StackError::Full)));
+        assert_eq!(s.pop(), Some(9));
+    }
+
+    /// Pushes racing past the capacity land `capacity` values between them,
+    /// each once, and the stack ends marked with its cursor at the capacity.
+    #[test]
+    fn racing_pushes_fill_the_stack_once_and_leave_the_mark() {
+        const CAPACITY: usize = 4096;
+        let p = tmp("race-mark");
+        let s: Arc<SharedTreiberStack<u64>> = Arc::new(SharedTreiberStack::create(&p, CAPACITY).unwrap());
+        let pushers: Vec<_> = (0..8u64)
+            .map(|t| {
+                let s = s.clone();
+                thread::spawn(move || {
+                    let mut pushed = 0usize;
+                    loop {
+                        match s.push((t << 32) | pushed as u64) {
+                            Ok(()) => pushed += 1,
+                            Err(StackError::Full) => return pushed,
+                            Err(e) => panic!("a push failed other than full: {e:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let landed: usize = pushers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(landed, CAPACITY);
+        assert_eq!(s.header().bump_next.load(Ordering::Acquire), CAPACITY as u32);
+        assert_eq!(unpack(s.header().free_head.load(Ordering::Acquire)).1, STACK_EXHAUSTED);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(v) = s.pop() {
+            assert!(seen.insert(v), "value {v:x} popped twice");
+        }
+        assert_eq!(seen.len(), CAPACITY);
     }
 
     #[test]

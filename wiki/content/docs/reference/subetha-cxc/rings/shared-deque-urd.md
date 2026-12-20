@@ -42,9 +42,11 @@ contended atomic.
   file via `SharedDequeUrd::open` and joins as a thief by reading
   its assigned mailbox index.
 - **Wait strategy auto-picked**: `WaitStrategy::Waitpkg`
-  (`UMONITOR` + `UMWAIT`) on Intel Tremont/Tiger Lake+ or AMD Zen 5+;
-  `WaitStrategy::PauseSpin` (`PAUSE`-spin) elsewhere. Detection is
-  via [`subetha_core::has_waitpkg`](../../subetha-core/).
+  (`UMONITOR` + `UMWAIT`) on Intel's Tremont Atoms, Alder Lake and later
+  client parts, and Sapphire Rapids and later Xeons;
+  `WaitStrategy::PauseSpin` (`PAUSE`-spin) elsewhere, Tiger Lake and AMD
+  parts through Zen 5 among them. Detection is via
+  [`subetha_core::has_waitpkg`](../../subetha-core/).
 - **Publish strategy auto-picked**: `PublishStrategy::Movdir64b`
   (atomic 64-byte non-temporal store via the `MOVDIR64B` instruction
   emitted with `core::arch::asm!`) on Intel Tremont/Tiger Lake+ or
@@ -61,7 +63,7 @@ contended atomic.
 | Per-item dispatch, single thief, no batching | `SharedDeque` (Chase-Lev) | Lowest constant per push. |
 | Producer batches K items per call (no contention required) | `SharedDequeKhpd` | One Release-store per 3 items via `publish_batch`. |
 | Multiple thieves and the workload is contention-bound at the steal site | `SharedDequeUrd` | Per-thief mailboxes mean **zero CAS contention**; owner picks target. |
-| Low-power idle waits with `UMWAIT` available | `SharedDequeUrd` | Hardware-mediated wake instead of busy-spin (Zen 5+ / Intel Tiger Lake+). |
+| Low-power idle waits with `UMWAIT` available | `SharedDequeUrd` | Hardware-mediated wake instead of busy-spin (Intel Alder Lake and later, Sapphire Rapids and later). |
 
 ## Cost summary
 

@@ -18,10 +18,12 @@ function Remove-SubEthaScratch {
     param([string] $Dir)
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
-    if (Test-Path $Dir) {
-        Get-ChildItem -Path $Dir -Recurse -File | Remove-Item -Force -ErrorAction SilentlyContinue
-        Get-ChildItem -Path $Dir -Directory | Remove-Item -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path $Dir -Force -ErrorAction SilentlyContinue
+    # An empty or null directory would make Get-ChildItem list the current
+    # one, so only a directory that exists is emptied.
+    if ($Dir -and (Test-Path -LiteralPath $Dir)) {
+        Get-ChildItem -LiteralPath $Dir -Recurse -File | Remove-Item -Force -ErrorAction SilentlyContinue
+        Get-ChildItem -LiteralPath $Dir -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Dir -Force -ErrorAction SilentlyContinue
     }
 }
 

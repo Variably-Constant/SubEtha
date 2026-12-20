@@ -82,21 +82,20 @@ let producer_threads = stats.distinct_threads_for(ring::OP_PUSH);
 let mpmc_push = stats.is_multi_thread_for(ring::OP_PUSH);
 ```
 
-The distinct-thread cache is filled lazily as observations arrive:
-each observation's `producer_thread_id` is compared against the
-populated slots for its op_kind. On a miss, the tid is appended (up
-to the fourth slot) and the count incremented. A fifth distinct tid
-moves the count to `MAX_TRACKED_THREADS_PER_KIND + 1 = 5`, where it
-saturates, meaning "more threads than the cache can hold."
+The scan fills the distinct-thread cache: each thread id it kept from
+a drain is compared against the populated slots for its op_kind. On
+a miss, the tid is appended (up to the fourth slot) and the count
+incremented. A fifth distinct tid moves the count to
+`MAX_TRACKED_THREADS_PER_KIND + 1 = 5`, where it saturates, meaning
+"more threads than the cache can hold."
 
-The `>= 2` test is the canonical multi-producer (or multi-consumer)
-detection - returns `true` once the second distinct tid arrives,
-without needing to track which threads they are.
+`is_multi_thread_for` returns `true` once a second distinct tid has
+arrived for the op kind, without tracking which threads they are.
 
 ## How it gets populated
 
-The sidecar's `scan_instances` pops each instance's ring until it is
-empty, up to 8192 observations a scan. For each popped `Observation`:
+Each scan pops each instance's ring until it is empty, up to 8192
+observations a scan. For each popped `Observation`:
 
 ```text
 stats.ops_observed += 1
@@ -104,18 +103,21 @@ stats.total_latency_ticks += obs.latency_ticks
 if obs.flags & 1 != 0:
     stats.contention_ops += 1
 stats.op_kind_counts[obs.op_kind.min(N - 1)] += 1
-remember (obs.op_kind, obs.producer_thread_id), up to 32 distinct pairs a scan
+keep obs.producer_thread_id for its op kind, up to 5 distinct ids a kind
 ```
 
-After the drain, each remembered pair goes through
-`record_thread_for_op`, the linear-scan helper that updates the
-distinct-tid cache.
+After the drain, each kept id goes through `record_thread_for_op`,
+the linear-scan helper that updates the distinct-tid cache. Five per
+kind is one more than the cache holds, so the count comes out where
+folding every observation would put it.
 
-After the drain loop, if `decide` returns `Some(new_tag)` and the
-tag actually changes (`new_tag != current_tag`):
+A scan that popped nothing stops there and leaves the stats as they
+were. Otherwise, after the drain loop, the sidecar asks `decide`, and
+if it returns `Some(new_tag)` and the tag actually changes
+(`new_tag != current_tag`):
 
 ```text
-instance.apply_migration(new_tag)
+instance.apply_migration(new_tag)   # header.set_tag(new_tag) for a raw registration
 stats.migrations_triggered += 1
 ```
 
@@ -124,5 +126,5 @@ stats.migrations_triggered += 1
 - [`Observation`](../subetha-core/observation.md) - the input
   record that gets folded.
 - [`Policy`](policy.md) - reads `InstanceStats` and decides.
-- [Reading sidecar observations tutorial](../../tutorial/reading-observations.md)
+- [Reading observations tutorial](../../tutorial/reading-observations.md)
   for a worked example.

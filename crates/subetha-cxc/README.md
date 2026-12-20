@@ -4,17 +4,15 @@
 [![Wiki](https://img.shields.io/badge/wiki-variably--constant.github.io-blue)](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/)
 
 The MMF-backed cross-process primitive family for
-[SubEtha](https://github.com/Variably-Constant/SubEtha). Roughly
-forty primitives across nine categories, all sitting on a single
-mechanism: a memory-mapped file. The same byte layout serves
+[SubEtha](https://github.com/Variably-Constant/SubEtha). More than
+sixty primitives, all sitting on a single mechanism: a memory-mapped
+file. The same byte layout serves
 cross-thread, cross-process, and disk-persistent.
 
 > **You probably want the [`subetha`](https://crates.io/crates/subetha)
-> umbrella crate instead.** It pulls in this crate plus
-> `subetha-pointers` (adaptive in-process) on one shared substrate
-> and re-exports `subetha_cxc` under `subetha::ipc`. Reach for
-> `subetha-cxc` directly only when you want to opt out of the
-> adaptive in-process primitives via `default-features = false`.
+> umbrella crate instead.** It re-exports this crate as
+> `subetha::cxc`, beside `subetha::core`, `subetha::pointers` and
+> `subetha::sidecar`, and forwards this crate's capability features.
 
 ## Why one mechanism
 
@@ -41,21 +39,21 @@ There is no separate "shared memory" abstraction versus a
 | Category | Primitives |
 |---|---|
 | Rings, stacks | `SharedRing`, `SharedBroadcastRing`, `SharedTreiberStack` |
-| Hash maps, ordered maps | `SharedHashMap`, `SharedSkipList`, `SharedLRUCache` |
+| Hash maps, ordered maps | `SharedHashMap`, `SharedBTreeMap`, `SharedLRUCache` |
 | Atomics | `SharedAtomicU32`, `SharedAtomicU64`, `SharedAtomicBool` |
 | Cells | `SharedCell`, `SharedOnceCell` |
-| Locks | `SharedRWLock`, `SharedSemaphore`, `SharedRateLimiter`, `SharedFenceClock` |
+| Pacing and time | `SharedRateLimiter`, `SharedFenceClock` |
 | Sketches | `SharedBloomFilter`, `SharedCountMinSketch`, `SharedHyperLogLog`, `SharedHistogram`, `SharedReservoirSampler` |
 | Arenas, handles | `SharedStringArena`, `SharedHandleTable`, `SharedRegion`, `SharedArray` |
-| Ownership | `OwnerLease`, `SharedLeaderElection`, `LazyConfig` |
-| Coordination | `HeartbeatTable`, `EpochBarrier`, `FailoverWatchdog`, `EventStateLog`, `SharedVersionedChain`, `SharedTimePointTile`, `PriorityFanout`, `ProgressTask`, `BackgroundScheduler`, `SharedGraph`, `SharedTopologyMap`, `KTowerCascade`, `SharedAsyncPointer`, `PassRegistry` |
+| Ownership | `SharedLeaderElection`, `LazyConfig` |
+| Coordination | `HeartbeatTable`, `EpochBarrier`, `FailoverWatchdog`, `EventStateLog`, `SharedVersionedChain`, `SharedTimePointTile`, `PriorityFanout`, `ProgressTask`, `BackgroundScheduler`, `SharedGraph`, `SharedTopologyMap`, `KTowerCascade`, `SharedAsyncPointer`, `pass_registry` |
 | Pointer variants | `SharedUmbraPointer`, `SharedUniversal`, `SharedNaNValue`, `SharedNaNTaggedValue`, `OffsetPtr`, `TaggedOffsetPtr` |
 | Polymorphic substrate (shape axis) | `SpscRingCore` (native primitive), `SharedRingMpsc`, `SharedRingMpmc`, `AdaptiveRing` (default ring; SPSC/MPSC/MPMC/Vyukov morph) |
 | Polymorphic substrate (locale axis) | `LocaleAdaptiveRing` (Anon/File/ShmFs morph), `ShmFile` (cross-platform named shared memory) |
 | Polymorphic substrate (protocol axis) | `AdaptiveIpc<T>` (ring + deque), `PubSubRing` + `PubSubSubscriber` (one-to-many fanout) |
 | Polymorphic substrate (identity + policy) | `VirtualEndpoint` + `VirtualEndpointRegistry`, `QosPolicy`, `SubscriberPosition` |
 | Bridges (Cargo feature flags) | `QuicBridgeClient` / `QuicBridgeServer` (`quic-bridge`), `TcpBridgeClient` / `TcpBridgeServer` (`tcp-bridge`) |
-| Linux-only | `DirectFileRing` (O_DIRECT), `HugepageRegion` (MAP_HUGETLB), `VsockSocket`, `fd_handoff::send_fd` / `recv_fd`, `AfXdpSocket` (`wire-locale` feature) |
+| Platform-gated | `HugepageRegion` (Linux), `LargePageRegion` (Windows), `SuperPageRegion` (FreeBSD, macOS), `VsockSocket` (Linux, Windows), `DirectFileRing` (Unix, Windows), `fd_handoff` (`send_fd` / `recv_fd` on Unix, `send_handle` / `recv_handle` on Windows), `WireSocket` (`wire-locale` feature) |
 
 Full primitive catalog at the wiki:
 <https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/catalog/>.
@@ -70,7 +68,7 @@ of these.
 |---|---|---|
 | `quic-bridge` | quinn, rcgen, rustls, tokio | `quic_bridge::{QuicBridgeClient, QuicBridgeServer, make_self_signed_pair, install_default_crypto_provider}` |
 | `tcp-bridge` | tokio (net + io-util + rt-multi-thread + macros) | `tcp_bridge::{TcpBridgeClient, TcpBridgeServer}` |
-| `wire-locale` | (no extra dep; uses libc) | `locale_wire::AfXdpSocket` (Linux 4.18+) |
+| `wire-locale` | xsk-rs and libxdp-sys on Linux; nothing extra elsewhere | `locale_wire::WireSocket`: AF_XDP on Linux 4.18+, XDP on Windows, netmap on FreeBSD, BPF on macOS |
 | `tls` | rustls, rcgen | A TLS 1.3 record layer for the Sens-O-Matic / RLC transport: the rustls handshake carried over the transport's own reliable delivery, and AEAD on every item |
 | `tcp-tls-bridge` | tokio-rustls (with `tcp-bridge` and `tls`) | The TcpBridge wire protocol inside that record layer |
 | `linux-futex-raw` | (no extra dep; uses libc) | The direct futex syscall surface on `CrossProcessWaker` (`FUTEX_WAIT_BITSET`, `FUTEX_REQUEUE`) |
@@ -108,7 +106,7 @@ use subetha_cxc::SharedRing;
 
 let r = SharedRing::create("/tmp/queue.bin", 1024).unwrap();
 r.try_push(b"hello").unwrap();
-let mut buf = [0u8; 52];
+let mut buf = [0u8; subetha_cxc::PAYLOAD_BYTES];
 let n = r.try_pop(&mut buf).unwrap();
 ```
 
@@ -122,21 +120,26 @@ Three invariants hold across the family:
   file at any virtual base; offset arithmetic stays valid in
   both mappings.
 
-- **Deterministic hashing.** Maps and sketches use FNV-1a via
-  `fnv1a_64`, not `std::hash::RandomState`. The same key
-  produces the same slot in every process linking the crate.
+- **Deterministic hashing.** Maps and sketches hash with FNV-1a
+  (`fnv1a_64` in the hash map; seeded FNV-1a finished by a
+  MurmurHash3 mixer in the sketches), never
+  `std::hash::RandomState`. The same key produces the same slot in
+  every process linking the crate.
 
-- **Power-of-2 capacity.** Slot index calculations reduce to
-  `hash & (capacity - 1)`. One `AND` instruction vs a divide on
-  every probe. Non-pow2 capacities return
-  `MapError::InvalidCapacity` (and equivalents for the other
-  primitives).
+- **Power-of-2 capacity.** Rings and deques reduce a position to a
+  slot with `pos & (capacity - 1)`, one `AND` instead of a divide,
+  so they take only power-of-two capacities: `SharedRing::create`
+  panics on any other, and `SharedDeque::create` and the
+  capacity-adaptive rings return `InvalidCapacity`. `SharedHashMap`
+  takes any capacity of at least 2 and masks its probe only when the
+  capacity is a power of two.
 
 ## Sidecar observation
 
-Every `Shared*` primitive implements
+Most of the family implements
 `subetha_sidecar::AdaptiveInstance` and carries a
-`HandshakeHeader` plus `ObservationRing`. The bare
+`HandshakeHeader` plus `ObservationRing`; the deques, `SharedArc`,
+`SharedEpochs` and `SharedVersionedSlab` are among the exceptions. The bare
 `create` / `open` constructors return the unregistered type.
 Wrap in `SidecarBox` for sidecar observation:
 
@@ -167,9 +170,10 @@ downstream projects need only a recent stable toolchain.
 
 ```text
 your code
-    -> subetha                      (this crate)
+    -> subetha-cxc                  (this crate)
+       -> subetha-pointers           (pointer types)
        -> subetha-sidecar            (control plane)
-          -> subetha-core            (substrate)
+       -> subetha-core               (substrate, under the other two as well)
 ```
 
 ## Documentation

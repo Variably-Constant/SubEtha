@@ -8,45 +8,46 @@ weight: 15
 ![Rust](https://img.shields.io/badge/Rust-1.96+-orange?logo=rust)
 ![Edition](https://img.shields.io/badge/Edition-2024-blue)
 ![Layout](https://img.shields.io/badge/Layout-MMF--backed-green)
-![Protocol](https://img.shields.io/badge/per--slot-SeqLock-brightgreen)
+![Protocol](https://img.shields.io/badge/per--slot-buffer_pair-brightgreen)
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
 
-Fixed-capacity slab of records, each slot its own SeqLock cell,
-addressed by an index the caller chooses. `set(i, v)` writes a slot,
-`get(i)` reads one, and a reader racing the writer of that slot
-retries rather than seeing a mixture.
+Fixed-capacity slab of records, each slot a pair of buffers with a head
+naming the current one, addressed by an index the caller chooses.
+`set(i, v)` writes a slot, `get(i)` reads one, and a reader racing a
+writer of that slot retries rather than seeing a mixture.
 
 > **The "record too large for a cache line, still read without a
-> lock" primitive.** `SharedVec` gives per-slot SeqLock reads but
-> caps a payload at `VEC_PAYLOAD_BYTES` = 52, because its slot is
-> one cache line. `SharedRegion` carries records of any size but
-> reads and writes a slot plainly, so a concurrent read tears.
-> `SharedSlab` is the third point: any record size, the caller's own
-> index, the same SeqLock.
+> lock" primitive.** `SharedVec` reads without a lock too but caps an
+> element at `VEC_PAYLOAD_BYTES` = 56. `SharedRegion` carries records
+> of any size but reads and writes a slot plainly, so a concurrent read
+> tears. `SharedSlab` is the third point: any record size, the caller's
+> own index, and a read that never sees a mixture.
 
 **Constraints (read first):**
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
 - **`T: Copy + 'static`**. A slot is a byte copy; no `Drop` runs.
-- **One writer per slot, any number of readers.** Two writers on the
-  same slot race: the SeqLock makes a torn read detectable, and does
-  not make a torn write safe. A caller writing one index from two
-  threads serializes that itself.
+- **Any number of writers and readers per slot.** Writers of one slot
+  take its claim in turn, each landing whole, and a writer that dies
+  holding it is taken over; a reader never waits on a writer. A `get`
+  then a `set` is not one step, so a read-modify-write from two
+  threads can lose an update.
 - **The index is the caller's.** There is no allocator, no free list
   and no length. A caller that persists ids - a write-ahead log
   naming a slot, a snapshot restoring one - keeps addressing them
   itself, and a released id never comes back pointing at another
   record.
-- **A slot spans whole cache lines.** The stride is the version word
-  plus the record rounded up to a multiple of 64, and the array is
-  64-byte aligned, so no slot's version shares a line with another
-  slot's payload. A 168-byte record takes a 192-byte slot.
-- **A multi-line slot keeps the guarantee.** The version is a single
-  atomic and the reader's two loads bracket the whole copy, so a tear
-  across three lines is caught exactly as one within a line is. Size
-  changes the retry cost - the slot is held odd for as long as the
-  copy takes - not the correctness.
+- **A slot spans whole cache lines.** A slot is a 16-byte prefix (its
+  head and claim words) and two buffers, each holding the record
+  rounded up to 8 bytes, the whole rounded up to a multiple of 64. The
+  array is 64-byte aligned, so no slot's head shares a line with another
+  slot. A 168-byte record takes a 384-byte slot.
+- **A multi-line slot keeps the guarantee.** A write fills only the
+  buffer the head does not name, and a reader checks the head after its
+  copy, so a copy a write overtook is retried whatever its length. Size
+  changes the retry cost, not the correctness: a reader retries only
+  when a write landed during its copy.
 - **A slot nothing has written reads as the zero bit pattern of `T`.**
   There is no occupancy bit. A caller that must tell absent from
   written encodes that in `T`, which a record whose zero value already
@@ -104,8 +105,9 @@ slot cannot carry at all - against `Mutex<Vec<Record>>` and
 
 - **Cross-process access.** Both baselines are impossible across a
   process boundary; that is the reason to reach for the slab.
-- **Concurrent readers.** SeqLock reads of distinct slots do not
-  contend, where the lock arms serialize.
+- **Concurrent readers.** Reads of distinct slots do not contend, where
+  the `Mutex` arm serializes every reader and the `RwLock` arm's readers
+  all write its reader count.
 
 ---
 
@@ -117,13 +119,14 @@ slot cannot carry at all - against `Mutex<Vec<Record>>` and
 | `SharedSlab::<T>::reset(path, capacity)` | Truncate and reinitialize, discarding every record live peers share. |
 | `SharedSlab::<T>::open(path, expected_capacity)` | Attach to an existing slab. |
 | `SharedSlab::<T>::open_read_only(path, expected_capacity)` | Attach without write access. |
-| `slab.get(i) -> Result<T, SlabError>` | SeqLock read of slot `i`. |
-| `slab.set(i, v) -> Result<(), SlabError>` | SeqLock write of slot `i`. |
-| `slab.slot_version(i)` | Writes to slot `i`; even at rest, odd while held. |
+| `slab.get(i) -> Result<T, SlabError>` | Copy the buffer slot `i`'s head names, retrying only if a write landed during the copy. |
+| `slab.set(i, v) -> Result<(), SlabError>` | Write the slot's idle buffer and make it current with one store of the head. |
+| `slab.slot_version(i)` | Writes to slot `i`, doubled; even at rest, odd while a writer holds the slot. |
 | `slab.capacity()` / `slab.is_writable()` / `slab.flush()` | Slots addressed; whether this mapping may write; msync. |
 | `slab_slot_size::<T>()` / `slab_file_size::<T>(capacity)` | Stride of one slot; bytes the file needs. |
 
-`SlabError` is `OutOfBounds` / `LayoutMismatch` / `ReadOnly` /
+`SlabError` is `OutOfBounds` / `LayoutMismatch(Mismatch)` /
+`InvalidArgument(&'static str)` / `PayloadTooLarge` / `ReadOnly` /
 `IoError`.
 
 ---
@@ -187,8 +190,10 @@ lock and without write access to the file.
 
 ## Common pitfalls
 
-- **Two threads writing one slot.** The SeqLock detects a torn read,
-  not a torn write. Serialize the writer per slot.
+- **A read-modify-write from two threads.** Each `set` lands whole, but
+  a `get` then a `set` is two steps, and the second writer's value
+  replaces the first's. Serialize the writer per slot when a write
+  depends on what it read.
 
 - **Reading a slot as an occupancy test.** An unwritten slot reads as
   zeroes, not as an error. Encode absence in `T`.
@@ -197,7 +202,7 @@ lock and without write access to the file.
   `size_of::<T>()`, so a mismatch is refused as `LayoutMismatch`
   rather than returning misaligned records.
 
-- **Reaching for a slab where a `SharedVec` fits.** A record of 52
+- **Reaching for a slab where a `SharedVec` fits.** A record of 56
   bytes or fewer with append-plus-index semantics is what `SharedVec`
   is; the slab costs a wider stride to carry the general case.
 
@@ -209,8 +214,9 @@ lock and without write access to the file.
 - Bench: `crates/subetha-cxc/benches/shared_slab.rs` (get, set and a
   scattered get on a 168-byte record vs `Mutex<Vec>` and
   `RwLock<Vec>`).
-- Sibling primitive: [Shared Vec](../shared-vec/) - the same SeqLock
-  with a one-cache-line slot and append-plus-index semantics.
+- Sibling primitive: [Shared Vec](../shared-vec/) - append-plus-index
+  semantics in slots of one or two cache lines, each claimed by one
+  compare-and-swap.
 - Sibling primitive: [Shared Region](../arenas/shared-region/) -
   records of any size with an allocator and a free list, read and
   written plainly.

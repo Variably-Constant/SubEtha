@@ -128,7 +128,7 @@ the substrate decided and where to check:
 | Probe | Selects | Inspect via |
 |---|---|---|
 | Monitor-wait family | WAITPKG, then MWAITX, then WFE on aarch64; `None` when hidden (hypervisors often hide the CPUID bits) | `subetha_cxc::monitor_wait_kind()` |
-| Wait plan | the spin, monitor and park lengths a blocking wait takes: calibrated for this host, core class and load band, or 0.5.1's fixed ladder until measured | `subetha_cxc::wait_active::active_plan(kind)`, `subetha_cxc::wait_calibration::report()` |
+| Wait plan | the spin, monitor and park lengths a blocking wait takes: calibrated for this host, core class and load band, or 0.5.1's fixed ladder until measured | `subetha_cxc::wait_active::plan_in_force(kind)`, which does not start the calibration, and `subetha_cxc::wait_calibration::report()` |
 | Invariant TSC (CPUID `0x8000_0007` EDX bit 8) | `StampKind::Tsc` ordering stamps; falls back to `SharedCounter` / `Monotonic` | `subetha_cxc::has_invariant_tsc()` |
 | CLDEMOTE (CPUID `7.0` ECX bit 25) | diagnostic only - the instruction is emitted unconditionally and is an architectural NOP where unsupported | `subetha_cxc::has_cldemote()` |
 

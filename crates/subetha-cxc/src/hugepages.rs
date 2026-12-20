@@ -113,7 +113,7 @@ impl crate::spsc_ring::RegionOwner for HugepageRegion {
 /// `mount -t hugetlbfs nodev <dir>`); the length must be a multiple of
 /// the mount's hugepage size.
 pub struct SharedHugepageRegion {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     ptr: *mut u8,
     len: usize,
     path: PathBuf,
@@ -146,9 +146,10 @@ impl SharedHugepageRegion {
     /// Initializes the file if the path does not yet exist, and
     /// otherwise attaches to it with its contents in place. The
     /// region carries no header, so the page count is checked against
-    /// the file's exact byte size. The elected creator owns the path
-    /// and unlinks it on drop; attachers do not. `path` must be on a
-    /// hugetlbfs mount. [`reset`](Self::reset) reinitializes.
+    /// the file's exact byte size. The caller that publishes the file
+    /// owns the path and unlinks it on drop; attachers do not. `path`
+    /// must be on a hugetlbfs mount. [`reset`](Self::reset)
+    /// reinitializes.
     pub fn create(
         path: impl AsRef<Path>,
         pages: usize,
@@ -157,51 +158,32 @@ impl SharedHugepageRegion {
         assert!(pages > 0);
         let path = path.as_ref().to_path_buf();
         let len = pages * size.bytes();
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
+        let open = |p: &Path| std::fs::OpenOptions::new().read(true).write(true).open(p);
+        let (file, owner) = match open(&path) {
+            Ok(file) => (file, false),
+            // Sized under a staging name in the same mount and linked
+            // into place, so the path only ever shows its final length.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match crate::mmf_attach::publish_with(
+                &path,
+                |staging| {
+                    std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(staging)
+                },
                 // hugetlbfs requires the length be a multiple of its
                 // hugepage size.
-                file.set_len(len as u64)?;
-                let ptr = Self::map(&file, len)?;
-                Ok(Self { _file: file, ptr, len, path, owner: true })
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&path)?;
-                // The size doubles as the ready signal: the creator's
-                // set_len publishes it, so a mid-init file reads short.
-                let deadline = std::time::Instant::now() + crate::mmf_attach::INIT_WAIT;
-                loop {
-                    let actual = file.metadata()?.len();
-                    if actual == len as u64 {
-                        break;
-                    }
-                    if actual > len as u64 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "hugetlbfs region size does not match the requested pages",
-                        ));
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "the region's creator did not finish initializing it",
-                        ));
-                    }
-                    std::thread::yield_now();
-                }
-                let ptr = Self::map(&file, len)?;
-                Ok(Self { _file: file, ptr, len, path, owner: false })
-            }
-            Err(e) => Err(e),
+                |file| file.set_len(len as u64),
+            ) {
+                Ok((file, ())) => (file, true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (open(&path)?, false),
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
+        let actual = file.metadata()?.len();
+        if actual != len as u64 {
+            return Err(crate::layout::Mismatch::new("length", actual, len as u64).into());
         }
+        let ptr = Self::map(&file, len)?;
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner })
     }
 
     /// Truncate the hugetlbfs file at `path` to a zeroed region of
@@ -224,11 +206,13 @@ impl SharedHugepageRegion {
             .open(&path)?;
         file.set_len(len as u64)?;
         let ptr = Self::map(&file, len)?;
-        Ok(Self { _file: file, ptr, len, path, owner: true })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner: true })
     }
 
     /// Open an existing hugetlbfs region (a second process) and map it.
-    /// The exact byte size is the page-count record, same as attach.
+    /// The exact byte size is the page-count record, same as attach: a
+    /// file of another size is `InvalidData` carrying the length
+    /// [`Mismatch`](crate::layout::Mismatch).
     pub fn open(
         path: impl AsRef<Path>,
         pages: usize,
@@ -240,14 +224,12 @@ impl SharedHugepageRegion {
             .read(true)
             .write(true)
             .open(&path)?;
-        if file.metadata()?.len() != len as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "hugetlbfs region size does not match the requested pages",
-            ));
+        let actual = file.metadata()?.len();
+        if actual != len as u64 {
+            return Err(crate::layout::Mismatch::new("length", actual, len as u64).into());
         }
         let ptr = Self::map(&file, len)?;
-        Ok(Self { _file: file, ptr, len, path, owner: false })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), ptr, len, path, owner: false })
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {

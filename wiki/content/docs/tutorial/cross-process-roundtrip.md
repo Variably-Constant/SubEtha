@@ -1,84 +1,57 @@
 ---
+title: "Cross-process round trip"
 weight: 30
 ---
 
-# Cross-process round-trip in 30 lines
+Two processes share a hash map through one file. A producer writes 100
+entries and exits; a consumer started after it attaches to the same file
+and reads them back. Save both programs for your surface in one folder
+and run them from it, the producer first.
 
-This chapter demonstrates the headline capability of the `subetha-cxc`
-crate: two independent processes mapping the same MMF file and
-sharing a primitive end-to-end, with sidecar observation already
-wired natively into the primitive.
-
-## The producer and the consumer
-
-Write a producer and a consumer on the surface you use. In Rust they
-are two binaries in the same workspace; in Python and PowerShell, two
-scripts. Rust types the map's keys and values; the Python and
-PowerShell maps take keys and values as bytes of the widths the map
-was created with (4-byte keys, 8-byte values here).
-
-### The producer
+## The producer
 
 {{< tabs >}}
 
 {{< tab name="Rust" >}}
-`producer/src/main.rs`:
+```rust {filename="src/bin/producer.rs"}
+use subetha::cxc::SharedHashMap;
 
-```rust,no_run
-use subetha_cxc::SharedHashMap;
-
-fn main() {
-    let path = "/tmp/subetha-roundtrip.bin";
-
-    // Create the MMF file. SharedHashMap needs capacity >= 2
-    // (it probes with hash % capacity, so any size works).
-    let m = SharedHashMap::<u32, u64>::create(path, 1024)
-        .expect("create");
-
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 1024 slots of u32 keys and u64 values, created when the file does
+    // not exist and attached to, entries and all, when it does.
+    let map = SharedHashMap::<u32, u64>::create("roundtrip.bin", 1024)?;
     for k in 0..100u32 {
-        m.insert(k, (k as u64) * 1000)
-            .expect("insert");
+        map.insert(k, u64::from(k) * 1000)?;
     }
-    m.flush().expect("flush");
-
-    println!("producer: 100 entries written to {path}");
+    println!("producer: 100 entries written to roundtrip.bin");
+    Ok(())
 }
 ```
 {{< /tab >}}
 
 {{< tab name="Python" >}}
-`producer.py`:
-
-```python
-import os
-import tempfile
-
+```python {filename="producer.py"}
 import subetha
 
-path = os.path.join(tempfile.gettempdir(), "subetha-roundtrip.bin")
-
-# 1024 entries of 4-byte keys and 8-byte values, created when the
-# file does not exist.
-with subetha.HashMap(path, 1024, 4, 8) as m:
+# 1024 slots of 4-byte keys and 8-byte values, created when the file does
+# not exist and attached to, entries and all, when it does.
+with subetha.HashMap("roundtrip.bin", 1024, 4, 8) as m:
     for k in range(100):
-        # insert answers "inserted" or "updated", and None when full.
+        # insert answers "inserted" or "updated", and None when the map is full.
         if m.insert(k.to_bytes(4, "little"), (k * 1000).to_bytes(8, "little")) is None:
             raise RuntimeError("the map is full")
 
-print(f"producer: 100 entries written to {path}")
+print("producer: 100 entries written to roundtrip.bin")
 ```
 {{< /tab >}}
 
 {{< tab name="PowerShell" >}}
-`producer.ps1`:
-
-```powershell
+```powershell {filename="producer.ps1"}
 Import-Module SubEtha
-$path = Join-Path ([IO.Path]::GetTempPath()) 'subetha-roundtrip.bin'
 
-# 1024 entries of 4-byte keys and 8-byte values, created when the
-# file does not exist.
-$m = New-SubEthaHashMap -Path $path -Capacity 1024 -KeySize 4 -ValueSize 8
+# 1024 slots of 4-byte keys and 8-byte values, created when the file does
+# not exist and attached to, entries and all, when it does.
+$m = New-SubEthaHashMap -Path roundtrip.bin -Capacity 1024 -KeySize 4 -ValueSize 8
 foreach ($k in 0..99) {
     $key = [BitConverter]::GetBytes([uint32]$k)
     $value = [BitConverter]::GetBytes([uint64]($k * 1000))
@@ -86,181 +59,222 @@ foreach ($k in 0..99) {
     if ($m.Insert($key, $value) -eq 'Full') { throw 'the map is full' }
 }
 $m.Dispose()
-"producer: 100 entries written to $path"
+'producer: 100 entries written to roundtrip.bin'
+```
+{{< /tab >}}
+
+{{< tab name="C" >}}
+```c {filename="producer.c"}
+#include "subetha.h"
+#include <stdint.h>
+#include <stdio.h>
+
+static int fail(const char *what, int32_t rc) {
+    char detail[256];
+    subetha_last_error_detail(detail, sizeof detail);
+    fprintf(stderr, "%s: %s (%s)\n", what, subetha_strerror(rc), detail);
+    return 1;
+}
+
+int main(void) {
+    int32_t rc = subetha_init(SUBETHA_MODE_STRICT);
+    if (rc != SUBETHA_OK) return fail("init", rc);
+
+    /* 1024 slots of 4-byte keys and 8-byte values, created when the file
+       does not exist and attached to, entries and all, when it does. */
+    subetha_handle map;
+    rc = subetha_hashmap_create("roundtrip.bin", 1024, 4, 8, SUBETHA_MODE_DEFAULT, &map);
+    if (rc != SUBETHA_OK) return fail("create", rc);
+
+    for (uint32_t k = 0; k < 100; k++) {
+        uint64_t value = (uint64_t)k * 1000;
+        rc = subetha_hashmap_insert(map, (const uint8_t *)&k, sizeof k,
+                                    (const uint8_t *)&value, sizeof value, NULL);
+        if (rc != SUBETHA_OK) return fail("insert", rc);
+    }
+
+    rc = subetha_handle_destroy(map);
+    if (rc != SUBETHA_OK) return fail("destroy", rc);
+    printf("producer: 100 entries written to roundtrip.bin\n");
+    return subetha_shutdown();
+}
 ```
 {{< /tab >}}
 
 {{< /tabs >}}
 
-### The consumer
+```text {filename="Output"}
+producer: 100 entries written to roundtrip.bin
+```
+
+## The consumer
 
 {{< tabs >}}
 
 {{< tab name="Rust" >}}
-`consumer/src/main.rs`:
+```rust {filename="src/bin/consumer.rs"}
+use subetha::cxc::SharedHashMap;
 
-```rust,no_run
-use subetha_cxc::SharedHashMap;
-
-fn main() {
-    let path = "/tmp/subetha-roundtrip.bin";
-
-    // Open the existing MMF. The capacity argument MUST match what
-    // the producer used; mismatch returns LayoutMismatch.
-    let m = SharedHashMap::<u32, u64>::open(path, 1024)
-        .expect("open");
-
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Attach to the producer's map. The capacity must be the one it was
+    // created with; another is a LayoutMismatch.
+    let map = SharedHashMap::<u32, u64>::open("roundtrip.bin", 1024)?;
     let mut sum = 0u64;
     for k in 0..100u32 {
-        if let Some(v) = m.get(&k) {
-            sum += v;
-        }
+        sum += map.get(&k).ok_or("an entry the producer wrote is missing")?;
     }
     println!("consumer: sum = {sum}");
+    Ok(())
 }
 ```
 {{< /tab >}}
 
 {{< tab name="Python" >}}
-`consumer.py`:
-
-```python
-import os
-import tempfile
-
+```python {filename="consumer.py"}
 import subetha
 
-path = os.path.join(tempfile.gettempdir(), "subetha-roundtrip.bin")
-
-# Attach to the producer's map. The capacity and both widths must be
-# the ones it was created with, or open raises OSError.
+# Attach to the producer's map. The capacity and both sizes must be the
+# ones it was created with, or open raises OSError.
 total = 0
-with subetha.HashMap.open(path, 1024, 4, 8) as m:
+with subetha.HashMap.open("roundtrip.bin", 1024, 4, 8) as m:
     for k in range(100):
         v = m.get(k.to_bytes(4, "little"))
-        if v is not None:
-            total += int.from_bytes(v, "little")
+        if v is None:
+            raise RuntimeError("an entry the producer wrote is missing")
+        total += int.from_bytes(v, "little")
 
 print(f"consumer: sum = {total}")
 ```
 {{< /tab >}}
 
 {{< tab name="PowerShell" >}}
-`consumer.ps1`:
-
-```powershell
+```powershell {filename="consumer.ps1"}
 Import-Module SubEtha
-$path = Join-Path ([IO.Path]::GetTempPath()) 'subetha-roundtrip.bin'
 
-# Attach to the producer's map. The capacity and both sizes must be
-# the ones it was created with.
-$m = Open-SubEthaHashMap -Path $path -Capacity 1024 -KeySize 4 -ValueSize 8
+# Attach to the producer's map. The capacity and both sizes must be the
+# ones it was created with.
+$m = Open-SubEthaHashMap -Path roundtrip.bin -Capacity 1024 -KeySize 4 -ValueSize 8
 $sum = [uint64]0
 foreach ($k in 0..99) {
     $v = $m.Get([BitConverter]::GetBytes([uint32]$k))
-    if ($null -ne $v) { $sum += [BitConverter]::ToUInt64($v, 0) }
+    if ($null -eq $v) { throw 'an entry the producer wrote is missing' }
+    $sum += [BitConverter]::ToUInt64($v, 0)
 }
 $m.Dispose()
 "consumer: sum = $sum"
 ```
 {{< /tab >}}
 
+{{< tab name="C" >}}
+```c {filename="consumer.c"}
+#include "subetha.h"
+#include <stdint.h>
+#include <stdio.h>
+
+static int fail(const char *what, int32_t rc) {
+    char detail[256];
+    subetha_last_error_detail(detail, sizeof detail);
+    fprintf(stderr, "%s: %s (%s)\n", what, subetha_strerror(rc), detail);
+    return 1;
+}
+
+int main(void) {
+    int32_t rc = subetha_init(SUBETHA_MODE_STRICT);
+    if (rc != SUBETHA_OK) return fail("init", rc);
+
+    /* Attach to the producer's map. The capacity and both sizes must be
+       the ones it was created with. */
+    subetha_handle map;
+    rc = subetha_hashmap_open("roundtrip.bin", 1024, 4, 8, SUBETHA_MODE_DEFAULT, &map);
+    if (rc != SUBETHA_OK) return fail("open", rc);
+
+    uint64_t sum = 0;
+    for (uint32_t k = 0; k < 100; k++) {
+        uint64_t value;
+        size_t len;
+        rc = subetha_hashmap_get(map, (const uint8_t *)&k, sizeof k,
+                                 (uint8_t *)&value, sizeof value, &len);
+        if (rc != SUBETHA_OK) return fail("get", rc);
+        sum += value;
+    }
+
+    rc = subetha_handle_destroy(map);
+    if (rc != SUBETHA_OK) return fail("destroy", rc);
+    printf("consumer: sum = %llu\n", (unsigned long long)sum);
+    return subetha_shutdown();
+}
+```
+{{< /tab >}}
+
 {{< /tabs >}}
+
+```text {filename="Output"}
+consumer: sum = 4950000
+```
+
+0 + 1000 + 2000 + ... + 99000 is 4,950,000.
 
 ## Running them
 
-In two terminals, the producer first:
+From the folder holding both programs, the producer to its end and then
+the consumer:
 
 {{< tabs >}}
 
 {{< tab name="Rust" >}}
-```bash
-# terminal 1
-cargo run --release --bin producer
-
-# terminal 2 (after producer exits)
-cargo run --release --bin consumer
+```sh
+cargo run --bin producer
+cargo run --bin consumer
 ```
 {{< /tab >}}
 
 {{< tab name="Python" >}}
-```bash
-# terminal 1
+```sh
 python producer.py
-
-# terminal 2 (after producer exits)
 python consumer.py
 ```
 {{< /tab >}}
 
 {{< tab name="PowerShell" >}}
 ```powershell
-# terminal 1
-pwsh ./producer.ps1
+PS> pwsh -File producer.ps1
+PS> pwsh -File consumer.ps1
+```
+{{< /tab >}}
 
-# terminal 2 (after producer exits)
-pwsh ./consumer.ps1
+{{< tab name="C" >}}
+```sh
+cc producer.c -I/opt/subetha/include -L/opt/subetha/lib -Wl,-rpath,/opt/subetha/lib -lsubetha_ffi -o producer
+cc consumer.c -I/opt/subetha/include -L/opt/subetha/lib -Wl,-rpath,/opt/subetha/lib -lsubetha_ffi -o consumer
+./producer
+./consumer
 ```
 {{< /tab >}}
 
 {{< /tabs >}}
 
-You should see, with your temp directory in the path on Python and
-PowerShell:
+The Rust programs are two binaries of one package that depends on
+`subetha`, as [Installation](../installation/) sets up. The C programs
+build against the prefix [SubEtha from C and C++](../c-and-cpp/)
+installs, which also gives the CMake build and the Windows libraries.
 
-```text
-producer: 100 entries written to /tmp/subetha-roundtrip.bin
-consumer: sum = 4950000
-```
+## What happened
 
-(0+1000+2000+...+99000 = 4,950,000.)
+Both processes mapped `roundtrip.bin`, and the operating system backs
+the two mappings with the same physical pages, so the consumer read the
+bytes the producer's inserts wrote. Nothing was sent between them. The
+file keeps the entries after both processes exit: run the consumer
+again and it reads the same sum.
 
-## What just happened
-
-> [!NOTE]
-> **No serialization, no IPC channel.** Both processes mapped the
-> same MMF file. The OS page cache aliases the two virtual mappings
-> onto the same physical pages. Reads in `consumer` go to the
-> exact bytes that `producer`'s `insert()` calls wrote.
-
-> [!TIP]
-> **Disk persistence is free.** The Rust producer's `flush()` call
-> forces dirty pages to disk via `msync()`. If you stop here and
-> reboot, the data is still in `/tmp/subetha-roundtrip.bin`. The
-> next `consumer` run picks up where the previous left off without
-> any explicit reload step. The Python and PowerShell maps have no
-> `flush`: the operating system writes their dirty pages back on its
-> own schedule.
-
-> [!IMPORTANT]
-> **The hash is FNV-1a, not the default `std::hash::BuildHasher`**.
-> `std`'s hasher uses a per-process random seed for DoS resistance,
-> which makes keys irreproducible across processes. `SharedHashMap`,
-> and the byte-keyed map Python and PowerShell use, hash with FNV-1a
-> so the same key produces the same slot index in every process.
-
-## Live cross-process: two processes hitting the map concurrently
-
-The above example ran producer and consumer serially. The MPMC
-shape works concurrently too - launch both binaries while running,
-and the consumer sees the producer's inserts as they happen.
-
-In Rust this pattern composes with the sidecar control plane. Wrap
-either end in a `SidecarBox::new(SharedHashMap::open(...))` and the
-sidecar in that process drains the local observation ring; each
-process has its own sidecar with its own stats, observing the
-local op-stream while the underlying MMF holds the shared bytes.
-The Python package and the PowerShell module do not wrap their maps
-in a sidecar.
+Every surface hashes keys with FNV-1a, which gives the same slot for the
+same key in every process. Rust's default hasher seeds itself per
+process, so it could not place a key where another process looks for it.
 
 ## What to do next
 
-You have seen the substrate, the sidecar, and the cross-process
-MMF substrate end-to-end. From here:
-
-- The [role-pair selection how-to](../how-to/role-pair-selection.md)
-  walks through which primitive answers your concurrency shape.
-- The [architecture explanation](../explanation/architecture.md)
-  explains *why* the substrate is shaped the way it is.
-- The [reference section](../reference/subetha-cxc/) lists
-  every MMF-backed primitive with its layout and op-kind table.
+- [Reading observations](../reading-observations/) registers a structure
+  with the sidecar and reads what it records.
+- The [role-pair selection how-to](../../how-to/role-pair-selection/)
+  picks a primitive for a concurrency shape.
+- The [reference](../../reference/subetha-cxc/) lists every primitive
+  with its layout and operations.

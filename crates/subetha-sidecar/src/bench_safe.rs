@@ -1,25 +1,24 @@
 //! Bench-safety helpers and the cardinal pattern for adaptive
 //! primitive benches.
 //!
-//! # The cardinal rule
+//! # Setup outside the timed loop
 //!
 //! Heavy setup that allocates [`SidecarBox<T>`](crate::SidecarBox)
 //! lives outside `b.iter()`. Only the cheap hot-path op runs inside.
 //!
 //! ```ignore
-//! // CORRECT - build once, query many.
+//! // Built once; each iteration queries.
 //! let map = build_adaptive_hashmap(N);
 //! c.bench_function("get", |b| b.iter(|| map.get(&42)));
 //!
-//! // WRONG - rebuilds every iter; ~10^5 sidecar registrations.
+//! // Rebuilt every iteration, each build leaving its registrations behind.
 //! c.bench_function("naive", |b| b.iter(|| build_adaptive_hashmap(N).get(&42)));
 //! ```
 //!
-//! The `WRONG` pattern exhausts the host. At ~100 SidecarBox instances
-//! per iter and criterion's ~930 iters, the sidecar reaches ~94k live
-//! registrations and runs out of threads, file descriptors and memory.
-//! Nothing in the bench looks wrong while it happens; the cost is
-//! entirely in the registrations the rebuild leaves behind.
+//! The second pattern exhausts the host: live registrations grow by the
+//! `SidecarBox` instances one build makes, times the iterations criterion
+//! runs, until the sidecar runs out of threads, file descriptors and
+//! memory. The bench shows nothing amiss while it happens.
 //!
 //! # Defenses
 //!

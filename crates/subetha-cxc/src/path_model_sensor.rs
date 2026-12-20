@@ -321,7 +321,7 @@ impl PathModel {
     /// shared link shows the rising-delay, congestion-classed loss the item-3
     /// classifier flags - so the loss class, not an RTT-inflation proxy, is the
     /// discriminator (real repeaters add bandwidth penalty, not latency). This
-    /// answers what TTL cannot - an L2-bridged repeater does not decrement the
+    /// tells what TTL cannot - an L2-bridged repeater does not decrement the
     /// IP TTL, but its performance signature is unmistakable.
     pub fn backhaul_hops(&self, nominal_bps: u64, mcs_norm: f32, congestion_fraction: f32) -> u8 {
         let btlbw = self.btlbw_bps();

@@ -13,10 +13,11 @@
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use subetha_cxc::adaptive_ring::UnlinkReport;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_vyukov_ring::BlockingVyukovRing;
 use subetha_cxc::shared_ring::{ring_file_size, SharedRing};
 
 use crate::error::{
@@ -31,7 +32,7 @@ use crate::ring::{
     SUBETHA_RING_PAYLOAD_MAX,
 };
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// A snapshot of a Vyukov ring.
 #[repr(C)]
@@ -53,11 +54,18 @@ pub struct subetha_vyukov_stats {
 }
 
 pub(crate) struct VyukovObject {
-    ring: SharedRing,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
+    /// The ring with its two wakers: every push and pop goes through it,
+    /// so a waiter on any surface wakes on any surface's push or pop.
+    blocking: BlockingVyukovRing,
     mode: u32,
     waiting: Waiting,
+}
+
+impl VyukovObject {
+    /// The ring as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &**self.blocking.ring()
+    }
 }
 
 impl VyukovObject {
@@ -65,9 +73,7 @@ impl VyukovObject {
         let mode = resolve_mode(options.mode)?;
         let (consumer_waker, producer_waker) = wakers_for(locale, options.max_waiters)?;
         Ok(Self {
-            ring,
-            consumer_waker,
-            producer_waker,
+            blocking: BlockingVyukovRing::from_parts(Arc::new(ring), consumer_waker, producer_waker),
             mode,
             waiting: Waiting::new(),
         })
@@ -77,37 +83,37 @@ impl VyukovObject {
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
+    }
+
+    fn ring(&self) -> &SharedRing {
+        self.blocking.ring()
     }
 
     fn try_push(&self, payload: &[u8]) -> Result<(), i32> {
-        self.ring.try_push(payload).map_err(ring_code)?;
-        self.consumer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(())
+        self.blocking.try_push(payload).map_err(ring_code)
     }
 
     fn try_pop(&self, out: &mut [u8]) -> Result<usize, i32> {
-        let n = self.ring.try_pop(out).map_err(ring_code)?;
-        self.producer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(n)
+        self.blocking.try_pop(out).map_err(ring_code)
     }
 
     fn push_wait(&self, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
     }
 
     fn pop_wait(&self, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || self.try_pop(out))
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || self.try_pop(out))
     }
 
     fn stats(&self) -> subetha_vyukov_stats {
         subetha_vyukov_stats {
             mode: self.mode,
-            capacity: self.ring.capacity() as u64,
-            producer_seq: self.ring.producer_seq(),
-            consumer_seq: self.ring.consumer_seq(),
-            approx_len: self.ring.approx_len() as u64,
+            capacity: self.ring().capacity() as u64,
+            producer_seq: self.ring().producer_seq(),
+            consumer_seq: self.ring().consumer_seq(),
+            approx_len: self.ring().approx_len() as u64,
             waker_full: self.waiting.waker_full(),
         }
     }
@@ -272,7 +278,8 @@ pub unsafe extern "C" fn subetha_vyukov_create_shm(
 }
 
 /// Attach to a Vyukov ring another process created in named shared
-/// memory; the namespace must match the creator's.
+/// memory; the namespace must match the creator's. A ring created with
+/// another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -501,7 +508,7 @@ pub unsafe extern "C" fn subetha_vyukov_read_stats(handle: subetha_handle, out: 
 /// anonymous and shared-memory locales.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_vyukov_flush(handle: subetha_handle) -> i32 {
-    with_vyukov(handle, |v| match v.ring.flush() {
+    with_vyukov(handle, |v| match v.ring().flush() {
         Ok(()) => SUBETHA_OK,
         Err(e) => ring_code(e),
     })
@@ -522,7 +529,7 @@ pub unsafe extern "C" fn subetha_vyukov_next_stuck_slot(handle: subetha_handle, 
         if out_found.is_null() || out_pos.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out_found or out_pos is null");
         }
-        let found = v.ring.next_stuck_slot(from);
+        let found = v.ring().next_stuck_slot(from);
         // SAFETY: checked non-null; the caller guarantees they are writable.
         unsafe {
             *out_found = found.is_some();
@@ -547,7 +554,7 @@ pub unsafe extern "C" fn subetha_vyukov_heal_stuck_slot(handle: subetha_handle, 
         if out_healed.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out_healed is null");
         }
-        match v.ring.heal_stuck_slot(pos) {
+        match v.ring().heal_stuck_slot(pos) {
             Ok(healed) => {
                 // SAFETY: checked non-null; the caller guarantees it is writable.
                 unsafe { *out_healed = healed };
@@ -563,8 +570,8 @@ pub unsafe extern "C" fn subetha_vyukov_heal_stuck_slot(handle: subetha_handle, 
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_vyukov_wake_all(handle: subetha_handle) -> i32 {
     with_vyukov(handle, |v| {
-        v.consumer_waker.wake_all();
-        v.producer_waker.wake_all();
+        v.blocking.consumer_waker().wake_all();
+        v.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -668,7 +675,44 @@ mod tests {
     fn a_stuck_slot_scan_finds_nothing_on_a_healthy_ring() {
         let object = anon(8);
         object.try_push(b"a").unwrap();
-        assert_eq!(object.ring.next_stuck_slot(0), None);
-        assert!(!object.ring.heal_stuck_slot(0).unwrap(), "a published slot is not stuck");
+        assert_eq!(object.ring().next_stuck_slot(0), None);
+        assert!(!object.ring().heal_stuck_slot(0).unwrap(), "a published slot is not stuck");
+    }
+
+    /// A pop waiting through the C handle wakes on a push made through
+    /// another handle's blocking ring beside the same file, as a Python or
+    /// PowerShell push is.
+    #[test]
+    fn a_waiting_pop_wakes_on_a_push_through_another_handle_on_the_file() {
+        let dir = std::env::temp_dir().join(format!("subetha-ffi-vyukov-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("make the test's folder");
+        let path = dir.join("ring");
+        {
+            // Every handle names the waiter count the C handle is built
+            // with; a waker of another count is refused.
+            let options = subetha_ring_options { mode: SUBETHA_MODE_STRICT, max_waiters: 4, scan_interval_us: 0, ..Default::default() };
+            let object = Arc::new(
+                VyukovObject::build(SharedRing::create(&path, 4).expect("make the ring"), &Locale::File(&path), options)
+                    .expect("the C handle"),
+            );
+            let other = BlockingVyukovRing::beside_file(Arc::new(SharedRing::open(&path, 4).expect("attach to the ring")), &path, 4)
+                .expect("another handle's wakers");
+            let waiting = Arc::clone(&object);
+            let waiter = std::thread::spawn(move || {
+                let mut out = [0u8; SUBETHA_RING_PAYLOAD_MAX];
+                let began = Instant::now();
+                let taken = waiting.pop_wait(&mut out, Some(Instant::now() + Duration::from_secs(20)));
+                (taken, out, began.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            other.try_push(b"from python").expect("push through the other handle");
+            let (taken, out, waited) = waiter.join().expect("the waiting thread");
+            assert!(taken.is_ok(), "the pop took the item: {taken:?}");
+            assert_eq!(&out[..11], b"from python");
+            assert!(waited < Duration::from_secs(10), "woken by the push, not by the timeout: {waited:?}");
+        }
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            eprintln!("could not remove {}: {e}", dir.display());
+        }
     }
 }

@@ -128,7 +128,7 @@ fn place(region: Result<FrameRegion, RingError>, mode: u32, out: *mut subetha_ha
 /// bytes: an empty one is initialized when the file does not exist, an
 /// existing one is attached with its allocated blocks and free list in
 /// place, so a late joiner never wipes what a producer already filled. A
-/// file built with another geometry is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// file built with another geometry is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn subetha_frame_region_create(
 }
 
 /// Attach to the region another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -262,7 +262,9 @@ pub unsafe extern "C" fn subetha_frame_region_write(handle: subetha_handle, bloc
             Ok(d) => d,
             Err(code) => return code,
         };
-        r.region.write_block(block, data);
+        if !r.region.write_block(block, data) {
+            return fail(SUBETHA_E_OUT_OF_BOUNDS, format!("block {block} refused a {len}-byte write"));
+        }
         SUBETHA_OK
     })
 }
@@ -377,7 +379,7 @@ mod tests {
         assert_eq!(stats.block_count, 4);
         assert_eq!(stats.file_size, frame_region_file_size(64, 4) as u64);
         let first = object.region.alloc().expect("a block");
-        object.region.write_block(first, b"a frame");
+        assert!(object.region.write_block(first, b"a frame"));
         let mut out = [0u8; 7];
         assert_eq!(object.region.read_block(first, 7, &mut out), 7);
         assert_eq!(&out, b"a frame");

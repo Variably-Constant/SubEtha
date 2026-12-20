@@ -362,7 +362,7 @@ mod tests {
             seen[v] = true;
         }
         assert!(seen.iter().all(|&s| s), "not every producer delivered");
-        assert_eq!(consumer.try_pop(&mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(consumer.try_pop(&mut out).unwrap_err(), RingError::Empty));
     }
 
     #[test]

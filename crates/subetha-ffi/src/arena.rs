@@ -52,6 +52,13 @@ pub(crate) struct ArenaObject {
 }
 
 impl ArenaObject {
+    /// The arena as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.arena
+    }
+}
+
+impl ArenaObject {
     /// An arena parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 
@@ -125,7 +132,7 @@ fn place(arena: Result<SharedStringArena, ArenaError>, mode: u32, out: *mut sube
 /// is initialized when the file does not exist, an existing one is
 /// attached with its bytes in place, so references other processes hold
 /// keep resolving. A file built with another capacity is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`. `capacity_bytes` is at most
+/// `SUBETHA_E_LAYOUT_MISMATCH`. `capacity_bytes` is at most
 /// `SUBETHA_ARENA_CAPACITY_MAX`.
 ///
 /// # Safety
@@ -147,7 +154,7 @@ pub unsafe extern "C" fn subetha_arena_create(
 }
 
 /// Attach to the arena another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -507,7 +514,7 @@ mod tests {
         };
         assert!(!reader.stats().writable);
         assert_eq!(reader.arena.get_bytes(r).unwrap(), b"hello");
-        assert_eq!(reader.arena.intern_bytes(b"no").unwrap_err(), ArenaError::ReadOnly);
+        assert!(matches!(reader.arena.intern_bytes(b"no").unwrap_err(), ArenaError::ReadOnly));
         drop(reader);
         drop(object);
         assert_eq!(checked_capacity(0).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);

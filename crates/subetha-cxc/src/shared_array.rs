@@ -33,8 +33,9 @@
 
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 
 /// Marks a file as an array of this shape.
 pub const ARRAY_MAGIC: u32 = 0x4152_5241;
@@ -43,7 +44,7 @@ pub const ARRAY_MAGIC: u32 = 0x4152_5241;
 #[derive(Debug)]
 pub enum ArrayError {
     /// The file is not an array, or its header says another shape.
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     /// An index past the end.
     OutOfBounds { index: u64, len: u64 },
     /// A value slice that was not the element size.
@@ -54,12 +55,48 @@ pub enum ArrayError {
     ReadOnly,
     /// Zero elements, or a zero-byte element.
     EmptyShape,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for ArrayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "an array of another shape: {m}"),
+            Self::OutOfBounds { index, len } => {
+                write!(f, "index {index} is past the end of a {len}-element array")
+            }
+            Self::WrongSize { expected, found } => {
+                write!(f, "the value is {found} bytes where an element is {expected}")
+            }
+            Self::Sealed => write!(f, "the array is sealed"),
+            Self::ReadOnly => write!(f, "the attachment is read-only"),
+            Self::EmptyShape => {
+                write!(f, "an array needs at least one element of at least one byte")
+            }
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArrayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_)
+            | Self::OutOfBounds { .. }
+            | Self::WrongSize { .. }
+            | Self::Sealed
+            | Self::ReadOnly
+            | Self::EmptyShape => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for ArrayError {
     fn from(e: std::io::Error) -> Self {
-        Self::IoError(e.kind())
+        Self::IoError(e)
     }
 }
 
@@ -74,7 +111,7 @@ pub struct ArrayHeader {
     pub len: u64,
     /// Non-zero once the writer has finished. A sealed array refuses
     /// every write, including from the handle that created it.
-    pub sealed: u64,
+    pub sealed: AtomicU64,
     _pad: [u8; 40],
 }
 
@@ -86,6 +123,16 @@ pub const ARRAY_DATA_OFFSET: usize = 64;
 /// The file size an array of this shape needs.
 pub fn array_file_size(len: u64, stride: u32) -> usize {
     ARRAY_DATA_OFFSET + (len as usize) * (stride as usize)
+}
+
+/// The first of the header's stride and element count that differs from
+/// an array of `len` elements of `stride` bytes.
+fn shape_matches(header: &ArrayHeader, len: u64, stride: u32) -> Result<(), ArrayError> {
+    crate::layout::Mismatch::first(&[
+        ("stride", u64::from(header.stride), u64::from(stride)),
+        ("element count", header.len, len),
+    ])
+    .map_err(ArrayError::LayoutMismatch)
 }
 
 enum Mapping {
@@ -103,7 +150,7 @@ impl Mapping {
 }
 
 pub struct SharedArray {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     map: Mapping,
     stride: u32,
     len: u64,
@@ -129,6 +176,17 @@ impl SharedArray {
             .create(true)
             .truncate(false)
             .open(path)?;
+        // An array already there is compared before the file is resized,
+        // so one of another shape is refused with its bytes untouched.
+        if file.metadata()?.len() >= ARRAY_DATA_OFFSET as u64 {
+            // SAFETY: the file holds at least a header, and the mapping
+            // covers only that.
+            let head = unsafe { MmapOptions::new().len(ARRAY_DATA_OFFSET).map(&file)? };
+            let header = unsafe { &*(head.as_ptr() as *const ArrayHeader) };
+            if header.magic == ARRAY_MAGIC {
+                shape_matches(header, len, stride)?;
+            }
+        }
         file.set_len(array_file_size(len, stride) as u64)?;
         // SAFETY: the file is sized to the layout above and every access
         // below stays inside it.
@@ -138,17 +196,15 @@ impl SharedArray {
             // sits at offset 0.
             let header = unsafe { &mut *(map.as_mut_ptr() as *mut ArrayHeader) };
             if header.magic == ARRAY_MAGIC {
-                if header.stride != stride || header.len != len {
-                    return Err(ArrayError::LayoutMismatch);
-                }
+                shape_matches(header, len, stride)?;
             } else {
                 header.magic = ARRAY_MAGIC;
                 header.stride = stride;
                 header.len = len;
-                header.sealed = 0;
+                header.sealed.store(0, Ordering::Relaxed);
             }
         }
-        Ok(Self { _file: file, map: Mapping::Writable(map), stride, len })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), map: Mapping::Writable(map), stride, len })
     }
 
     /// Attach without write access.
@@ -166,21 +222,32 @@ impl SharedArray {
         // immediately below before any element is addressed.
         let map = unsafe { Mmap::map(&file)? };
         if map.len() < ARRAY_DATA_OFFSET {
-            return Err(ArrayError::LayoutMismatch);
+            return Err(ArrayError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                map.len() as u64,
+                ARRAY_DATA_OFFSET as u64,
+            )));
         }
         // SAFETY: length checked above.
         let header = unsafe { &*(map.as_ptr() as *const ArrayHeader) };
-        if header.magic != ARRAY_MAGIC
-            || header.stride != expected_stride
-            || header.len != expected_len
-        {
-            return Err(ArrayError::LayoutMismatch);
+        if header.magic != ARRAY_MAGIC {
+            return Err(ArrayError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                u64::from(header.magic),
+                u64::from(ARRAY_MAGIC),
+            )));
         }
-        if map.len() < array_file_size(expected_len, expected_stride) {
-            return Err(ArrayError::LayoutMismatch);
+        shape_matches(header, expected_len, expected_stride)?;
+        let wanted = array_file_size(expected_len, expected_stride);
+        if map.len() < wanted {
+            return Err(ArrayError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                map.len() as u64,
+                wanted as u64,
+            )));
         }
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             map: Mapping::ReadOnly(map),
             stride: expected_stride,
             len: expected_len,
@@ -204,9 +271,10 @@ impl SharedArray {
         self.stride
     }
 
-    /// Whether the writer has finished with it.
+    /// Whether the writer has finished with it. Once this says so, every
+    /// element the writer wrote before sealing is visible here.
     pub fn is_sealed(&self) -> bool {
-        self.header().sealed != 0
+        self.header().sealed.load(Ordering::Acquire) != 0
     }
 
     pub fn is_writable(&self) -> bool {
@@ -280,15 +348,15 @@ impl SharedArray {
     /// Mark the array finished. Every later write is refused, through any
     /// handle, in any process.
     ///
-    /// Flushed before the flag is set, so a reader that sees the seal sees
-    /// the data behind it.
+    /// Flushed before the flag is set, and the flag is set with Release, so
+    /// a reader that sees the seal sees the data behind it.
     pub fn seal(&mut self) -> Result<(), ArrayError> {
         match &mut self.map {
             Mapping::Writable(m) => {
                 m.flush()?;
                 // SAFETY: the mapping covers the header.
-                let header = unsafe { &mut *(m.as_mut_ptr() as *mut ArrayHeader) };
-                header.sealed = 1;
+                let header = unsafe { &*(m.as_ptr() as *const ArrayHeader) };
+                header.sealed.store(1, Ordering::Release);
                 m.flush()?;
                 Ok(())
             }
@@ -425,13 +493,36 @@ mod tests {
         // bytes that look exactly like data.
         assert!(matches!(
             SharedArray::open_read_only(&path, 100, 16),
-            Err(ArrayError::LayoutMismatch)
+            Err(ArrayError::LayoutMismatch(crate::layout::Mismatch { field: "stride", found: 12, wanted: 16 }))
         ));
         assert!(matches!(
             SharedArray::open_read_only(&path, 50, 12),
-            Err(ArrayError::LayoutMismatch)
+            Err(ArrayError::LayoutMismatch(crate::layout::Mismatch {
+                field: "element count",
+                found: 100,
+                wanted: 50,
+            }))
         ));
         SharedArray::open_read_only(&path, 100, 12).expect("the true shape opens");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_create_of_another_shape_is_refused_before_the_file_changes() {
+        let path = scratch("reshape");
+        cleanup(&path);
+        bake(&path, 100, 12, |_| {});
+        let before = std::fs::metadata(&path).expect("baked").len();
+        assert!(matches!(
+            SharedArray::create(&path, 10, 12),
+            Err(ArrayError::LayoutMismatch(crate::layout::Mismatch {
+                field: "element count",
+                found: 100,
+                wanted: 10,
+            }))
+        ));
+        assert_eq!(std::fs::metadata(&path).expect("still there").len(), before, "the refusal resized the file");
+        SharedArray::open_read_only(&path, 100, 12).expect("the true shape still opens");
         cleanup(&path);
     }
 

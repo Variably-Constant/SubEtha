@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use subetha_cxc::adaptive_ring::ADAPTIVE_SPSC_PAYLOAD_BYTES;
+use subetha_cxc::adaptive_ring::{ADAPTIVE_SPSC_PAYLOAD_BYTES, PLAIN_ITEM_BYTES};
 use subetha_cxc::quic_bridge::{
     install_default_crypto_provider, make_self_signed_pair, QuicBridgeClient,
     QuicBridgeServer,
@@ -127,7 +127,7 @@ async fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
         });
 
         for i in 0..N_ITEMS {
-            let mut buf = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
+            let mut buf = [0u8; PLAIN_ITEM_BYTES];
             buf[..8].copy_from_slice(&i.to_le_bytes());
             while producer_for_app.try_send(0, &buf).is_err() {
                 std::hint::spin_loop();

@@ -33,6 +33,8 @@ links to.
 - `FailoverWatchdog` -
   [Failover Watchdog](coordination-types/failover/)
   (see [coordination.md](coordination.md#failoverwatchdog))
+- `ForkArena<T>` / `RawForkArena` -
+  [Fork Arena](arenas/fork-arena/)
 
 ## H
 
@@ -62,9 +64,6 @@ links to.
 
 - `OffsetPtr` -
   [Offset Pointer](pointers/offset-ptr/)
-- `OwnerLease` -
-  [Owner Lease](ownership-types/owner-lease/)
-  (see [ownership.md](ownership.md#ownerlease))
 
 ## P
 
@@ -162,12 +161,6 @@ links to.
 - `SharedRing` -
   [Shared Ring](rings/shared-ring/)
   (see [shared-ring.md](shared-ring.md#sharedring))
-- `SharedRWLock` -
-  [Shared RW Lock](locks/shared-rw-lock/)
-  (see [shared-locks.md](shared-locks.md#sharedrwlock))
-- `SharedSemaphore` -
-  [Shared Semaphore](locks/shared-semaphore/)
-  (see [shared-locks.md](shared-locks.md#sharedsemaphore))
 - `SharedBTreeMap` -
   [Shared B-Tree Map](maps/shared-btree-map/)
   (see [shared-hash-map.md](shared-hash-map.md#sharedbtreemap))
@@ -201,6 +194,9 @@ links to.
 - `SharedVersionedChain` -
   [Shared Versioned Chain](specialized/shared-versioned-chain/)
   (see [coordination.md](coordination.md#sharedversionedchain))
+- `SharedVersionedIndex` -
+  [Shared Versioned Index](maps/shared-versioned-index/)
+  (see [maps/shared-versioned-index.md](maps/shared-versioned-index.md))
 - `SharedVersionedSlab` -
   [Shared Versioned Slab](specialized/shared-versioned-slab/)
   (see [specialized/shared-versioned-slab.md](specialized/shared-versioned-slab.md))

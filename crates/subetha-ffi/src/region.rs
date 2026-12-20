@@ -149,7 +149,7 @@ fn place(region: Result<RawRegion, RegionError>, mode: u32, out: *mut subetha_ha
 /// empty one is initialized when the file does not exist, an existing one
 /// is attached with its allocated slots and free list in place, so indexes
 /// other processes hold keep resolving. A file built with another capacity
-/// or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// or layout is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -172,7 +172,7 @@ pub unsafe extern "C" fn subetha_region_create(
 }
 
 /// Attach to the region another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid

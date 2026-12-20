@@ -90,10 +90,12 @@ fn code_for(e: RawTowerError) -> i32 {
         RawTowerError::Region(RegionError::InvalidPtr) => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "the path names a slot that is not live")
         }
-        RawTowerError::Region(RegionError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "a level on disk was built with a different shape",
-        ),
+        RawTowerError::Region(e @ RegionError::LayoutMismatch(_)) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, format!("tower level: {e}"))
+        }
+        RawTowerError::Region(RegionError::InvalidArgument(what)) => {
+            fail(SUBETHA_E_INVALID_ARGUMENT, what)
+        }
         RawTowerError::Region(RegionError::IoError(k)) => {
             fail(SUBETHA_E_RING_IO, format!("the tower could not be reached: {k:?}"))
         }

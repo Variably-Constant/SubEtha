@@ -22,7 +22,7 @@ the four base primitives pull individually:
 2. **LOH's K-slots-per-counter-update** - `publish_batch` reserves
    `ceil(K / 3)` slots with one update of the producer tail counter.
 3. **Chase-Lev's owner-private tail counter** - the producer's
-   tail-counter update is a single Release-store (not a `LOCK XADD`),
+   tail-counter update is a single Release-store (not a compare-and-swap),
    because the contract is "single owner process pushes."
 
 > **The "all three levers at once" primitive.** Sibling to
@@ -75,13 +75,13 @@ hardware lever calls for.
 | Primitive | Producer atomics | Thief CAS attempts |
 |---|---:|---:|
 | `SharedDeque` Chase-Lev per-item | 64 Release-stores + 64 fences | 64 |
-| `SharedDequeKhpd::publish_batch` | 22 slot Release-stores + 1 `fetch_add` (`LOCK XADD`) | 22 |
-| `SharedDequeLoh::publish_batch` | 64 slot Release-stores + 1 `fetch_add` (`LOCK XADD`) | 64 |
+| `SharedDequeKhpd::publish_batch` | 22 slot Release-stores + 1 compare-and-swap on `tail` | 22 |
+| `SharedDequeLoh::publish_batch` | 64 slot Release-stores + 1 compare-and-swap on `tail` | 64 |
 | **`SharedDequeKhl::publish_batch`** | **22 slot Release-stores + 1 Release-store on owner-private tail** | **22** |
 
 KHL matches KHPD's per-slot count, matches LOH's per-batch counter
-amortization, and adds Chase-Lev's owner-private counter to save the
-`LOCK XADD` (~15 cycles) on top of that.
+amortization, and adds Chase-Lev's owner-private counter: a plain
+Release-store where those two compare-and-swap `tail`.
 
 ## Publish radius (the K_radius axis)
 

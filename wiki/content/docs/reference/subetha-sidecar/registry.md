@@ -146,13 +146,14 @@ itself. `scan_node` enters each live slot in turn. For each:
 2. Fold the drained ops into local accumulators
    (`drained_ops`, `drained_lat`, `drained_cont`,
    `drained_kinds`).
-3. Inline-dedupe `(op_kind, producer_thread_id)` pairs in a
-   bounded `[(u16, u32); N_OP_KINDS * MAX_TRACKED_THREADS_PER_KIND]`
-   array so a burst of distinct threads stays O(constant) per
-   scan.
+3. Keep the first `MAX_TRACKED_THREADS_PER_KIND + 1` = 5 distinct
+   `producer_thread_id`s of each op kind. The stats remember 4 per
+   kind, so five distinct ids include one they do not hold, and
+   folding the kept ids gives the count folding every observation
+   would.
 4. If at least one observation was drained, copy the instance's
-   `InstanceStats`, fold the accumulators into the copy, and set
-   `last_drain_us`.
+   `InstanceStats`, fold the accumulators and the kept thread ids
+   into the copy, and set `last_drain_us`.
 5. Call the instance's `policy.decide(&stats, current_tag)`. If it
    returns `Some(new_tag)` AND `new_tag != current_tag`, call
    `instance.apply_migration(new_tag)` (or `header.set_tag(new_tag)`
@@ -166,15 +167,9 @@ itself. `scan_node` enters each live slot in turn. For each:
 | Constant | Value | Bound |
 |---|---|---|
 | `DRAIN_SAFETY_CAP` | 8,192 | maximum observations drained per instance per scan |
-| `DEDUPE_CAP` | `N_OP_KINDS * MAX_TRACKED_THREADS_PER_KIND` (32) | maximum `(op_kind, tid)` pairs deduped per scan |
+| `TIDS_PER_KIND` | `MAX_TRACKED_THREADS_PER_KIND + 1` (5) | distinct thread ids kept per op kind per scan |
 | `POLL_INTERVAL` | 200 µs | scan-thread park between iterations, cut short by `scan_now` |
 | `DEFAULT_MAX_INSTANCES` | 10,000 | hard cap on registered instances |
-
-Worst-case scan cost per instance: 8,192 pops at ~10 ns each =
-~80 µs per instance. With 100 instances on one node, one scan
-iteration takes ~8 ms in the worst case - and the typical case
-is far cheaper because most instances are not full at any given
-poll.
 
 ## The `atexit` shutdown hook
 

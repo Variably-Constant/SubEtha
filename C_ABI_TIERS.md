@@ -25,15 +25,14 @@ symbols: 1 for tier 0, 2 for tier 1, 3 for tier 2, 4 for tier 3, 5 for
 tier 4, 6 for tier 5. The
 `abi_version_matches_the_tiers_document` test in
 `crates/subetha-ffi/tests/header.rs` holds the constant against this
-table, because the version had already fallen four tiers behind before
-anything read the two together.
+table.
 
 | Tier | Contents | Shipped |
 |---|---|---|
 | 0 | Foundation: the error model, the handle table, the ABI version query, init and shutdown, panic safety at every boundary, the generated header, packaging, and a C test suite on every gate host, exercised end to end by the adaptive ring | yes |
 | 1 | Data plane: the remaining rings and channels, the shared stack and the work-stealing deque, and a pollable notifier an event loop can watch | yes |
 | 2 | Shared state: hash map, B-tree, slab, vec, string arena, region, linked list, atomics, cell, frame region | yes |
-| 3 | Coordination: locks, condvar, semaphore, owner lease, leader election, heartbeat table, epochs, holder table | yes |
+| 3 | Coordination: condvar, leader election, heartbeat table, epochs, holder table | yes |
 | 4 | Transports: Sens-O-Matic, the TCP and QUIC bridges, and the blocking bridge | yes |
 | 5 | Probabilistic and specialist structures: filters, sketches, samplers, rate limiters, histograms, the topology map, the versioned and laned structures | yes |
 
@@ -51,19 +50,30 @@ They are held to everything in "What every tier shares", and the tier
 table is not amended for them, because a tier is a unit of shipping
 rather than a list of every family.
 
-Three of them reach a Rust type whose shape has no C counterpart, and
+Two of them reach a Rust type whose shape has no C counterpart, and
 each is bridged by a runtime-sized form in `subetha-cxc` rather than by
 narrowing the ABI: `SharedArc<T>` by `SharedArcDyn`, and
 `SharedOnceCell<T>` with its closure-driven initialization by
-`SharedOnceCellDyn` with a claim, a publish and a wait. The
+`SharedOnceCellDyn` with a claim, a publish and a read that never
+blocks. The
 `subetha-pointers` crate, `WakerRing` and `AsyncSpscRing` stay out for
 the reasons below.
 
-The `subetha-pointers` crate is not part of the ABI. Its pointer encodings
-are a Rust type-system story with no C shape. `WakerRing` and
+The pointer encodings of the `subetha-pointers` crate are not part of the
+ABI: they are a Rust type-system story with no C shape. Its value types
+are, through `subetha_hlc_`, `subetha_causal_clock_`, `subetha_tiny_bloom_`
+and `subetha_fine_bloom_`. `WakerRing` and
 `AsyncSpscRing` are not in tier 1: they are adapters from a ring to Rust's
 `Future` and `Waker` types, and a C caller reaches the same ring through
 the waiting forms of the ring's own functions.
+
+Sidecar registration is not a family either: it is calls on an object's
+own handle. `subetha_observe` registers the object with the process's
+sidecar, `subetha_observation_stats` reads what the sidecar folded from
+it, and `subetha_unobserve` or destroying the handle ends the
+registration; the `subetha_sidecar_` calls act on the sidecar itself. It
+reaches the families whose Rust type records observations, and a
+registration takes the policy that type makes.
 
 ## What tier 1 holds
 
@@ -76,10 +86,15 @@ the MPSC pool, the MPMC grid, the Vyukov ring, the Lamport pair, the
 broadcast ring, pub/sub with anonymous and file-kept positions, the
 capacity-adaptive ring with its morphs and prewarm, the locale ring with
 migration, the capacity-adaptive broadcast and pub/sub rings, the shared
-Treiber stack and the work-stealing deque each have their own prefix. The
-stack and the deque take the element size, alignment and a caller-chosen
-tag in `subetha_element_layout`; the region stores them and an attach with
-another layout is refused. A pollable notifier attaches to an adaptive
+Treiber stack and the work-stealing deque each have their own prefix. So
+does the front door's channel, which parks on the wakers the Rust channel
+keeps beside its file, so a channel made from C, Python or PowerShell at
+one path is one channel. The front door's work queue, adaptive queue and
+key-value map have prefixes of their own as well, and so does the
+exact-order receiver's reorder window, standing alone over items from
+anywhere. The stack and the deque take the element size,
+alignment and a caller-chosen tag in `subetha_element_layout`; the region
+stores them and an attach with another layout is refused. A pollable notifier attaches to an adaptive
 ring or an SPSC ring for the calling process: a named FIFO on Unix, a
 named manual-reset event on Windows, signaled by every push on the ring
 from any process, its native object handed to the event loop. A C peer

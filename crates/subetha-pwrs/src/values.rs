@@ -238,15 +238,23 @@ impl Clock {
 impl Clock {
     /// The next reading given a new physical time. The count steps
     /// rather than resetting when the physical time has not moved.
+    /// Refused when the count would step from the largest a UInt64 holds.
     pub fn advance(&self, physical: u64) -> PsResult<Clock> {
-        Ok(Clock::from_rust(self.rust().advance(physical)))
+        let next = self.rust().checked_advance(physical).ok_or_else(|| {
+            arg_err("the logical count is the largest a UInt64 holds, so no reading orders after it")
+        })?;
+        Ok(Clock::from_rust(next))
     }
 
     /// The reading a receiver should take, given what arrived and what
     /// its own clock says. Orders the received event after whatever
-    /// caused it.
+    /// caused it. Refused when the count the merge steps is already the
+    /// largest a UInt64 holds, which a received reading can carry.
     pub fn merge(&self, received: Clock, physical: u64) -> PsResult<Clock> {
-        Ok(Clock::from_rust(self.rust().merge(&received.rust(), physical)))
+        let merged = self.rust().checked_merge(&received.rust(), physical).ok_or_else(|| {
+            arg_err("the logical count the merge steps is the largest a UInt64 holds, so no reading orders after it")
+        })?;
+        Ok(Clock::from_rust(merged))
     }
 
     /// Minus one when this reads before `other`, one when after, zero
@@ -358,10 +366,12 @@ impl CausalClock {
 #[psmethods]
 impl CausalClock {
     /// The clock after `node`'s own count steps, which is what a
-    /// participant does when something happens to it.
+    /// participant does when something happens to it. Refused when that
+    /// count is already the largest a UInt64 holds.
     pub fn tick(&self, node: u64) -> PsResult<CausalClock> {
-        let mut stepped = self.rust()?;
-        stepped.increment(Self::node(node)?);
+        let stepped = self.rust()?.checked_increment(Self::node(node)?).ok_or_else(|| {
+            arg_err(format!("participant {node}'s count is the largest a UInt64 holds, so no clock orders after it"))
+        })?;
         Ok(CausalClock::from_rust(stepped))
     }
 

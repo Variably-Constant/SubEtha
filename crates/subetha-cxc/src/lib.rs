@@ -28,13 +28,8 @@
 //! |---|---|---|---|
 //! | [`mpmc_ring`] `SharedRingMpmc` | N | M | N Lamport SPSC rings; each consumer sole-drains a round-robin subset, so neither side CASes |
 //! | [`shared_deque`] `SharedDeque` | **1** | N | Chase-Lev: the owner's `bottom` push/pop is a Relaxed store with no CAS. A second producer races the index |
-//! | [`adaptive_ring`] under `MergeByStamp` / `MergeStrict` | N | **1** | the k-way merge that makes stamps monotone runs under the single-drainer lease |
+//! | [`adaptive_ring`] under `MergeByStamp` / `MergeStrict` | N | M | each pop claims the lowest-stamped head it finds by compare-and-swap, with no lease, whatever the consumer count |
 //! | [`spsc_ring`] | 1 | 1 | pure Lamport |
-//!
-//! A consumer that holds no drainer lease on a merge-ordered
-//! [`adaptive_ring`] never makes progress and spins; the lease has to be
-//! acquired and renewed, and a silent drainer becomes preemptible after
-//! a grace window counted in drainer epochs.
 //!
 //! [`dispatch_deque`] routes across the deque family by `WorkloadShape`
 //! when the choice is per-call rather than fixed.
@@ -78,13 +73,14 @@ pub mod holder_table;
 pub mod shared_arc;
 pub mod shared_epochs;
 pub mod versioned_btree_map;
+pub(crate) mod chunk_pool;
+pub mod shared_versioned_index;
 pub mod epoch_barrier;
 pub mod event_state_log;
 pub mod failover;
 pub mod k_tower_cascade;
 pub mod heartbeat;
 pub mod lazy_config;
-pub mod owner_lease;
 pub mod pass_registry;
 pub mod priority_fanout;
 pub mod progress_task;
@@ -111,16 +107,53 @@ pub mod raw_deque;
 pub mod raw_graph;
 pub mod shared_array;
 pub mod raw_hash_map;
+pub mod fork_arena;
 pub mod raw_arena;
 pub mod shared_named_values;
 pub mod raw_linked_list;
 pub mod raw_k_tower;
 pub mod raw_lru_cache;
-pub mod raw_owner_lease;
 pub mod raw_region;
 pub mod raw_time_point;
 pub mod raw_umbra_pointer;
 pub mod raw_universal;
+/// The lock-free set table both strategies of the strategy-switching set
+/// store their keys in.
+pub(crate) mod set_table;
+/// A test-build trace of what writers, carriers and passes did to the set
+/// tables a test names.
+#[cfg(test)]
+pub(crate) mod set_trace;
+/// The lock-free CLOCK cache the shared and raw LRU caches are faces of.
+pub(crate) mod clock_cache;
+/// Two 64-bit halves read, written and swapped as one 16-byte word.
+pub(crate) mod atomic_pair;
+/// An open-addressing table of 8-byte entries whose removes leave no
+/// tombstone and whose operations never wait on one another.
+pub(crate) mod w8_table;
+/// Copies into and out of shared memory another participant may touch
+/// meanwhile, a whole element at a time.
+pub(crate) mod atomic_copy;
+/// Offsets into a mapping held as integers relative to a base the reader
+/// supplies, packed two or four to an atomic word when they change together.
+pub mod atomic_offset;
+/// Indexes from a bump counter below a limit, refused at the limit without
+/// a write.
+pub(crate) mod bump;
+/// A process's pid and start stamp, so a holder whose pid the system handed
+/// to another process reads as gone.
+pub(crate) mod process_identity;
+/// One element slot of two buffers and a head naming the current one,
+/// written and read by any number of processes at once.
+pub(crate) mod slot_pair;
+/// The push, pop, read and write the shared and raw vecs share: a top word
+/// and slots that each claim and publish an element with one swap.
+pub(crate) mod vec_core;
+/// The lock-free doubly linked list the shared and raw linked lists are
+/// faces of.
+pub(crate) mod list_core;
+/// Flags set by the operating system's process exit events.
+pub(crate) mod exit_watch;
 /// A debug-build trace of what happened to a ring's ownership and its
 /// pops, so a two-reader failure can say what the other thread did.
 #[cfg(debug_assertions)]
@@ -132,6 +165,9 @@ pub mod raw_laned_versioned_map;
 /// The versioned B-tree map with its key and value sizes given at run
 /// time, for callers that cannot name them in the type system.
 pub mod raw_versioned_btree_map;
+/// The versioned index with its key and value sizes given at run time,
+/// for callers that cannot name them in the type system.
+pub mod raw_shared_versioned_index;
 /// The versioned slab with its value size and chain depth given at run
 /// time, for callers that cannot name them in the type system.
 pub mod raw_versioned_slab;
@@ -170,6 +206,12 @@ pub mod waker_ring;
 pub mod ring_executor;
 pub mod reactor;
 pub mod net_bridge;
+
+/// The README, whose Rust examples `cargo test --doc` compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 pub mod shared_ring;
 pub mod spsc_ring;
 pub mod frame_ring;
@@ -188,8 +230,15 @@ pub mod async_ring;
 pub mod blocking_spsc_ring;
 pub mod blocking_mpsc_ring;
 pub mod blocking_mpmc_ring;
-pub mod blocking_rw_lock;
-pub mod blocking_semaphore;
+pub mod blocking_adaptive_ring;
+pub mod blocking_broadcast_ring;
+pub mod blocking_capacity_ring;
+pub mod blocking_deque;
+pub mod blocking_locale_ring;
+pub mod blocking_stack;
+pub mod blocking_vyukov_ring;
+pub mod blocking_wait;
+pub mod byte_value;
 #[cfg(feature = "tcp-bridge")]
 pub mod blocking_tcp_bridge;
 pub mod bbr;
@@ -254,12 +303,14 @@ pub mod loss_class_sensor;
 pub mod temporal_sensor;
 pub mod tower;
 pub mod udp_bridge;
+pub mod claim;
 pub mod cross_process_waker;
 #[cfg(windows)]
 mod park_event;
 pub mod shared_condvar;
 pub mod locale_adaptive_ring;
 mod mmf_attach;
+mod move_watch;
 pub mod mmf_warm;
 pub mod monitor_wait;
 pub mod host_load;
@@ -279,6 +330,9 @@ pub mod ring_holders;
 pub mod qos_policy;
 pub mod replay_positions;
 pub mod laned_versioned_map;
+/// What a file holds against what a call asked for, carried by every
+/// layout-mismatch error.
+pub mod layout;
 pub mod shared_slab;
 pub mod shared_versioned_slab;
 #[cfg(test)]
@@ -299,13 +353,15 @@ pub mod locale_vsock;
 pub mod protocol_direct_file;
 #[cfg(any(unix, windows))]
 pub mod fd_handoff;
-#[cfg(any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(subetha_io_uring, windows, target_os = "freebsd", target_os = "macos"))]
 pub mod kernel_async_ring;
 #[cfg(all(
     any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos"),
     feature = "wire-locale"
 ))]
 pub mod locale_wire;
+#[cfg(any(feature = "tcp-bridge", feature = "quic-bridge"))]
+mod bridge_wire;
 #[cfg(feature = "quic-bridge")]
 pub mod quic_bridge;
 #[cfg(feature = "quic-bridge")]
@@ -314,8 +370,6 @@ pub mod sens_quic;
 pub mod tcp_bridge;
 #[cfg(feature = "tcp-tls-bridge")]
 pub mod tcp_tls_bridge;
-pub mod shared_rw_lock;
-pub mod shared_semaphore;
 pub mod shared_string_arena;
 pub mod shared_time_point;
 pub mod shared_topology_map;
@@ -326,6 +380,7 @@ pub mod shared_vec;
 pub mod shared_versioned_chain;
 pub mod tagged_offset_ptr;
 
+pub use atomic_offset::{AtomicOffset, AtomicRel, Pair32, Quad32, Tagged32};
 pub use epoch_barrier::{BarrierError, EpochBarrier, DEFAULT_BARRIER_GRACE_EPOCHS};
 pub use event_state_log::{EventLogError, EventStateLog};
 pub use failover::{FailoverWatchdog, ReclaimReport, DEFAULT_GRACE_EPOCHS};
@@ -334,11 +389,6 @@ pub use k_tower_cascade::{
     NIL_INDEX as CASCADE_NIL_INDEX,
 };
 pub use lazy_config::{LazyConfig, LazyConfigError};
-pub use owner_lease::{
-    LeaseError, LeaseHeader, LeasePayload, OwnerLease,
-    LEASE_FILE_SIZE, LEASE_MAGIC, NO_OWNER,
-    PAYLOAD_BYTES as LEASE_PAYLOAD_BYTES,
-};
 pub use heartbeat::{
     HeartbeatError, HeartbeatHeader, HeartbeatSlot, HeartbeatSnapshot,
     HeartbeatTable, EMPTY_PID, HEARTBEAT_MAGIC, IN_FLIGHT_SLOTS,
@@ -427,8 +477,8 @@ pub use shared_handle_table::{
     SharedHandleTable, SharedSlot, HANDLE_TABLE_MAGIC, NIL_SLOT, SLOT_PAYLOAD_BYTES,
 };
 pub use shared_hash_map::{
-    fnv1a_64, map_file_size, InsertOutcome, MapError, MapHeader, MapSlot,
-    SharedHashMap, MAP_MAGIC, MAP_PAYLOAD_BYTES,
+    fnv1a_64, map_file_size, word_map_file_size, InsertOutcome, MapError, MapHeader, MapSlot,
+    SharedHashMap, MAP_MAGIC, MAP_PAYLOAD_BYTES, MAP_W8_MAGIC,
     SLOT_EMPTY, SLOT_OCCUPIED, SLOT_TOMBSTONE,
 };
 pub use shared_histogram::{
@@ -446,7 +496,7 @@ pub use shared_leader_election::{
     LEADER_FILE_SIZE, LEADER_MAGIC, NO_LEADER,
 };
 pub use shared_linked_list::{
-    LinkedListError, Node as LinkedListNode, NodeHandle, SharedLinkedList,
+    LinkedListError, NodeHandle, SharedLinkedList,
     HEAD_INDEX as LINKED_LIST_HEAD_INDEX, NIL_INDEX as LINKED_LIST_NIL_INDEX,
 };
 pub use shared_lru_cache::{LRUError, SharedLRUCache};
@@ -458,8 +508,9 @@ pub use shared_nan_value::{
     TAG_TAGGED_OFFSET_PTR, TAG_U32,
 };
 pub use shared_once_cell::{
-    OnceHeader, SharedOnceCell, SharedOnceError, ONCE_FILE_SIZE, ONCE_MAGIC,
-    ONCE_PAYLOAD_BYTES, STATE_EMPTY, STATE_INITIALIZED, STATE_INITIALIZING,
+    Fetch, OnceHeader, OnceSlot, SharedOnceCell, SharedOnceError, ONCE_FILE_SIZE,
+    ONCE_INLINE_BYTES, ONCE_MAGIC, ONCE_PAYLOAD_BYTES, ONCE_SLOTS, STATE_EMPTY, STATE_INITIALIZED,
+    STATE_INITIALIZING,
 };
 pub use shared_rate_limiter::{
     RateLimiterError, RateLimiterHeader, SharedRateLimiter, RATE_LIMITER_MAGIC,
@@ -494,7 +545,7 @@ pub use adaptive_ring::{
     DefaultRingShapePolicy, OrderingPolicy, OrderingPolicyObservation,
     PinnedRing, PolicyObservation, QosRingShapePolicy, RingShape,
     RingShapePolicy, ADAPTIVE_SPSC_PAYLOAD_BYTES,
-    ADAPTIVE_VYUKOV_PAYLOAD_BYTES, DRAINER_GRACE_EPOCHS,
+    ADAPTIVE_VYUKOV_PAYLOAD_BYTES,
 };
 pub use cache_ops::{cldemote, has_cldemote, prefetchw, sfence};
 pub use mmf_warm::{warm_mmap, warm_region};
@@ -536,26 +587,18 @@ pub use blocking_mpsc_ring::{
 pub use blocking_mpmc_ring::{
     BlockingMpmcConsumer, BlockingMpmcProducer, BlockingMpmcRing,
 };
+pub use blocking_adaptive_ring::BlockingAdaptiveRing;
+pub use byte_value::{ByteValue, LeaseValue, SlotValue, ValueTooLong, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
 pub use cross_process_waker::{
     CrossProcessWaker, WakerError, WakerToken, MAX_WAITERS_DEFAULT, WAKER_MAGIC,
     waker_region_size,
 };
 pub use shared_condvar::{CondvarError, SharedCondvar};
 pub use async_ring::{AsyncRecv, AsyncSend, AsyncSpscRing};
-pub use blocking_semaphore::{
-    BlockingPermit, BlockingSemaphore, BlockingSemaphoreError,
-};
-pub use blocking_rw_lock::{
-    BlockingReadGuard, BlockingRWLock, BlockingRWLockError, BlockingWriteGuard,
-};
 pub use locale_adaptive_ring::{
     DefaultLocalePolicy, Locale, LocaleAdaptiveRing, LocaleAdaptiveRingSidecar,
     LocalePolicy, LocalePolicyObservation, PinnedLocale,
 };
-pub use shared_rw_lock::{
-    ReadGuard, RWLockError, RWLockHeader, SharedRWLock, WriteGuard, RWLOCK_MAGIC,
-};
-pub use shared_semaphore::{Permit, SemaphoreError, SharedSemaphore};
 pub use shared_arc::{
     arc_file_size, ArcError, ArcHeader, LastHolder, SharedArc, SharedCounter,
     ARC_MAGIC,
@@ -564,9 +607,10 @@ pub use holder_table::{
     holder_table_size, HolderSlot, HolderTable, HOLDER_FREE, HOLDER_RESERVED,
 };
 pub use shared_epochs::{
-    epoch_file_size, Epoch, EpochError, EpochHeader, PinGuard, SharedEpochs,
+    epoch_file_size, Epoch, EpochError, EpochHeader, EpochTicket, PinGuard, SharedEpochs,
     EPOCH_MAGIC, PIN_FREE, PIN_RESERVED,
 };
+pub use shared_versioned_index::{IndexError, RangeRows, SharedVersionedIndex, INDEX_MAGIC};
 pub use shared_slab::{
     slab_file_size, slab_slot_size, SharedSlab, SlabError, SlabHeader,
     SLAB_MAGIC, SLAB_SLOT_PREFIX,
@@ -605,10 +649,13 @@ pub use shared_named_values::{name_key, NamedValuesError, NamedValuesLayout, Sha
 pub use wait_calibration::cache_dir as per_user_dir;
 pub use raw_btree_map::{node_geometry, raw_btree_file_size, NodeGeometry, RawBTreeMap, RAW_BTREE_MAGIC};
 pub use raw_cell::RawCell;
-pub use raw_linked_list::{raw_node_geometry, raw_node_layout, RawLinkedList};
+pub use raw_linked_list::RawLinkedList;
 pub use raw_region::{raw_region_file_size, raw_region_links_offset, raw_region_slots_offset, RawRegion};
 pub use raw_slab::{raw_slab_data_offset, raw_slab_file_size, raw_slab_geometry, RawSlab};
-pub use raw_vec::{raw_vec_data_offset, raw_vec_file_size, raw_vec_geometry, RawVec, VEC_SLOT_PREFIX};
+pub use raw_vec::{
+    raw_vec_data_offset, raw_vec_file_size, raw_vec_geometry, raw_vec_table_offset, PackedCursor, PackedReader, RawVec,
+    VEC_SLOT_PREFIX,
+};
 pub use shared_umbra_pointer::SharedUmbraPointer;
 pub use shared_universal::{
     SharedUniversal, Strategy as UniversalStrategy, UniversalError,

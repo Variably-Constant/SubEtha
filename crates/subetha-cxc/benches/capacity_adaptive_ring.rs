@@ -50,6 +50,7 @@ impl CapAdaptivePool {
         let drained = Arc::new(AtomicU64::new(0));
         let mut handles = Vec::with_capacity(total);
         let items_per_producer = items_per_iter / n_p as u64;
+        let per_batch = items_per_producer * n_p as u64;
         for pid in 0..n_p {
             let r = Arc::clone(&ring);
             let start = Arc::clone(&start);
@@ -79,18 +80,24 @@ impl CapAdaptivePool {
             let d = Arc::clone(&drained);
             handles.push(thread::spawn(move || {
                 let mut buf = [0u8; 64];
+                let mut batch_end = 0u64;
                 loop {
                     start.wait();
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let start_count = d.load(Ordering::Acquire);
+                    // The consumers drain the batch together: each takes
+                    // items until the shared count reaches the batch's end,
+                    // and one finding the ring empty stops once the others
+                    // have taken the rest.
+                    batch_end += per_batch;
                     loop {
                         if r.try_recv(cid, &mut buf).is_ok() {
-                            let now = d.fetch_add(1, Ordering::AcqRel) + 1;
-                            if now - start_count >= items_per_iter / n_c as u64 {
+                            if d.fetch_add(1, Ordering::AcqRel) + 1 >= batch_end {
                                 break;
                             }
+                        } else if d.load(Ordering::Acquire) >= batch_end {
+                            break;
                         } else {
                             std::hint::spin_loop();
                         }

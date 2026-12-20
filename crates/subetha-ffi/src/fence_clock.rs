@@ -95,6 +95,13 @@ pub(crate) struct FenceClockObject {
 }
 
 impl FenceClockObject {
+    /// The clock as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.clock
+    }
+}
+
+impl FenceClockObject {
     /// A clock parks nothing inside a call, so a destroy has nobody to
     /// wake.
     pub(crate) fn interrupt(&self) {}
@@ -176,7 +183,7 @@ fn place(clock: Result<SharedFenceClock, FenceClockError>, mode: u32, out: *mut 
 /// participants: an empty one is initialized when the file does not
 /// exist, an existing one is attached with its registered slots and its
 /// published fence in place. A file built with another capacity is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -266,30 +273,59 @@ pub extern "C" fn subetha_fence_clock_unregister(handle: subetha_handle, slot: u
 
 /// Step slot `slot`'s clock forward and write the new value into `out`.
 /// Called as the participant does work, so what it publishes is at least
-/// as late as anything it has done.
+/// as late as anything it has done. `SUBETHA_E_INVALID_ARGUMENT`, with the
+/// slot left as it was, when its logical part is already `UINT64_MAX` and
+/// the shared clock has not moved past its physical part: no reading
+/// orders after it.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_fence_clock_tick(handle: subetha_handle, slot: u32, out: *mut subetha_hlc) -> i32 {
-    with_clock(handle, |c| match slot_of(c, slot) {
-        Ok(slot) => unsafe { write_hlc(out, c.clock.tick(slot)) },
-        Err(code) => code,
+    with_clock(handle, |c| {
+        let index = match slot_of(c, slot) {
+            Ok(index) => index,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
+        }
+        match c.clock.checked_tick(index) {
+            Some(stepped) => unsafe { write_hlc(out, stepped) },
+            None => fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                format!("slot {slot}'s logical part is at UINT64_MAX, so no reading orders after it"),
+            ),
+        }
     })
 }
 
 /// Take `remote` into slot `slot`'s clock and write the result into
 /// `out`: the later of the two, stepped, so an event that caused the
 /// remote one compares below it. This is what a receiver calls with the
-/// value that traveled beside a message.
+/// value that traveled beside a message. `SUBETHA_E_INVALID_ARGUMENT`,
+/// with the slot left as it was, when the logical part the merge steps is
+/// already `UINT64_MAX`, which a remote clock can carry.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_fence_clock_merge(handle: subetha_handle, slot: u32, remote: subetha_hlc, out: *mut subetha_hlc) -> i32 {
-    with_clock(handle, |c| match slot_of(c, slot) {
-        Ok(slot) => unsafe { write_hlc(out, c.clock.merge(slot, remote.into())) },
-        Err(code) => code,
+    with_clock(handle, |c| {
+        let index = match slot_of(c, slot) {
+            Ok(index) => index,
+            Err(code) => return code,
+        };
+        if out.is_null() {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
+        }
+        match c.clock.checked_merge(index, remote.into()) {
+            Some(merged) => unsafe { write_hlc(out, merged) },
+            None => fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                "the logical part the merge steps is at UINT64_MAX, so no reading orders after it",
+            ),
+        }
     })
 }
 

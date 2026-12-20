@@ -49,10 +49,28 @@ use std::thread::{self, JoinHandle};
 use crate::shared_atomic::{SharedAtomicBool, SharedAtomicError, SharedAtomicU64};
 use crate::shared_cell::{SharedCell, SharedCellError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ProgressTaskError {
     Atomic(SharedAtomicError),
     Cell(SharedCellError),
+}
+
+impl std::fmt::Display for ProgressTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Atomic(e) => write!(f, "progress atomic: {e}"),
+            Self::Cell(e) => write!(f, "result cell: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProgressTaskError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Atomic(e) => Some(e),
+            Self::Cell(e) => Some(e),
+        }
+    }
 }
 
 impl From<SharedAtomicError> for ProgressTaskError {

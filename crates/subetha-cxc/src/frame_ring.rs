@@ -49,13 +49,12 @@
 //! descriptor always observes its region bytes.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::shared_ring::RingError;
+use crate::shared_ring::{long_enough, RingError};
 
 /// Magic identifying a `FrameRing` layout. ASCII "FRMR" + version byte.
 pub const FRAME_MAGIC: u64 = 0x4652_4d52_0000_0001;
@@ -131,7 +130,7 @@ struct FrameCell(UnsafeCell<u8>);
 #[allow(dead_code)]
 enum FrameBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -157,13 +156,15 @@ fn validate_params(capacity: usize, slot_size: usize, region_bytes: usize)
     -> Result<(), RingError>
 {
     if !capacity.is_power_of_two() || capacity < 2 {
-        return Err(RingError::LayoutMismatch);
+        return Err(RingError::InvalidArgument("the capacity must be a power of two of at least 2"));
     }
     if slot_size < MIN_SLOT_SIZE {
-        return Err(RingError::LayoutMismatch);
+        return Err(RingError::InvalidArgument(
+            "a slot must be at least 16 bytes, an 8-byte header and an 8-byte region offset",
+        ));
     }
     if !region_bytes.is_power_of_two() || region_bytes < 2 {
-        return Err(RingError::LayoutMismatch);
+        return Err(RingError::InvalidArgument("the region must be a power of two of at least 2 bytes"));
     }
     Ok(())
 }
@@ -224,13 +225,14 @@ impl FrameRing {
             path.as_ref(),
             total,
             |ptr| unsafe { init_frame_layout_raw(ptr, capacity, slot_size, region_bytes) },
-            |ptr| unsafe { (*(ptr as *const FrameHeader)).magic == FRAME_MAGIC },
+            |ptr| unsafe { (*(ptr as *const FrameHeader)).magic },
+            FRAME_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
         Self::check_header(mmap.as_ptr(), capacity, slot_size, region_bytes)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 
@@ -249,7 +251,7 @@ impl FrameRing {
         )?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 
@@ -260,14 +262,12 @@ impl FrameRing {
         validate_params(capacity, slot_size, region_bytes)?;
         let total = frame_ring_file_size(capacity, slot_size, region_bytes);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::check_header(mmap.as_ptr(), capacity, slot_size, region_bytes)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self::from_parts(
-            FrameBacking::File(file, mmap), raw_ptr, capacity, slot_size, region_bytes,
+            FrameBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity, slot_size, region_bytes,
         ))
     }
 
@@ -279,9 +279,7 @@ impl FrameRing {
     ) -> Result<Self, RingError> {
         validate_params(capacity, slot_size, region_bytes)?;
         let total = frame_ring_file_size(capacity, slot_size, region_bytes);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         unsafe { init_frame_layout_raw(raw_ptr, capacity, slot_size, region_bytes) };
         Ok(Self::from_parts(
@@ -296,9 +294,7 @@ impl FrameRing {
     ) -> Result<Self, RingError> {
         validate_params(capacity, slot_size, region_bytes)?;
         let total = frame_ring_file_size(capacity, slot_size, region_bytes);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         Self::check_header(raw_ptr, capacity, slot_size, region_bytes)?;
         Ok(Self::from_parts(
@@ -323,14 +319,13 @@ impl FrameRing {
         ptr: *const u8, capacity: usize, slot_size: usize, region_bytes: usize,
     ) -> Result<(), RingError> {
         let header = unsafe { &*(ptr as *const FrameHeader) };
-        if header.magic != FRAME_MAGIC
-            || header.capacity != capacity as u64
-            || header.slot_size != slot_size as u64
-            || header.region_bytes != region_bytes as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
-        Ok(())
+        crate::layout::Mismatch::first(&[
+            ("magic", header.magic, FRAME_MAGIC),
+            ("capacity", header.capacity, capacity as u64),
+            ("slot size", header.slot_size, slot_size as u64),
+            ("region size", header.region_bytes, region_bytes as u64),
+        ])
+        .map_err(RingError::LayoutMismatch)
     }
 
     /// Descriptor slot count (power of 2).
@@ -582,15 +577,15 @@ mod tests {
     fn force_inline_rejects_oversize() {
         let r = ring();
         let big = vec![0u8; r.inline_budget() + 1];
-        assert_eq!(r.send_as(&big, LayoutHint::ForceInline).unwrap_err(),
-                   RingError::PayloadTooLarge);
+        assert!(matches!(r.send_as(&big, LayoutHint::ForceInline).unwrap_err(),
+                         RingError::PayloadTooLarge));
     }
 
     #[test]
     fn payload_over_region_cap_rejected() {
         let r = ring();
         let too_big = vec![0u8; r.max_payload() + 1];
-        assert_eq!(r.send(&too_big).unwrap_err(), RingError::PayloadTooLarge);
+        assert!(matches!(r.send(&too_big).unwrap_err(), RingError::PayloadTooLarge));
     }
 
     #[test]
@@ -599,7 +594,7 @@ mod tests {
         for i in 0..4u8 {
             r.send(&[i; 8]).unwrap();
         }
-        assert_eq!(r.send(&[9u8; 8]).unwrap_err(), RingError::Full);
+        assert!(matches!(r.send(&[9u8; 8]).unwrap_err(), RingError::Full));
         assert_eq!(r.recv().unwrap(), &[0u8; 8]);
         r.send(&[9u8; 8]).unwrap();
     }
@@ -634,7 +629,7 @@ mod tests {
         for want in expected {
             assert_eq!(r.recv().unwrap(), want);
         }
-        assert_eq!(r.recv().unwrap_err(), RingError::Empty);
+        assert!(matches!(r.recv().unwrap_err(), RingError::Empty));
     }
 
     #[test]
@@ -728,11 +723,11 @@ mod tests {
     #[test]
     fn rejects_bad_params() {
         assert!(matches!(FrameRing::create_anon(3, 64, 1 << 16),
-                         Err(RingError::LayoutMismatch))); // capacity not pow2
+                         Err(RingError::InvalidArgument(_)))); // capacity not pow2
         assert!(matches!(FrameRing::create_anon(16, 8, 1 << 16),
-                         Err(RingError::LayoutMismatch))); // slot < MIN_SLOT_SIZE
+                         Err(RingError::InvalidArgument(_)))); // slot < MIN_SLOT_SIZE
         assert!(matches!(FrameRing::create_anon(16, 64, 1000),
-                         Err(RingError::LayoutMismatch))); // region not pow2
+                         Err(RingError::InvalidArgument(_)))); // region not pow2
     }
 
     /// A second create attaches with queued frames in place; reset is
@@ -756,7 +751,7 @@ mod tests {
                    "attach lost a queued region frame");
         assert!(matches!(
             FrameRing::create(&p, 8, slot, region),
-            Err(RingError::LayoutMismatch),
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 16, wanted: 8 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle

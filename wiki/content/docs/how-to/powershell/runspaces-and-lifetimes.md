@@ -81,23 +81,22 @@ the object lives until PowerShell collects it. `Dispose()` ends it
 sooner and is worth calling in a long-running session; in a script that
 exits, the process ending is enough.
 
-What matters more is the borrowed things: a hold, a pin, a claim.
+What matters more is the borrowed things: a pin, a claim.
 
 ```powershell
-$lock = New-SubEthaRWLock -Path C:\ipc\lock
-$hold = $lock.Write()
+$pin = $map.Pin()
 try {
     ...
 } finally {
-    $hold.Release()
+    $pin.Release()
 }
 ```
 
-A hold is an object rather than a token you have to remember to hand
-back. It gives the lock up three ways: on `Release()`, on `Dispose()`,
+A pin is an object rather than a token you have to remember to hand
+back. It gives the epoch up three ways: on `Release()`, on `Dispose()`,
 and when the garbage collector finalizes it. A script that leaves the
 block early by an exception or a `break` therefore does not strand the
-lock, though it may hold it until a collection happens, which is why
+pin, though it may hold it until a collection happens, which is why
 `finally` is still the right shape.
 
 Release can happen on any thread, including the finalizer's. Every
@@ -124,17 +123,16 @@ object is disposed.
 ## Timeouts sleep rather than spin
 
 Every waiting form that takes a timeout sleeps, so a thread parked on
-`WriteFor(30)` costs no processor for those thirty seconds. None of
-them waits past its deadline even when whoever holds the lock never
-gives it back, so a deadlocked peer costs you the timeout rather than
-the session.
+`RecvFor(30)` costs no processor for those thirty seconds. None of them
+waits past its deadline, so a peer that has gone away costs you the
+timeout rather than the session.
 
 ```powershell
-$hold = $lock.WriteFor(2)
-if ($null -eq $hold) { 'somebody else has it' }
+$item = $channel.RecvFor(2)
+if ($null -eq $item) { 'nothing arrived' }
 ```
 
-`TryRead` and `TryWrite` are the same answer with no waiting at all.
+`Recv` is the same answer with no waiting at all.
 
 ## A condition needs the pipeline thread
 

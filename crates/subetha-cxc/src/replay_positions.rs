@@ -46,30 +46,40 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::shared_atomic::SharedAtomicU64;
+use crate::shared_atomic::{SharedAtomicError, SharedAtomicU64};
 
 /// MMF-backed monotonically-increasing consumer position counter.
 pub struct SubscriberPosition {
     counter: Arc<SharedAtomicU64>,
 }
 
+/// The counter's error as the `io::Error` this type returns: an
+/// operating-system failure as it came, and a counter file of another
+/// shape as `InvalidData` carrying the
+/// [`Mismatch`](crate::layout::Mismatch).
+fn counter_error(e: SharedAtomicError) -> std::io::Error {
+    match e {
+        SharedAtomicError::IoError(e) => e,
+        SharedAtomicError::LayoutMismatch(m) => m.into(),
+    }
+}
+
 impl SubscriberPosition {
     /// Create a new position counter at `path` initialized to
-    /// `initial`.
+    /// `initial`. A file of another shape at `path` is `InvalidData`.
     pub fn create(
         path: impl AsRef<Path>,
         initial: u64,
     ) -> Result<Self, std::io::Error> {
-        let counter = SharedAtomicU64::create(path, initial)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let counter = SharedAtomicU64::create(path, initial).map_err(counter_error)?;
         Ok(Self { counter: Arc::new(counter) })
     }
 
     /// Open an existing position counter at `path` for read/write.
-    /// Used by a subscriber restart path.
+    /// Used by a subscriber restart path. A file of another shape at
+    /// `path` is `InvalidData`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
-        let counter = SharedAtomicU64::open(path)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
+        let counter = SharedAtomicU64::open(path).map_err(counter_error)?;
         Ok(Self { counter: Arc::new(counter) })
     }
 
@@ -187,5 +197,29 @@ mod tests {
         }
         let b = SubscriberPosition::open(&path).expect("reopen after drop");
         assert_eq!(b.get(), 42);
+    }
+
+    /// A missing file is the operating system's `NotFound`, with its code.
+    #[test]
+    fn open_of_a_missing_file_is_not_found() {
+        let path = tmp("missing");
+        let e = SubscriberPosition::open(&path).err().expect("no file is there to open");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(e.raw_os_error().is_some(), "the operating system's code was dropped");
+    }
+
+    /// A counter of another width is `InvalidData` carrying the field that
+    /// differs.
+    #[test]
+    fn open_of_another_width_is_invalid_data_naming_the_width() {
+        let path = tmp("other_width");
+        let _narrow = crate::shared_atomic::SharedAtomicU32::create(&path, 0).expect("create");
+        let e = SubscriberPosition::open(&path).err().expect("a 4-byte atomic is not a position");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            crate::layout::Mismatch::carried_by(&e),
+            Some(crate::layout::Mismatch::new("width", 4, 8)),
+            "{e}"
+        );
     }
 }

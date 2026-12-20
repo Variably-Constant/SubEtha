@@ -29,11 +29,11 @@ across three pages:
 
 - [What the values look like](values/) - real output, captured from a
   run, for the shapes a type name cannot convey.
-- [Every cmdlet, in full](cmdlets/) - all 139, grouped by family with a
+- [Every cmdlet, in full](cmdlets/) - all 141, grouped by family with a
   contents list: each parameter, its type, whether it is required, its
   position, what it takes from the pipeline, what the cmdlet writes,
   and the properties and methods of whatever came back.
-- [Every object, in full](classes/) - all 121 object types, with each
+- [Every object, in full](classes/) - all 123 object types, with each
   property and each method signature and return type.
 - [Every enum](enums/) - all 14, with their values.
 
@@ -125,7 +125,7 @@ puts a number on. So the module is built in two layers:
 | a count, an index, a capacity | `ulong` in, `ulong` out (`uint` where the Rust is 32-bit) |
 | a memory ordering, a locale, a stamp kind, a shape | an enum under `SubEtha.`: `[SubEtha.MemoryOrder]::Relaxed`, or its name as a string |
 | a tuple | a small record class: `SubEtha.StampedItem`, `SubEtha.ClockReading`, `SubEtha.Entry`, `SubEtha.Scan`, `SubEtha.Endpoint` and the rest |
-| a guard the Rust returns | an object that gives it back: `SubEtha.Hold`, `SubEtha.PermitHold`, `SubEtha.LeaseHold`, `SubEtha.SlabPin`, `SubEtha.MapPin`, `SubEtha.LanedPin`, `SubEtha.LaneClaim` |
+| a guard the Rust returns | an object that gives it back: `SubEtha.SlabPin`, `SubEtha.MapPin`, `SubEtha.LanedPin`, `SubEtha.LaneClaim` |
 | an absent answer | `$null` |
 
 Items packed end to end cross as one `byte[]`: `PushPacked` and
@@ -146,16 +146,15 @@ width each.
   `SubEthaArgument` for an argument that cannot be right,
   `SubEthaOperation` for a failure underneath, `SubEthaLagged` when a
   subscriber fell far enough behind that what it asked for was
-  overwritten, `SubEthaContended` when a lease or a lane is held by
-  somebody else, `SubEthaWrongLane` when a key belongs to another lane,
-  `SubEthaKeyAbsent` when no lane holds a key, `SubEthaNotOwner` and
-  `SubEthaLease` from the lease, and `SubEthaReleased` for a pin, hold
-  or claim already given back.
-- Anything holding a resource is disposable. A hold, a permit, a
-  pin or a lane claim gives its resource back on `Release()`, on
-  `Dispose()`, and when the garbage collector finalizes it, so a script
-  that leaves a block early does not strand a lock. Every object frees
-  its mapping the same way, and `IsDisposed` says whether it has.
+  overwritten, `SubEthaContended` when a lane is held by somebody else
+  or every lane is, `SubEthaWrongLane` when a key belongs to another
+  lane, `SubEthaKeyAbsent` when no lane holds a key, and
+  `SubEthaReleased` for a pin or claim already given back.
+- Anything holding a resource is disposable. A pin or a lane claim gives
+  its resource back on `Release()`, on `Dispose()`, and when the garbage
+  collector finalizes it, so a script that leaves a block early does not
+  strand it. Every object frees its mapping the same way, and
+  `IsDisposed` says whether it has.
 - A value that is not measured yet is `$null`, which is a different
   answer from zero.
 - `-ErrorAction Stop` on a cmdlet turns a refusal to obtain into an
@@ -239,13 +238,13 @@ should run at.
 | `Set-SubEthaSidecar -MaxInstances` | `SubEtha.SidecarStatus` with `-PassThru` | The most objects the sidecar holds at once, 10,000 until changed. `Observe` past it is refused. |
 | `Invoke-SubEthaSidecarScan` | `SubEtha.SidecarStatus` with `-PassThru` | Has every scan thread scan now and waits for it, so what was recorded before the call has been counted. |
 
-Twenty-six structures take `Observe`: `Arena`, `Atomic`, `BitVec`,
-`BlockedBloomFilter`, `BloomFilter`, `BroadcastRing`, `CountMinSketch`,
+Twenty-five structures take `Observe`: `Arena`, `Atomic`, `AtomicBool`,
+`AtomicU32`, `BitVec`, `BlockedBloomFilter`, `BloomFilter`,
+`BroadcastRing`, `CountMinSketch`,
 `EpochBarrier`, `FenceClock`, `Graph`, `HandleTable`, `HashMap`,
-`Heartbeat`, `Histogram`, `HyperLogLog`, `LeaderElection`, `OwnerLease`,
-`RWLock`, `RateLimiter`, `Reservoir`, `Ring`, `Semaphore`,
-`TimePointTile`, `TopologyMap`, `Universal` and `VersionChain`, and
-`Adaptive` does too. Every structure keeps its own layout whatever tag
+`Heartbeat`, `Histogram`, `HyperLogLog`, `LeaderElection`,
+`RateLimiter`, `Reservoir`, `Ring`, `TimePointTile`, `TopologyMap`,
+`Universal` and `VersionChain`, and `Adaptive` does too. Every structure keeps its own layout whatever tag
 a policy answers, so on a structure a policy moves a tag nothing reads;
 a policy that decides something is one on an `Adaptive`, whose script
 reads `Tag()` to choose how it works.
@@ -274,14 +273,22 @@ to reach for: it takes the ring and the held-back tail in one call.
 
 `Atomic` (`Load`, `Store`, `FetchAdd`, `FetchSub`, the bitwise
 operations, `Swap` and `CompareExchange`, each taking a
-`SubEtha.MemoryOrder`), `Cell`, `Vec`, `Slab`, `HashMap`, `BTreeMap`,
-`LinkedList`, `Deque`, `Stack`, `Arena`, `Region` and `FrameRegion`,
-each from its `New-SubEtha...` and `Open-SubEtha...` pair.
+`SubEtha.MemoryOrder`), `AtomicU32` (the same at 32 bits, without
+`FetchAddMany`), `AtomicBool` (`Load`, `Store` and `Swap`), `Cell`,
+`Vec`, `Slab`, `HashMap`, `BTreeMap`, `LinkedList`, `Deque`, `Stack`,
+`Arena`, `Region` and `FrameRegion`, each from its `New-SubEtha...` and
+`Open-SubEtha...` pair. A file holds one width of atomic, and opening it
+at another fails naming both widths; `-Reset` on an atomic's `New-`
+cmdlet remakes the file at that cmdlet's width, whatever it held.
 
 `Region.Snapshot()` copies every slot into one `byte[]` in one pass. The
 seqlocked families (`Vec`, `Slab`) have `ReadRange` and `WriteRange`
 instead, which move a run of elements packed end to end while honoring
-the retry on every one.
+the retry on every one. `Region` and `Vec` are also read-only
+`System.IO.Stream`s that `StreamReader`, `CopyTo` and every other stream
+reader take: a region's bytes from its first slot to the end of its
+last, and a vector's elements packed end to end with holes left out, as
+`ReadRange` leaves them, each element read whole through its retry.
 
 ## State with a history
 
@@ -309,19 +316,16 @@ gone that no reader has stopped seeing.
 
 | Cmdlet | Object | What it is |
 |---|---|---|
-| `New-SubEthaRWLock` | `SubEtha.RWLock`, `SubEtha.Hold` | Read and write holds as objects rather than tokens. `ReadFor` and `WriteFor` give up after a timeout in seconds and answer `$null`; `TryRead` and `TryWrite` answer `$null` at once. |
-| `New-SubEthaSemaphore` | `SubEtha.Semaphore`, `SubEtha.PermitHold` | A counting semaphore across processes. `AcquireFor` gives up after a timeout. |
 | `New-SubEthaCondvar`, `Wait-SubEthaCondition` | `SubEtha.Condvar` | Whose condition, a script block, really is run from inside the wait. A script block runs only on the pipeline thread, so the wait is a cmdlet rather than a method: `Wait-SubEthaCondition -Path $path -Until { $ready } -Timeout 5`. |
-| `New-SubEthaLazyValue` | `SubEtha.LazyValue` | Computed once across every process: `Claim`, `Publish`, `Wait`. |
-| `New-SubEthaOwnerLease` | `SubEtha.OwnerLease`, `SubEtha.LeaseHold` | One process owns a small value and another takes it over when that one dies. |
-| `New-SubEthaHeartbeat`, `New-SubEthaEpochBarrier`, `New-SubEthaLeaderElection`, `New-SubEthaHolderTable`, `New-SubEthaFenceClock`, `New-SubEthaSharedArc`, `New-SubEthaNotifierSet` | `SubEtha.Heartbeat`, `SubEtha.EpochBarrier`, `SubEtha.LeaderElection`, `SubEtha.HolderTable`, `SubEtha.FenceClock`, `SubEtha.SharedArc`, `SubEtha.NotifierSet`, `SubEtha.Notifier` | The rest of the coordination surface. A barrier comes from a heartbeat's `Barrier($path)` or from the cmdlet, which opens the heartbeat table itself. |
+| `New-SubEthaLazyValue` | `SubEtha.LazyValue` | Computed once across every process: `Claim`, `Publish`, `Get`. |
+| `New-SubEthaLeaderElection` | `SubEtha.LeaderElection` | One process holds a role and another takes it over once that one stops beating. |
+| `New-SubEthaHeartbeat`, `New-SubEthaEpochBarrier`, `New-SubEthaHolderTable`, `New-SubEthaFenceClock`, `New-SubEthaSharedArc`, `New-SubEthaNotifierSet` | `SubEtha.Heartbeat`, `SubEtha.EpochBarrier`, `SubEtha.HolderTable`, `SubEtha.FenceClock`, `SubEtha.SharedArc`, `SubEtha.NotifierSet`, `SubEtha.Notifier` | The rest of the coordination surface. A barrier comes from a heartbeat's `Barrier($path)` or from the cmdlet, which opens the heartbeat table itself. |
 
 The waiting forms that take a timeout sleep rather than spin, so a long
-wait costs no processor, and they never wait past the deadline even if
-whoever holds the lock never gives it back.
+wait costs no processor, and they never wait past the deadline.
 
-A lease changes hands two ways and a caller has to know them apart. A
-process whose id is lower than the owner's takes it on the spot, beaten
+A role changes hands two ways and a caller has to know them apart. A
+process whose id is lower than the leader's takes it on the spot, beaten
 or not, which is what settles who leads when several processes start
 together. A process whose id is higher waits out the grace period,
 counted in epochs the holders step themselves with `TickEpoch`; nothing
@@ -446,6 +450,8 @@ example for any of them.
 | `New-SubEthaAdaptiveQueue` | `SubEtha.AdaptiveQueue` |
 | `New-SubEthaArena`, `Open-SubEthaArena` | `SubEtha.Arena` |
 | `New-SubEthaAtomic`, `Open-SubEthaAtomic` | `SubEtha.Atomic` |
+| `New-SubEthaAtomicBool`, `Open-SubEthaAtomicBool` | `SubEtha.AtomicBool` |
+| `New-SubEthaAtomicU32`, `Open-SubEthaAtomicU32` | `SubEtha.AtomicU32` |
 | `New-SubEthaBitVec`, `Open-SubEthaBitVec` | `SubEtha.BitVec` |
 | `New-SubEthaBlockedBloomFilter`, `Open-SubEthaBlockedBloomFilter` | `SubEtha.BlockedBloomFilter` |
 | `New-SubEthaBloomFilter`, `Open-SubEthaBloomFilter` | `SubEtha.BloomFilter` |
@@ -489,7 +495,6 @@ example for any of them.
 | `New-SubEthaMpmcGrid` | `SubEtha.MpmcGrid` |
 | `New-SubEthaMpscPool` | `SubEtha.MpscPool` |
 | `New-SubEthaNotifierSet` | `SubEtha.NotifierSet` |
-| `New-SubEthaOwnerLease`, `Open-SubEthaOwnerLease` | `SubEtha.OwnerLease` |
 | `New-SubEthaPathChanges` | `SubEtha.PathChanges` |
 | `New-SubEthaPeriodicity` | `SubEtha.Periodicity` |
 | `New-SubEthaPubSub`, `Open-SubEthaPubSub` | `SubEtha.PubSub` |
@@ -503,9 +508,7 @@ example for any of them.
 | `New-SubEthaReservoir`, `Open-SubEthaReservoir` | `SubEtha.Reservoir` |
 | `New-SubEthaRing`, `Open-SubEthaRing` | `SubEtha.Ring` |
 | `New-SubEthaRoundTripShape` | `SubEtha.RoundTripShape` |
-| `New-SubEthaRWLock`, `Open-SubEthaRWLock` | `SubEtha.RWLock` |
 | `New-SubEthaSelfSignedCert` | `SubEtha.Certificate` |
-| `New-SubEthaSemaphore`, `Open-SubEthaSemaphore` | `SubEtha.Semaphore` |
 | `Send-SubEthaItem` |  |
 | `New-SubEthaSensReceiver` | `SubEtha.SensReceiver` |
 | `New-SubEthaSensSender` | `SubEtha.SensSender` |
@@ -580,24 +583,23 @@ version.
 
 Built from one commit, everything but the native comes out
 byte-identical whichever machine builds it: the manifest, the format
-file, the script, the help and both shells. Built on Windows in pwsh
-7.6.6, on Linux in pwsh 7.6.5 and on FreeBSD in pwsh 7.5.5, every one of
-those files matched, so any platform's build can be the folder the
-others are merged into
-([how the binding works](../../explanation/powershell-binding/#one-folder-two-hosts-four-platforms)).
+file, the script, the help and both shells. Built on Windows, on Linux
+and on macOS by `cargo-pwrs` 1.2.0, all 16 of those files matched, so
+any platform's build can be the folder the others are merged into
+([how the binding works](../../explanation/powershell-binding/#one-folder-two-hosts-three-platforms)).
 
-All 183 tests pass on each of four platforms, each running the folder
-it built:
+Each platform runs the folder it built. All 317 tests pass in pwsh on
+Windows; every other host passes 314 and skips the 3 that check the
+generated reference pages, which run only in pwsh on Windows:
 
 | Platform | Host | Native |
 |---|---|---|
-| Windows x64 | pwsh 7.6.6 and Windows PowerShell 5.1 | `win-x64/subetha_pwrs.dll` |
-| Linux x64 | pwsh 7.6.5 | `linux-x64/libsubetha_pwrs.so` |
-| macOS arm64 | pwsh 7.6.5 | `osx-arm64/libsubetha_pwrs.dylib` |
-| FreeBSD x64 | pwsh 7.5.5 on .NET 9 | `freebsd-x64/libsubetha_pwrs.so` |
+| Windows x64 | pwsh 7.7.1 (317) and Windows PowerShell 5.1 (314) | `win-x64/subetha_pwrs.dll` |
+| Linux x64 | pwsh 7.6.6 (314) | `linux-x64/libsubetha_pwrs.so` |
+| macOS arm64 | pwsh 7.6.11 (314) | `osx-arm64/libsubetha_pwrs.dylib` |
 
-The folder built on Linux in pwsh 7.6.5 passes the same 183 there in
-pwsh 7.5.11 and 7.4.20 as well.
+The published module carries no FreeBSD native; FreeBSD's PowerShell
+users stay on 0.6.1.
 
 FreeBSD is the one that needs arranging, for two reasons that are not
 this module's. Building it needs `PWRS_TOOLSET=5.3.0`, because the C#

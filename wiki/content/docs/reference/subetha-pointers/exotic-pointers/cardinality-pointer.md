@@ -170,8 +170,9 @@ The constructor bucketizes a `cardinality_hint: u64` via
 | 1 000 000 | 20 | 1 048 576 | Large |
 | u64::MAX | 64 | (saturated to u64::MAX) | Large |
 
-The reconstructed cardinality is always a power of two and
-always **≥** the original hint. This is intentional: the planner
+The reconstructed cardinality is always at least the original hint,
+and a power of two below the saturation at `k >= 63`. This is
+intentional: the planner
 should pick the algorithm for the worst-case bucket, not the
 optimistic mid-bucket value.
 
@@ -181,7 +182,7 @@ optimistic mid-bucket value.
 flowchart TD
     Start([read top byte]) --> K{k = log2_cardinality}
     K -->|"0..=3 (k≤3, n≤8)"| Tiny[SizeTier::Tiny<br/>linear scan]
-    K -->|"4..=10 (16..=1024)"| Medium[SizeTier::Medium<br/>sort-merge]
+    K -->|"4..=10 (9..=1024)"| Medium[SizeTier::Medium<br/>sort-merge]
     K -->|"11..=64 (>1024)"| Large[SizeTier::Large<br/>hash join]
 
     classDef startend fill:#0e7490,stroke:#0e7490,color:#ffffff

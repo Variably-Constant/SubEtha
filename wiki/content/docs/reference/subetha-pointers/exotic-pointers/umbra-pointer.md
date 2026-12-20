@@ -281,8 +281,7 @@ skips no deref.
 | `deref_unchecked` (unsafe) | `unsafe fn(&self) -> &T` | Raw deref; caller must know target is live |
 
 `UmbraPointer<T>` is `Send` when `T: Send` and `Sync` when
-`T: Sync`. The raw pointer is treated as an integer for these
-auto-trait impls.
+`T: Sync`, through explicit `unsafe impl`s, matching `Box<T>`.
 
 </details>
 
@@ -517,7 +516,7 @@ for triple in ingest_stream {
 ```
 
 Most candidates miss on the prefix and are never dereferenced;
-the `scan_full_miss` bench above scanned about 0.67 ns per
+the `scan_full_miss` bench above scanned about 0.40 ns per
 candidate.
 
 </details>

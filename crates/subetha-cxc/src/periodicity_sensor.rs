@@ -65,16 +65,30 @@ impl PeriodicitySensor {
         }
         // Close however many whole bins have elapsed; a gap with no samples
         // pushes the last bin's mean forward so the series stays evenly spaced.
-        while t_us >= self.cur_bin_start_us + BIN_MS * 1000 {
+        // After `MAX_BINS + 1` closes every bin in the window holds that one
+        // value and further closes leave it unchanged, so the start skips
+        // straight to the bin holding `t_us`. A bin ending past `u64::MAX`
+        // never closes.
+        let bin_us = BIN_MS * 1000;
+        let mut closed = 0usize;
+        while let Some(end) = self.cur_bin_start_us.checked_add(bin_us) {
+            if t_us < end {
+                break;
+            }
+            if closed > MAX_BINS {
+                self.cur_bin_start_us += (t_us - self.cur_bin_start_us) / bin_us * bin_us;
+                break;
+            }
             let v = if self.cur_n > 0 {
                 self.cur_sum / self.cur_n as f64
             } else {
                 *self.bins.back().unwrap_or(&owd_us)
             };
             self.push_bin(v);
-            self.cur_bin_start_us += BIN_MS * 1000;
+            self.cur_bin_start_us = end;
             self.cur_sum = 0.0;
             self.cur_n = 0;
+            closed += 1;
         }
         self.cur_sum += owd_us;
         self.cur_n += 1;
@@ -198,5 +212,36 @@ mod tests {
             (0.0..=10.0).contains(&to_next),
             "next spike within one 10 s period, got {to_next}"
         );
+    }
+
+    /// A jump of years closes at most `MAX_BINS + 1` bins and leaves what
+    /// closing every elapsed bin would: a window of the last bin's mean and
+    /// a current bin holding the new time.
+    #[test]
+    fn a_long_jump_leaves_what_closing_every_bin_would() {
+        let mut s = PeriodicitySensor::new();
+        s.observe(10.0, 0);
+        s.observe(20.0, 1_000);
+        let jump = 100_000_000_000_000u64;
+        s.observe(5.0, jump + 7);
+        assert_eq!(s.bins.len(), MAX_BINS);
+        assert!(s.bins.iter().all(|&v| v == 15.0), "every bin is the mean of the bin the jump closed");
+        assert_eq!(s.cur_bin_start_us, jump, "the current bin is the one holding the new time");
+        assert_eq!((s.cur_sum, s.cur_n), (5.0, 1));
+        s.observe(7.0, jump + BIN_MS * 1000 - 1);
+        assert_eq!(s.cur_n, 2, "a time inside the current bin closes nothing");
+        s.observe(9.0, jump + BIN_MS * 1000);
+        assert_eq!(*s.bins.back().expect("a bin closed"), 6.0, "the next bin closes on time");
+    }
+
+    /// A bin ending past `u64::MAX` never closes, so a time at the end of
+    /// the clock accumulates rather than overflowing.
+    #[test]
+    fn a_time_at_the_end_of_the_clock_accumulates() {
+        let mut s = PeriodicitySensor::new();
+        s.observe(10.0, u64::MAX - 100);
+        s.observe(30.0, u64::MAX);
+        assert!(s.bins.is_empty());
+        assert_eq!((s.cur_sum, s.cur_n), (40.0, 2));
     }
 }

@@ -287,16 +287,14 @@ and read by `ordering_mode()`:
 | Mode | Pop behavior |
 |---|---|
 | `Unordered` | partition pop (per-producer FIFO) + the inversion counter |
-| `MergeByStamp` | k-way min-stamp merge under a single-drainer lease; releases a candidate once no producer holds an in-flight stamp below it (plus a ~2us freshness guard for time-based stamps when a ring is empty) |
+| `MergeByStamp` | k-way min-stamp merge whose head any consumer claims by compare-and-swap; releases a candidate once no producer holds an in-flight stamp below it (plus a ~2us freshness guard for time-based stamps when a ring is empty) |
 | `MergeStrict` | as `MergeByStamp`, plus every EMPTY in-use ring's watermark must have reached the candidate before release - zero time-semantics assumption |
 
 **MergeStrict liveness is a caller contract.** Because a strict consumer
 waits on every in-use producer's watermark, an idle producer must
 heartbeat with `refresh_watermark(producer_id)` and an exiting one must
 call `retire_producer(producer_id)`, or the strict consumer stalls on
-their silence by design. The merge runs under a drainer lease
-(`release_drainer` / `tick_drainer_epoch` hand a dead drainer's slot to
-another consumer after `DRAINER_GRACE_EPOCHS` missed beats). `inversions()`
+their silence by design. `inversions()`
 exposes the shared cross-producer inversion count; `try_recv_with_stamp`
 (and `PinnedRing::ordered_try_pop_with_stamp`) return the popped stamp so a
 consumer can assert the monotonicity it paid for rather than trust it.
@@ -377,9 +375,7 @@ that exist right now - pre-allocated + grown, shared across processes),
 claimed / released by `register_*` / `unregister_*`), `contract()` (the
 effective `RingContract`, unbounded unless declared with `with_contract`),
 `shape_is_auto()` / `pin_shape()` / `resume_auto_shape()` (the automatic
-shape dial), `ownership_snapshot()` (one `(ring, owner, pending)` triple
-per MPMC ring, so a consumer that pops `Empty` can be told apart from one
-that owns no ring), and `contract_filtered_shape(target)` (maps a proposed
+shape dial), and `contract_filtered_shape(target)` (maps a proposed
 shape to the nearest contract-legal one - applied before every automatic
 morph).
 
@@ -441,8 +437,8 @@ caller makes no calls holds another's regions only with a sidecar (see
   and the morph (the default `GateConfig` is disabled, reproducing `spawn`).
 - `spawn_with_qos(ring, shape_policy, ordering_policy, qos, scan_interval)`
   drives both axes per tick: the shape morph and, on a stamped ring, the
-  ordering-mode flip (computing inversions/sec from the shared counter delta
-  and ticking the drainer-lease epoch). The shape axis is ungated by default
+  ordering-mode flip (computing inversions/sec from the shared counter
+  delta). The shape axis is ungated by default
   (capacity-class morphs are cheap to reverse); the ordering auto-arm
   (`Unordered -> MergeByStamp` from a rising inversion rate under a
   `PerProducer` declaration) is gated by default, because that flip is

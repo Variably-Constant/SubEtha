@@ -56,6 +56,34 @@ pub enum RawTowerError {
     Region(RegionError),
 }
 
+impl std::fmt::Display for RawTowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize { expected, found } => {
+                write!(f, "the slice has {found} entries where the tower needs {expected}")
+            }
+            Self::ZeroDepth => write!(f, "a tower needs at least one level"),
+            Self::NilAtLevel(level) => write!(f, "the path is nil at level {level}"),
+            Self::BrokenAtLevel(level) => {
+                write!(f, "the slot at level {level} does not point at the path's next index")
+            }
+            Self::Region(e) => write!(f, "region: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RawTowerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Region(e) => Some(e),
+            Self::WrongSize { .. }
+            | Self::ZeroDepth
+            | Self::NilAtLevel(_)
+            | Self::BrokenAtLevel(_) => None,
+        }
+    }
+}
+
 impl From<RegionError> for RawTowerError {
     fn from(e: RegionError) -> Self {
         Self::Region(e)

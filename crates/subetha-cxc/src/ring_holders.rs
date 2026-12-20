@@ -35,18 +35,16 @@
 //! ring's files alive for ever, and a slow holder cannot have the files
 //! removed under it.
 
-use std::fs::File;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::holder_table::{holder_table_size, HolderTable};
 use crate::shm_file::{ShmFile, ShmNamespace};
 
-pub const HOLDERS_MAGIC: u64 = 0x5355_4245_484c_4452; // "SUBEHLDR"
+pub const HOLDERS_MAGIC: u64 = 0x5355_4245_484c_4432; // "SUBEHLD2"
 
 /// Payload every holder slot carries. The table needs a value that is
 /// neither free nor reserved, and a ring holder has nothing else to say.
@@ -82,18 +80,20 @@ pub const fn holders_region_size(capacity: usize) -> usize {
     size_of::<HoldersHeader>() + holder_table_size(capacity)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum HoldersError {
     /// Every slot is held by a live process.
     Exhausted,
     /// The region was built for a different holder count.
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the region; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
 }
 
 impl From<std::io::Error> for HoldersError {
     fn from(e: std::io::Error) -> Self {
-        HoldersError::IoError(e.kind())
+        HoldersError::IoError(e)
     }
 }
 
@@ -101,20 +101,25 @@ impl std::fmt::Display for HoldersError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HoldersError::Exhausted => write!(f, "every holder slot is held by a live process"),
-            HoldersError::LayoutMismatch => {
-                write!(f, "the holders region was built for a different holder count")
-            }
-            HoldersError::IoError(k) => write!(f, "holders region io: {k:?}"),
+            HoldersError::LayoutMismatch(m) => write!(f, "a holders region of another shape: {m}"),
+            HoldersError::IoError(e) => write!(f, "holders region io: {e}"),
         }
     }
 }
 
-impl std::error::Error for HoldersError {}
+impl std::error::Error for HoldersError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            HoldersError::IoError(e) => Some(e),
+            HoldersError::Exhausted | HoldersError::LayoutMismatch(_) => None,
+        }
+    }
+}
 
 /// Where a holder table lives.
 enum HoldersRegion {
     /// A file beside a file-backed ring.
-    File { _file: File, mmap: MmapMut, path: PathBuf },
+    File { _file: crate::region_file::MappedFile, mmap: MmapMut, path: PathBuf },
     /// A shared-memory region beside a shm-backed ring. Its name outlives
     /// every hold, as the file does, and goes with
     /// [`RingHolders::unlink_self`]. `None` once that has let the mapping
@@ -150,11 +155,12 @@ impl RingHolders {
             &path,
             holders_region_size(max_holders),
             |ptr| unsafe { Self::init_region(ptr, max_holders) },
-            |ptr| unsafe { (*(ptr as *const HoldersHeader)).magic == HOLDERS_MAGIC },
+            |ptr| unsafe { (*(ptr as *const HoldersHeader)).magic },
+            HOLDERS_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, HoldersError::LayoutMismatch))?;
         let base = mmap.as_ptr();
-        Self::attach(HoldersRegion::File { _file: file, mmap, path }, base, max_holders, on_last)
+        Self::attach(HoldersRegion::File { _file: crate::region_file::MappedFile::kept(file), mmap, path }, base, max_holders, on_last)
     }
 
     /// Attach to a region that must already exist.
@@ -166,12 +172,17 @@ impl RingHolders {
         let path = path.as_ref().to_path_buf();
         let file = crate::region_file::open_existing(&path)?;
         let total = holders_region_size(max_holders);
-        if file.metadata()?.len() < total as u64 {
-            return Err(HoldersError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(HoldersError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let base = mmap.as_ptr();
-        Self::attach(HoldersRegion::File { _file: file, mmap, path }, base, max_holders, on_last)
+        Self::attach(HoldersRegion::File { _file: crate::region_file::MappedFile::kept(file), mmap, path }, base, max_holders, on_last)
     }
 
     /// Create the region as shared memory named `name` in `namespace` if
@@ -194,48 +205,70 @@ impl RingHolders {
             holders_region_size(max_holders),
             namespace,
             sddl,
-        )?;
+        )
+        .map_err(|e| crate::mmf_attach::attach_error(e, HoldersError::LayoutMismatch))?;
         shm.keep_name();
         let base = shm.as_mut_slice().as_mut_ptr();
         // SAFETY: the mapping holds holders_region_size(max_holders)
         // bytes, zeroed when this call made it and laid out by this same
         // protocol when another process did.
-        unsafe { Self::init_or_await(base, max_holders)? };
+        unsafe { Self::lay_out(base, max_holders)? };
         let region = HoldersRegion::Shm { shm: Some(shm), name: name.to_owned(), namespace };
         Self::attach(region, base, max_holders, on_last)
     }
 
-    /// Lay a shared-memory region out if this process reached it first,
-    /// or wait for the one that did. The `magic: 0 -> in progress` swap
-    /// decides; the winner writes the capacity and then the magic. A
-    /// layout that never finishes, such as one a process died during, is
-    /// refused after [`INIT_WAIT`](crate::mmf_attach::INIT_WAIT), the
-    /// bound a file-backed region's attach gives its builder.
+    /// Lay a shared-memory region out, or finish a layout another process
+    /// began, so it is published either way. Every process makes the same
+    /// two swaps from zero, the capacity and then the magic, and none waits
+    /// on another: the slots of a fresh region already read free, and the
+    /// first swap of the magic publishes the table. A capacity already
+    /// there that differs is another table's, and a magic other than this
+    /// layout's another layout's; both are refused as a mismatch, the
+    /// magic before anything is written.
     ///
     /// # Safety
     /// `ptr` addresses at least `holders_region_size(capacity)` bytes,
     /// zeroed or laid out by this protocol.
-    unsafe fn init_or_await(ptr: *mut u8, capacity: usize) -> Result<(), HoldersError> {
-        const IN_PROGRESS: u64 = 1;
-        let magic = unsafe { &*(ptr as *const AtomicU64) };
-        if magic
-            .compare_exchange(0, IN_PROGRESS, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    unsafe fn lay_out(ptr: *mut u8, capacity: usize) -> Result<(), HoldersError> {
+        let header = ptr as *mut HoldersHeader;
+        // SAFETY: both words are 8-byte aligned in the 64-byte aligned
+        // header, and every process reaches them atomically while a
+        // layout can be under way.
+        let (magic, held) = unsafe {
+            (
+                AtomicU64::from_ptr(std::ptr::addr_of_mut!((*header).magic)),
+                AtomicU64::from_ptr(std::ptr::addr_of_mut!((*header).capacity)),
+            )
+        };
+        let mismatch = |field, found, wanted| {
+            Err(HoldersError::LayoutMismatch(crate::layout::Mismatch::new(field, found, wanted)))
+        };
+        // The magic is read by a compare that writes it back unchanged, so
+        // the view's first touch is a write, as the slot claim's is: on
+        // Windows an attach whose first touch is a read spends about 0.5 us
+        // more in the kernel (Ryzen 9 7900X).
+        match magic
+            .compare_exchange(HOLDERS_MAGIC, HOLDERS_MAGIC, Ordering::AcqRel, Ordering::Acquire)
+            .unwrap_or_else(|found| found)
         {
-            unsafe { (*(ptr as *mut HoldersHeader)).capacity = capacity as u64 };
-            magic.store(HOLDERS_MAGIC, Ordering::Release);
-            return Ok(());
+            HOLDERS_MAGIC => return Ok(()),
+            0 => {}
+            found => return mismatch("magic", found, HOLDERS_MAGIC),
         }
-        let deadline = Instant::now() + crate::mmf_attach::INIT_WAIT;
-        while magic.load(Ordering::Acquire) != HOLDERS_MAGIC {
-            if Instant::now() >= deadline {
-                return Err(HoldersError::LayoutMismatch);
-            }
-            std::hint::spin_loop();
+        let wanted = capacity as u64;
+        if let Err(found) = held.compare_exchange(0, wanted, Ordering::AcqRel, Ordering::Acquire)
+            && found != wanted
+        {
+            return mismatch("holder count", found, wanted);
         }
-        Ok(())
+        match magic.compare_exchange(0, HOLDERS_MAGIC, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) | Err(HOLDERS_MAGIC) => Ok(()),
+            Err(found) => mismatch("magic", found, HOLDERS_MAGIC),
+        }
     }
 
+    /// Lay out an empty table: the capacity, then the magic.
+    ///
     /// # Safety
     /// `ptr` addresses a zeroed region of at least
     /// `holders_region_size(capacity)` bytes.
@@ -243,9 +276,6 @@ impl RingHolders {
         let header = ptr as *mut HoldersHeader;
         unsafe {
             (*header).capacity = capacity as u64;
-            // The magic is written last: a process attaching while this
-            // one initializes spins on it, so it must not appear before
-            // the fields behind it are there.
             std::ptr::write_volatile(std::ptr::addr_of_mut!((*header).magic), HOLDERS_MAGIC);
         }
     }
@@ -259,9 +289,11 @@ impl RingHolders {
         on_last: LastHolder,
     ) -> Result<Self, HoldersError> {
         let header = unsafe { &*(base as *const HoldersHeader) };
-        if header.magic != HOLDERS_MAGIC || header.capacity != capacity as u64 {
-            return Err(HoldersError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", header.magic, HOLDERS_MAGIC),
+            ("holder count", header.capacity, capacity as u64),
+        ])
+        .map_err(HoldersError::LayoutMismatch)?;
         let holders = unsafe {
             HolderTable::from_ptr(base.add(size_of::<HoldersHeader>()), capacity)
         };
@@ -496,10 +528,14 @@ mod tests {
     fn a_different_holder_count_is_refused() {
         let path = scratch("count");
         let a = RingHolders::create_or_attach(&path, 4, LastHolder::Keep).unwrap();
-        assert_eq!(
+        assert!(matches!(
             RingHolders::open(&path, 8, LastHolder::Keep).unwrap_err(),
-            HoldersError::LayoutMismatch,
-        );
+            HoldersError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                "length",
+                holders_region_size(4) as u64,
+                holders_region_size(8) as u64,
+            ),
+        ));
         drop(a);
         cleanup(&path);
     }
@@ -510,10 +546,10 @@ mod tests {
     fn a_full_table_is_reported_rather_than_overrun() {
         let path = scratch("full");
         let a = RingHolders::create_or_attach(&path, 1, LastHolder::Keep).unwrap();
-        assert_eq!(
+        assert!(matches!(
             RingHolders::open(&path, 1, LastHolder::Keep).unwrap_err(),
             HoldersError::Exhausted,
-        );
+        ));
         drop(a);
         cleanup(&path);
     }
@@ -566,6 +602,45 @@ mod tests {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("the table's open failed for another reason: {e}"),
             Ok(_) => panic!("the table is still there after its last hold removed it"),
+        }
+    }
+
+    /// A shared-memory table a process left half laid out, its holder count
+    /// written and its magic not, is finished by the next hold at once
+    /// rather than waited on; one an earlier SubEtha left in progress is
+    /// refused at once as another layout's magic.
+    #[test]
+    fn a_shm_layout_left_unfinished_is_finished_and_an_earlier_one_refused_at_once() {
+        for (tag, magic) in [("unfinished", 0u64), ("earlier", 1u64)] {
+            let name = ShmScratch::named(tag);
+            let mut left = ShmFile::create_or_open_named(&name.0, holders_region_size(4))
+                .expect("the region left behind");
+            let header = left.as_mut_slice().as_mut_ptr() as *mut HoldersHeader;
+            unsafe {
+                (*header).capacity = 4;
+                (*header).magic = magic;
+            }
+            let started = std::time::Instant::now();
+            let found = RingHolders::create_or_attach_shm(&name.0, ShmNamespace::Session, None, 4, LastHolder::Keep);
+            assert!(
+                started.elapsed() < crate::mmf_attach::INIT_WAIT / 2,
+                "{tag}: returned only after {:?}",
+                started.elapsed()
+            );
+            if magic == 0 {
+                let hold = found.expect("the next hold finishes the layout");
+                assert_eq!(hold.live(), 1, "and holds a slot in it");
+            } else {
+                match found {
+                    Ok(_) => panic!("a table another layout was building was attached"),
+                    Err(e) => assert!(
+                        matches!(&e, HoldersError::LayoutMismatch(m)
+                            if *m == crate::layout::Mismatch::new("magic", 1, HOLDERS_MAGIC)),
+                        "{e:?}"
+                    ),
+                }
+            }
+            drop(left);
         }
     }
 

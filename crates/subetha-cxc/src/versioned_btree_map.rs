@@ -76,7 +76,7 @@ impl<V: Copy + Default + 'static> Versioned<V> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum VersionedError {
     /// A key that is a tombstone a live pin can still reach was
     /// inserted again. One entry per key leaves nowhere to put the new
@@ -84,19 +84,23 @@ pub enum VersionedError {
     RebornUnderPin,
     /// The node arena is full and no entry is dead enough to reclaim.
     Full,
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
+    /// A zero capacity, a key or value size the map cannot hold, or a
+    /// key or value slice of another size than the map's.
+    InvalidConfig,
     Epochs(EpochError),
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map a file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
 }
 
 impl From<BTreeError> for VersionedError {
     fn from(e: BTreeError) -> Self {
         match e {
             BTreeError::Full => VersionedError::Full,
-            BTreeError::LayoutMismatch | BTreeError::InvalidConfig => {
-                VersionedError::LayoutMismatch
-            }
-            BTreeError::IoError(k) => VersionedError::IoError(k),
+            BTreeError::LayoutMismatch(m) => VersionedError::LayoutMismatch(m),
+            BTreeError::InvalidConfig => VersionedError::InvalidConfig,
+            BTreeError::IoError(e) => VersionedError::IoError(e),
         }
     }
 }
@@ -116,14 +120,29 @@ impl std::fmt::Display for VersionedError {
                  put the birth epoch in the key to hold both versions"
             ),
             VersionedError::Full => write!(f, "node arena full, nothing reclaimable"),
-            VersionedError::LayoutMismatch => write!(f, "versioned map layout mismatch"),
+            VersionedError::LayoutMismatch(m) => write!(f, "a versioned map of another shape: {m}"),
+            VersionedError::InvalidConfig => write!(
+                f,
+                "a zero capacity, a key or value size the map cannot hold, or a wrong-size slice"
+            ),
             VersionedError::Epochs(e) => write!(f, "epoch table: {e}"),
-            VersionedError::IoError(k) => write!(f, "versioned map io error: {k:?}"),
+            VersionedError::IoError(e) => write!(f, "versioned map io: {e}"),
         }
     }
 }
 
-impl std::error::Error for VersionedError {}
+impl std::error::Error for VersionedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            VersionedError::Epochs(e) => Some(e),
+            VersionedError::IoError(e) => Some(e),
+            VersionedError::RebornUnderPin
+            | VersionedError::Full
+            | VersionedError::LayoutMismatch(_)
+            | VersionedError::InvalidConfig => None,
+        }
+    }
+}
 
 /// Entries a sweep examines per pass. A sweep walks the whole key range
 /// in chunks so one pass never builds an unbounded vector.
@@ -520,9 +539,8 @@ mod tests {
         f.map.remove(&1).unwrap();
         assert_eq!(f.map.get_at(&1, &pin), Some(10));
 
-        assert_eq!(
-            f.map.insert(1, 99).unwrap_err(),
-            VersionedError::RebornUnderPin,
+        assert!(
+            matches!(f.map.insert(1, 99).unwrap_err(), VersionedError::RebornUnderPin),
             "the tombstone is still reachable, so it must not be overwritten"
         );
         assert_eq!(
@@ -570,7 +588,7 @@ mod tests {
     fn a_sweep_with_nothing_reclaimable_reports_full() {
         let f = fixture("sweep_empty", 256);
         f.map.insert(1, 10).unwrap();
-        assert_eq!(f.map.sweep().unwrap_err(), VersionedError::Full);
+        assert!(matches!(f.map.sweep().unwrap_err(), VersionedError::Full));
     }
 
     /// An insert that exhausts the arena reclaims and retries rather

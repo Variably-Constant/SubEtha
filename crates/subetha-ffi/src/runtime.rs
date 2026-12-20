@@ -12,10 +12,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 
 use crate::error::{
-    fail, set_detail, SUBETHA_E_HANDLES_WERE_LIVE, SUBETHA_E_INIT_CONFLICT,
+    fail, finish, forget_opened, set_detail, SUBETHA_E_HANDLES_WERE_LIVE, SUBETHA_E_INIT_CONFLICT,
     SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_NOT_INITIALIZED, SUBETHA_E_PANIC, SUBETHA_E_SHUT_DOWN,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
@@ -65,10 +65,10 @@ static STATE: AtomicU8 = AtomicU8::new(STATE_UNINITIALIZED);
 static DEFAULT_MODE: AtomicU32 = AtomicU32::new(SUBETHA_MODE_STRICT);
 /// Serializes init and shutdown against each other and records whether the
 /// exit hook is registered; the hot path reads `STATE` without it.
-static TRANSITION: Mutex<bool> = Mutex::new(false);
+static TRANSITION: Claim<bool> = Claim::new(false);
 static TABLE: OnceLock<Table> = OnceLock::new();
 static PANICS: AtomicU64 = AtomicU64::new(0);
-static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
+static LAST_PANIC: Claim<Option<String>> = Claim::new(None);
 static CRATE_VERSION: OnceLock<CString> = OnceLock::new();
 
 pub(crate) fn table() -> &'static Table {
@@ -105,30 +105,33 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
 fn record_panic(payload: Box<dyn Any + Send>) -> String {
     let text = panic_text(payload.as_ref());
     PANICS.fetch_add(1, Ordering::AcqRel);
-    *LAST_PANIC.lock() = Some(text.clone());
+    *LAST_PANIC.claim() = Some(text.clone());
     set_detail(format!("panic: {text}"));
     text
 }
 
 /// Run an entry point that touches no handle. A panic becomes
-/// `SUBETHA_E_PANIC`.
+/// `SUBETHA_E_PANIC`, and a failing call leaves a detail that describes it.
 pub(crate) fn entry(f: impl FnOnce() -> i32) -> i32 {
+    forget_opened();
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(code) => code,
+        Ok(code) => finish(code),
         Err(payload) => {
             record_panic(payload);
-            SUBETHA_E_PANIC
+            finish(SUBETHA_E_PANIC)
         }
     }
 }
 
 /// Run an entry point on the object a handle names, which must be of
-/// `kind`. A panic poisons the handle and becomes `SUBETHA_E_PANIC`.
+/// `kind`. A panic poisons the handle and becomes `SUBETHA_E_PANIC`, and a
+/// failing call leaves a detail that describes it.
 ///
 /// The borrow is taken inside the guarded closure, so nothing of the call
 /// is live across the guard's call boundary, and a panic in the borrow is
 /// caught like any other.
 pub(crate) fn with_kind(handle: subetha_handle, kind: u32, f: impl FnOnce(&Object) -> i32) -> i32 {
+    forget_opened();
     match catch_unwind(AssertUnwindSafe(|| {
         if let Err(code) = require_initialized() {
             return code;
@@ -139,11 +142,11 @@ pub(crate) fn with_kind(handle: subetha_handle, kind: u32, f: impl FnOnce(&Objec
         };
         f(borrowed.object())
     })) {
-        Ok(code) => code,
+        Ok(code) => finish(code),
         Err(payload) => {
             let text = record_panic(payload);
             table().poison(handle, text);
-            SUBETHA_E_PANIC
+            finish(SUBETHA_E_PANIC)
         }
     }
 }
@@ -193,7 +196,7 @@ pub extern "C" fn subetha_init(default_mode: u32) -> i32 {
                 format!("default_mode {default_mode} is neither strict nor managed"),
             );
         }
-        let mut registered = TRANSITION.lock();
+        let mut registered = TRANSITION.claim();
         if STATE.load(Ordering::Acquire) == STATE_READY {
             let current = DEFAULT_MODE.load(Ordering::Acquire);
             if current == default_mode {
@@ -230,7 +233,7 @@ pub extern "C" fn subetha_init(default_mode: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_shutdown() -> i32 {
     entry(|| {
-        let _serialized = TRANSITION.lock();
+        let _serialized = TRANSITION.claim();
         if let Err(code) = require_initialized() {
             return code;
         }
@@ -316,7 +319,7 @@ pub extern "C" fn subetha_panic_count() -> u64 {
 /// `buf` is null or points to `cap` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_last_panic_message(buf: *mut c_char, cap: usize) -> usize {
-    let guard = LAST_PANIC.lock();
+    let guard = LAST_PANIC.claim();
     if let Some(text) = guard.as_deref() {
         let needed = text.len() + 1;
         if buf.is_null() || cap == 0 {

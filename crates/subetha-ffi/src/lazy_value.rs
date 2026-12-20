@@ -6,25 +6,22 @@
 //! serves it. Here one of them produces the value and the rest read what
 //! it produced.
 //!
-//! # The three steps
+//! # The steps
 //!
 //! `claim` hands the right to produce the value to one caller and refuses
 //! every other. The winner produces it however it likes - a network call,
-//! a file, a computation - and calls `publish`. The rest call `wait`,
-//! which returns as soon as the value is there.
-//!
-//! `try_get` reads a published value without claiming and without
-//! blocking, which is the path every caller after the first takes.
+//! a file, a computation - and calls `publish`. The rest read the value
+//! with `try_get`, which never blocks: it returns
+//! `SUBETHA_E_LAZY_NOT_CLAIMED` until the value is published, and each
+//! caller asks again on its own schedule. No call waits on the producer.
 //!
 //! # A claim spans the caller's own code
 //!
 //! A claim stands from `claim` until `publish`, across whatever the
 //! caller does in between, so a claimant can die holding one. The claim
-//! carries the process that took it: `wait` answers
-//! `SUBETHA_E_LAZY_CLAIMANT_GONE` once that process is gone, and
-//! `subetha_lazy_reclaim` returns the value to unclaimed for the next
-//! caller. A claim held by a live process is left alone, however slow it
-//! is being.
+//! carries the process that took it, and the next `claim` takes over a
+//! claim whose process is gone. A claim held by a live process is left
+//! alone, however slow it is being.
 //!
 //! `publish` takes the claiming process id, so a caller that never won
 //! the claim cannot overwrite what the winner produced.
@@ -34,20 +31,19 @@
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use subetha_cxc::adaptive_ring::UnlinkReport;
 use subetha_cxc::shared_once_cell::{
-    SharedOnceCellDyn, SharedOnceError, WaitError, ONCE_PAYLOAD_BYTES, STATE_EMPTY,
-    STATE_INITIALIZED, STATE_INITIALIZING,
+    SharedOnceCellDyn, SharedOnceError, ONCE_PAYLOAD_BYTES, STATE_EMPTY, STATE_INITIALIZED,
+    STATE_INITIALIZING,
 };
 
 use crate::error::{
-    fail, once_code, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_LAZY_CLAIMANT_GONE,
-    SUBETHA_E_LAZY_NOT_CLAIMED, SUBETHA_E_TIMEOUT, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
+    fail, once_code, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_LAZY_NOT_CLAIMED, SUBETHA_E_WRONG_KIND,
+    SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_LAZY_VALUE};
-use crate::ring::{deadline_from, finish_unlink, out_buffer, subetha_unlink_report, text};
+use crate::ring::{finish_unlink, out_buffer, subetha_unlink_report, text};
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
 
 /// Bytes a lazy value can hold.
@@ -79,8 +75,8 @@ pub(crate) struct LazyValueObject {
 }
 
 impl LazyValueObject {
-    /// A lazy value parks nothing inside a call except a caller's own
-    /// bounded wait, so a destroy has nobody to wake.
+    /// A lazy value parks nothing inside a call, so a destroy has nobody
+    /// to wake.
     pub(crate) fn interrupt(&self) {}
 
     fn stats(&self) -> subetha_lazy_stats {
@@ -186,7 +182,8 @@ pub unsafe extern "C" fn subetha_lazy_open(
 ///
 /// One caller wins. Every other is told it did not, whether because
 /// another claim stands or because the value is already published, and
-/// reads the value with `subetha_lazy_wait` or `subetha_lazy_try_get`.
+/// reads the value with `subetha_lazy_try_get` once it is published. A
+/// claim whose process is gone is taken over by this call.
 ///
 /// # Safety
 /// `out_won` is a valid pointer.
@@ -270,69 +267,6 @@ pub unsafe extern "C" fn subetha_lazy_try_get(
         } else {
             fail(SUBETHA_E_LAZY_NOT_CLAIMED, "no value is published yet")
         }
-    })
-}
-
-/// Wait for the published value into `out`, giving up after
-/// `timeout_ms`.
-///
-/// `SUBETHA_E_TIMEOUT` when the deadline passes with a live claim still
-/// outstanding, and `SUBETHA_E_LAZY_CLAIMANT_GONE` as soon as the claim
-/// belongs to a process that has died, since no deadline is long enough
-/// for a publish that will never come.
-///
-/// # Safety
-/// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_lazy_wait(
-    handle: subetha_handle,
-    timeout_ms: i64,
-    out: *mut u8,
-    cap: usize,
-    out_len: *mut usize,
-) -> i32 {
-    with_lazy(handle, |l| {
-        let want = l.cell.value_len();
-        let buf = match unsafe { out_buffer(out, cap, out_len, want) } {
-            Ok(b) => b,
-            Err(code) => return code,
-        };
-        let deadline = match deadline_from(timeout_ms) {
-            Ok(Some(d)) => d,
-            Ok(None) => Instant::now() + Duration::from_secs(86_400),
-            Err(code) => return code,
-        };
-        match l.cell.wait(&mut buf[..want], deadline) {
-            Ok(()) => {
-                // SAFETY: out_buffer checked it; the caller guarantees it
-                // is writable.
-                unsafe { *out_len = want };
-                SUBETHA_OK
-            }
-            Err(WaitError::TimedOut) => SUBETHA_E_TIMEOUT,
-            Err(WaitError::ClaimantGone) => fail(
-                SUBETHA_E_LAZY_CLAIMANT_GONE,
-                "the process holding the claim is gone; reclaim it and claim again",
-            ),
-        }
-    })
-}
-
-/// Free a claim whose process is gone, and write whether one was freed
-/// into `out_freed`. A claim held by a live process is left alone.
-///
-/// # Safety
-/// `out_freed` is null or a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_lazy_reclaim(handle: subetha_handle, out_freed: *mut bool) -> i32 {
-    with_lazy(handle, |l| {
-        let freed = l.cell.reclaim();
-        if !out_freed.is_null() {
-            // SAFETY: checked non-null; the caller guarantees it is
-            // writable.
-            unsafe { *out_freed = freed };
-        }
-        SUBETHA_OK
     })
 }
 

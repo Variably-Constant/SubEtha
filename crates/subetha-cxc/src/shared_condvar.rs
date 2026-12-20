@@ -55,7 +55,7 @@ const GEN_REGION_SIZE: usize = 64; // one cache line: [magic u64][gen AtomicU64]
 const GEN_OFFSET: usize = 8;
 
 /// Errors returned by [`SharedCondvar`] operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CondvarError {
     /// All waker slots in use; caller's fallback is to spin on the
     /// predicate via the underlying atom.
@@ -65,9 +65,30 @@ pub enum CondvarError {
     Timeout,
     /// Backing file (waker or gen) layout did not match expectations
     /// on `open`.
-    LayoutMismatch,
-    /// I/O error from the underlying mmap.
-    Io(io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map a backing file,
+    /// or the waker's sleep; the error carries its code and message.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for CondvarError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WakerFull => write!(f, "every waker slot is in use"),
+            Self::Timeout => write!(f, "timed out before the predicate became true"),
+            Self::LayoutMismatch(m) => write!(f, "a condition of another shape: {m}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CondvarError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::WakerFull | Self::Timeout | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<WakerError> for CondvarError {
@@ -75,14 +96,14 @@ impl From<WakerError> for CondvarError {
         match e {
             WakerError::Full => Self::WakerFull,
             WakerError::Timeout => Self::Timeout,
-            WakerError::LayoutMismatch => Self::LayoutMismatch,
-            WakerError::IoError(k) => Self::Io(k),
+            WakerError::LayoutMismatch(m) => Self::LayoutMismatch(m),
+            WakerError::IoError(e) => Self::Io(e),
         }
     }
 }
 
 impl From<io::Error> for CondvarError {
-    fn from(e: io::Error) -> Self { Self::Io(e.kind()) }
+    fn from(e: io::Error) -> Self { Self::Io(e) }
 }
 
 /// Generation-counter backing. Owns either an anon mmap (in-process)
@@ -96,7 +117,7 @@ impl From<io::Error> for CondvarError {
 #[allow(dead_code)]
 enum GenBacking {
     Anon(MmapMut),
-    File(std::fs::File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
 }
 
 struct GenAtom {
@@ -134,28 +155,37 @@ impl GenAtom {
                 (base.add(GEN_OFFSET) as *mut AtomicU64).write(AtomicU64::new(0));
                 std::ptr::write_volatile(base as *mut u64, CONDVAR_GEN_MAGIC);
             },
-            |base| unsafe { (base as *const u64).read() == CONDVAR_GEN_MAGIC },
+            |base| unsafe { (base as *const u64).read() },
+            CONDVAR_GEN_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, CondvarError::LayoutMismatch))?;
         let base = mmap.as_mut_ptr();
         let ptr = unsafe { base.add(GEN_OFFSET) as *const AtomicU64 };
-        Ok(Self { backing: GenBacking::File(file, mmap), ptr })
+        Ok(Self { backing: GenBacking::File(crate::region_file::MappedFile::kept(file), mmap), ptr })
     }
 
     fn open_file(path: &Path) -> Result<Self, CondvarError> {
         let file = crate::region_file::open_existing(path)?;
-        let meta = file.metadata()?;
-        if (meta.len() as usize) < GEN_REGION_SIZE {
-            return Err(CondvarError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < GEN_REGION_SIZE as u64 {
+            return Err(CondvarError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                GEN_REGION_SIZE as u64,
+            )));
         }
         let mut mmap = unsafe { MmapOptions::new().len(GEN_REGION_SIZE).map_mut(&file)? };
         let base = mmap.as_mut_ptr();
         let magic = unsafe { (base as *const u64).read() };
         if magic != CONDVAR_GEN_MAGIC {
-            return Err(CondvarError::LayoutMismatch);
+            return Err(CondvarError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                magic,
+                CONDVAR_GEN_MAGIC,
+            )));
         }
         let ptr = unsafe { base.add(GEN_OFFSET) as *const AtomicU64 };
-        Ok(Self { backing: GenBacking::File(file, mmap), ptr })
+        Ok(Self { backing: GenBacking::File(crate::region_file::MappedFile::kept(file), mmap), ptr })
     }
 
     #[inline]
@@ -189,7 +219,9 @@ impl SharedCondvar {
         Ok(Self { waker, gen_atom })
     }
 
-    /// File-backed condvar. Path layout:
+    /// Obtain the file-backed condvar at `base_path`: initialized when its
+    /// files do not yet exist, attached with its live generation when they
+    /// do. Path layout:
     ///   `<base>.waker.bin`  - waker slot array
     ///   `<base>.gen.bin`    - magic + generation counter
     pub fn create(base_path: impl AsRef<Path>) -> Result<Self, CondvarError> {
@@ -404,7 +436,7 @@ mod tests {
         let cv = SharedCondvar::create_anon().expect("create");
         let t0 = Instant::now();
         let err = cv.wait_timeout(|| false, Duration::from_millis(60));
-        assert_eq!(err, Err(CondvarError::Timeout));
+        assert!(matches!(err, Err(CondvarError::Timeout)));
         assert!(t0.elapsed() >= Duration::from_millis(50));
     }
 

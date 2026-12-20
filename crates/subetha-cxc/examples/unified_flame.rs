@@ -15,12 +15,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use subetha_cxc::{
-    HeartbeatTable, OwnerLease, SharedAtomicU64, SharedBitVec, SharedBloomFilter,
-    SharedBroadcastRing, SharedCell, SharedCountMinSketch, SharedFenceClock, SharedHandleTable,
-    SharedHashMap, SharedHistogram, SharedHyperLogLog, SharedLeaderElection, SharedLinkedList,
-    SharedLRUCache, SharedOnceCell, SharedRWLock, SharedRateLimiter, SharedRegion,
-    SharedReservoirSampler, SharedRing, SharedSemaphore, SharedBTreeMap, SharedStringArena,
-    SharedTreiberStack, SharedVec, TaggedOffsetPtr,
+    HeartbeatTable, SharedAtomicU64, SharedBitVec, SharedBloomFilter, SharedBroadcastRing,
+    SharedCell, SharedCountMinSketch, SharedFenceClock, SharedHandleTable, SharedHashMap,
+    SharedHistogram, SharedHyperLogLog, SharedLeaderElection, SharedLinkedList, SharedLRUCache,
+    SharedOnceCell, SharedRateLimiter, SharedRegion, SharedReservoirSampler, SharedRing,
+    SharedBTreeMap, SharedStringArena, SharedTreiberStack, SharedVec, TaggedOffsetPtr,
 };
 use subetha_cxc::adaptive_ring::AdaptiveRing;
 use subetha_cxc::event_state_log::EventStateLog;
@@ -51,7 +50,7 @@ fn run_suite(n: u64) {
     bench_maps(n);
     bench_sketches(n);
     bench_scalars(n);
-    bench_locks(n);
+    bench_pacing(n);
     bench_coordination(n);
     bench_storage(n);
     bench_pointers(n);
@@ -247,36 +246,10 @@ fn bench_scalars(n: u64) {
     });
 }
 
-// ---------------------------------------------------------------- locks
+// ------------------------------------------------------- pacing and time
 
-fn bench_locks(n: u64) {
-    eprintln!("== locks ==");
-
-    section("SharedRWLock read/write", || {
-        // Pure reader-writer lock: the guard is RAII-only (no protected
-        // payload), so the hot path is the lock/unlock cycle itself.
-        let l = SharedRWLock::create(tmp("rwlock")).unwrap();
-        for i in 0..n {
-            {
-                let g = l.read_lock();
-                black_box(&g);
-            }
-            if i % 8 == 0 {
-                let g = l.write_lock();
-                black_box(&g);
-            }
-        }
-    });
-
-    section("SharedSemaphore acquire/release", || {
-        let s = SharedSemaphore::create(tmp("sem"), 1_000_000, 1_000_000).unwrap();
-        for _ in 0..n {
-            if let Ok(p) = s.try_acquire() {
-                black_box(&p);
-                drop(p);
-            }
-        }
-    });
+fn bench_pacing(n: u64) {
+    eprintln!("== pacing and time ==");
 
     section("SharedRateLimiter try_acquire", || {
         let r = SharedRateLimiter::create(tmp("rl"), u32::MAX, u32::MAX).unwrap();
@@ -306,18 +279,6 @@ fn bench_coordination(n: u64) {
         for _ in 0..n {
             h.beat(idx);
             black_box(h.snapshot(idx));
-        }
-    });
-
-    section("OwnerLease read/write/beat", || {
-        let lease: OwnerLease<u64> = OwnerLease::create(tmp("lease"), 0).unwrap();
-        black_box(lease.try_acquire(pid, 3));
-        for i in 0..n {
-            black_box(lease.read_as_owner(pid));
-            black_box(lease.write_as_owner(pid, black_box(i)));
-            if i % 16 == 0 {
-                black_box(lease.beat(pid));
-            }
         }
     });
 
@@ -382,7 +343,7 @@ fn bench_storage(n: u64) {
     });
 
     section("SharedVec push/pop/get", || {
-        let v: SharedVec<u64> = SharedVec::create(tmp("vec"), 4096).unwrap();
+        let v: SharedVec<u64> = SharedVec::create(tmp("vec"), 4096, 1).unwrap();
         for i in 0..n {
             sink(black_box(v.push_back(black_box(i))));
             black_box(v.get(0));

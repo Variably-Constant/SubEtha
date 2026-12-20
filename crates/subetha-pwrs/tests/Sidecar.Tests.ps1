@@ -29,6 +29,8 @@ BeforeAll {
             Adaptive           = New-SubEthaAdaptive
             Arena              = New-SubEthaArena -Path (Join-Path $Dir 'arena') -CapacityBytes 4096
             Atomic             = New-SubEthaAtomic -Path (Join-Path $Dir 'atomic')
+            AtomicBool         = New-SubEthaAtomicBool -Path (Join-Path $Dir 'flag')
+            AtomicU32          = New-SubEthaAtomicU32 -Path (Join-Path $Dir 'atomic32')
             BitVec             = New-SubEthaBitVec -Path (Join-Path $Dir 'bits') -CapacityBits 64
             BlockedBloomFilter = New-SubEthaBlockedBloomFilter -Path (Join-Path $Dir 'blocked') -Bits 1024 -Hashes 3
             BloomFilter        = New-SubEthaBloomFilter -Path (Join-Path $Dir 'bloom') -Bits 1024 -Hashes 3
@@ -43,12 +45,9 @@ BeforeAll {
             Histogram          = New-SubEthaHistogram -Path (Join-Path $Dir 'histogram') -Boundaries @(10, 100)
             HyperLogLog        = New-SubEthaHyperLogLog -Path (Join-Path $Dir 'hll')
             LeaderElection     = New-SubEthaLeaderElection -Path (Join-Path $Dir 'leader')
-            OwnerLease         = New-SubEthaOwnerLease -Path (Join-Path $Dir 'lease') -Value 'v'
-            RWLock             = New-SubEthaRWLock -Path (Join-Path $Dir 'rwlock')
             RateLimiter        = New-SubEthaRateLimiter -Path (Join-Path $Dir 'rate') -Capacity 4 -RefillPerSecond 2
             Reservoir          = New-SubEthaReservoir -Path (Join-Path $Dir 'reservoir') -Capacity 4
             Ring               = New-SubEthaRing -Path (Join-Path $Dir 'ring') -Capacity 8
-            Semaphore          = New-SubEthaSemaphore -Path (Join-Path $Dir 'semaphore') -Initial 1
             TimePointTile      = New-SubEthaTimePointTile -Path (Join-Path $Dir 'tile')
             TopologyMap        = New-SubEthaTopologyMap -Path (Join-Path $Dir 'topology') -Participants 4
             Universal          = New-SubEthaUniversal -Path (Join-Path $Dir 'universal') -Capacity 8
@@ -109,7 +108,7 @@ Describe 'A managed ring' {
         { New-SubEthaCapacityRing -Path (Join-Path $script:dir 'stray-cap') -Capacity 64 -ScanIntervalUs 250 -ErrorAction Stop } |
             Should -Throw '*pass -Managed with it*'
         { New-SubEthaRing -Path (Join-Path $script:dir 'zero') -Capacity 64 -Managed -ScanIntervalUs 0 -ErrorAction Stop } |
-            Should -Throw '*at least one microsecond*'
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*'
     }
 
     It 'needs an interval when it is a capacity or locale ring' {
@@ -126,8 +125,10 @@ Describe 'A managed ring' {
         $null = $ring.RegisterConsumer()
         $sent = $ring.SendMany($producer, [object[]] (@('x') * 64))
         $sent | Should -BeGreaterOrEqual 55 -Because 'the ring is filled past the 85 percent it grows at'
-        Wait-SEUntil { $ring.Capacity() -gt 64 } | Should -BeTrue -Because 'the sidecar never grew a full ring'
-        $ring.SidecarMorphs() | Should -BeGreaterOrEqual 1
+        # The sidecar counts a morph after the ring has grown, so the count
+        # is waited for along with the capacity.
+        Wait-SEUntil { $ring.Capacity() -gt 64 -and $ring.SidecarMorphs() -ge 1 } |
+            Should -BeTrue -Because 'the sidecar never grew a full ring'
         Wait-SEUntil { $ring.SidecarPrewarms() -ge 1 } |
             Should -BeTrue -Because 'a fill ratio held across scans has the sidecar build the next backing early'
         $ring.Dispose()
@@ -153,8 +154,10 @@ Describe 'A managed ring' {
         $ring.Managed | Should -BeTrue
         $ring.Locale() | Should -Be ([SubEtha.Locale]::Anon)
         $ring.RequestLocale('File')
-        Wait-SEUntil { $ring.Locale() -eq [SubEtha.Locale]::File } | Should -BeTrue -Because 'the sidecar never moved the ring'
-        $ring.SidecarMigrations() | Should -BeGreaterOrEqual 1
+        # The sidecar counts a migration after the ring has moved, so the
+        # count is waited for along with the locale.
+        Wait-SEUntil { $ring.Locale() -eq [SubEtha.Locale]::File -and $ring.SidecarMigrations() -ge 1 } |
+            Should -BeTrue -Because 'the sidecar never moved the ring'
         $ring.Dispose()
     }
 

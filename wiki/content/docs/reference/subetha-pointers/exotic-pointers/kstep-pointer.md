@@ -54,8 +54,8 @@ at compile time the stride is a constant.
   rounds up to 16 bytes for the next 8-byte boundary, so
   `KStepPointer<u64>` is twice the size of a bare pointer.
 - **The measured gain is small.** On the bench host the typed path
-  was 3% faster than a stride read at run time (74.7 ns against
-  77.2 ns over 256 loads) and within noise of a compile-time
+  was 1% faster than a stride read at run time (41.6 ns against
+  42.1 ns over 256 loads) and within noise of a compile-time
   constant stride.
 
 ---
@@ -90,12 +90,12 @@ pub struct KStepPointer<T> {
 The address of element `i` is computed as:
 
 ```rust
-addr_i = base + ((i * size_of::<T>()) << k_step)
+addr_i = base + i * (size_of::<T>() << k_step)
 ```
 
-The `<< k_step` is the load-bearing piece: it's a single
-SHL-with-immediate when `k_step` is propagated as a compile-time
-constant.
+The stride is one shift per pointer. The step per element is a
+multiply by it, which the compiler folds to a shift when `k_step` is
+propagated as a compile-time constant.
 
 `StridedIter<'a, T>` is the iterator companion:
 
@@ -167,10 +167,10 @@ alignment.
 |---:|---:|---:|---|
 | 0 | 8 B | 1 B | Tight contiguous Vec / array |
 | 1 | 16 B | 2 B | Every other element |
-| 2 | 32 B | 4 B | Sub-quarter access |
-| 3 | 64 B | 8 B | SIMD lane stride or cache-line for T=u64 |
-| 6 | 512 B | 64 B | Cache-line stride for T=u8 |
-| 12 | 32 KB | 4 KB | Page-aligned stride |
+| 2 | 32 B | 4 B | Every fourth element |
+| 3 | 64 B | 8 B | Every eighth; a cache line for T=u64 |
+| 6 | 512 B | 64 B | Every 64th; a cache line for T=u8 |
+| 12 | 32 KB | 4 KB | Every 4096th; a 4 KiB page for T=u8 |
 
 `KStepPointer::cache_line(base)` picks the smallest `k_step`
 such that the stride is at least 64 bytes (one cache line),
@@ -378,8 +378,8 @@ size.
 6. **Strided mutable access is hand-rolled.** It goes through
    `at(i) as *mut T` and the caller's own unsafe deref.
 
-7. **The measured speed gain is 3-4%.** The bench host ran the
-   typed path 1.03x faster than a stride read at run time, and
+7. **The measured speed gain is 1%.** The bench host ran the
+   typed path 1.01x faster than a stride read at run time, and
    the difference is far less than a multiply per step.
 
 8. **`cache_line` caps `k_step` at 6.** For a zero-sized `T` it
@@ -388,7 +388,7 @@ size.
 
 9. **Bench design (see above).** The runtime-stride contender
    uses a truly-runtime stride (not a compile-foldable constant),
-   against which the typed path is ~1.03x faster (and within
+   against which the typed path is ~1.01x faster (and within
    noise of the compile-const baseline).
 
 10. **`StridedIter` goes forward only.** It does not implement
@@ -452,7 +452,7 @@ borrow.
 <details>
 <summary><b>Pitfall 4: expecting a large speedup</b></summary>
 
-The bench shows a 3-4% win over a truly-runtime stride on one x86
+The bench shows a 1% win over a truly-runtime stride on one x86
 host. If your workload depends on a measurable speedup from typed
 strides, profile on the target architecture first.
 

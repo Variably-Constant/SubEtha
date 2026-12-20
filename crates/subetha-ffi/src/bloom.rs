@@ -14,7 +14,7 @@ use std::path::Path;
 use subetha_cxc::shared_bloom_filter::{BloomError, SharedBloomFilter};
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_BLOOM};
@@ -45,21 +45,25 @@ pub(crate) struct BloomObject {
 }
 
 impl BloomObject {
+    /// The filter as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.filter
+    }
+}
+
+impl BloomObject {
     /// A filter parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 }
 
 fn code_for(e: BloomError) -> i32 {
     match e {
-        BloomError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the filter on disk was built with other dimensions",
-        ),
+        e @ BloomError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
         BloomError::InvalidConfig => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "n_bits and n_hashes must both be above zero")
         }
-        BloomError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
-        BloomError::BitVec(e) => fail(SUBETHA_E_RING_IO, format!("bit vector: {e:?}")),
+        BloomError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
+        BloomError::BitVec(e) => fail(SUBETHA_E_IO, format!("bit vector: {e:?}")),
     }
 }
 
@@ -133,7 +137,7 @@ pub unsafe extern "C" fn subetha_bloom_suggest(
 /// Obtain the filter at `path` with `n_bits` bits and `n_hashes` hash
 /// functions: an empty one is initialized when its files do not exist, an
 /// existing one is attached with its members in place. A filter built
-/// with other dimensions is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// with other dimensions is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -186,7 +190,7 @@ pub unsafe extern "C" fn subetha_bloom_reset(
 }
 
 /// Attach to the filter another process created at `path`; its files must
-/// exist. `SUBETHA_E_RING_IO` names an absent one.
+/// exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

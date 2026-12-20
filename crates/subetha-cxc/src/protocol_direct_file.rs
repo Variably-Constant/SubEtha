@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::shared_atomic::SharedAtomicU64;
+use crate::shared_atomic::{SharedAtomicError, SharedAtomicU64};
 
 /// Fixed slot size matching the most common modern 4K-sector alignment.
 /// All positioned reads/writes are exactly this size.
@@ -52,7 +52,7 @@ pub const DIRECT_FILE_SLOT_SIZE: usize = 4096;
 #[derive(Debug)]
 pub enum DirectFileError {
     Io(std::io::Error),
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     Empty,
     Full,
     PayloadTooLarge,
@@ -62,7 +62,7 @@ impl std::fmt::Display for DirectFileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "io: {e}"),
-            Self::LayoutMismatch => write!(f, "layout mismatch"),
+            Self::LayoutMismatch(m) => write!(f, "a direct-file ring of another shape: {m}"),
             Self::Empty => write!(f, "ring is empty"),
             Self::Full => write!(f, "ring is full"),
             Self::PayloadTooLarge => write!(f, "payload too large"),
@@ -70,10 +70,26 @@ impl std::fmt::Display for DirectFileError {
     }
 }
 
-impl std::error::Error for DirectFileError {}
+impl std::error::Error for DirectFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::Empty | Self::Full | Self::PayloadTooLarge => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for DirectFileError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
+}
+
+impl From<SharedAtomicError> for DirectFileError {
+    fn from(e: SharedAtomicError) -> Self {
+        match e {
+            SharedAtomicError::LayoutMismatch(m) => Self::LayoutMismatch(m),
+            SharedAtomicError::IoError(e) => Self::Io(e),
+        }
+    }
 }
 
 /// A page-aligned heap buffer suitable for unbuffered (O_DIRECT /
@@ -214,41 +230,36 @@ impl DirectFileRing {
         let tail_path = with_suffix(&base, ".directfile.tail.bin");
 
         let expected_size = (capacity * DIRECT_FILE_SLOT_SIZE) as u64;
-        let data_file = match open_unbuffered(&data_path, true) {
-            Ok(f) => {
-                f.set_len(expected_size)?;
-                f
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let f = open_unbuffered(&data_path, false)?;
-                // The size doubles as the ready signal: the creator's
-                // set_len publishes it, so a mid-init file reads short.
-                let deadline = std::time::Instant::now() + crate::mmf_attach::INIT_WAIT;
-                loop {
-                    let len = f.metadata()?.len();
-                    if len == expected_size {
-                        break;
+        let data_file = match open_unbuffered(&data_path, false) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Sized under a staging name and linked into place, so the
+                // data file's name only ever shows its final length.
+                match crate::mmf_attach::publish_with(
+                    &data_path,
+                    |staging| open_unbuffered(staging, true),
+                    |f| f.set_len(expected_size),
+                ) {
+                    Ok((f, ())) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        open_unbuffered(&data_path, false)?
                     }
-                    if len > expected_size {
-                        return Err(DirectFileError::LayoutMismatch);
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "the ring's creator did not finish initializing it",
-                        ).into());
-                    }
-                    std::thread::yield_now();
+                    Err(e) => return Err(e.into()),
                 }
-                f
             }
             Err(e) => return Err(e.into()),
         };
+        let len = data_file.metadata()?.len();
+        if len != expected_size {
+            return Err(DirectFileError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                expected_size,
+            )));
+        }
 
-        let head = Arc::new(SharedAtomicU64::create(&head_path, 0)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
-        let tail = Arc::new(SharedAtomicU64::create(&tail_path, 0)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
+        let head = Arc::new(SharedAtomicU64::create(&head_path, 0)?);
+        let tail = Arc::new(SharedAtomicU64::create(&tail_path, 0)?);
 
         Ok(Self { data_file, head, tail, capacity, base_path: base })
     }
@@ -277,10 +288,8 @@ impl DirectFileRing {
         data_file.set_len(0)?;
         data_file.set_len((capacity * DIRECT_FILE_SLOT_SIZE) as u64)?;
 
-        let head = Arc::new(SharedAtomicU64::reset(&head_path, 0)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
-        let tail = Arc::new(SharedAtomicU64::reset(&tail_path, 0)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
+        let head = Arc::new(SharedAtomicU64::reset(&head_path, 0)?);
+        let tail = Arc::new(SharedAtomicU64::reset(&tail_path, 0)?);
 
         Ok(Self { data_file, head, tail, capacity, base_path: base })
     }
@@ -302,13 +311,15 @@ impl DirectFileRing {
         // capacity record. A merely-large-enough file would let two
         // processes disagree on the slot modulo.
         if actual_size != expected_size {
-            return Err(DirectFileError::LayoutMismatch);
+            return Err(DirectFileError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                actual_size,
+                expected_size,
+            )));
         }
 
-        let head = Arc::new(SharedAtomicU64::open(&head_path)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
-        let tail = Arc::new(SharedAtomicU64::open(&tail_path)
-            .map_err(|e| std::io::Error::other(format!("{e:?}")))?);
+        let head = Arc::new(SharedAtomicU64::open(&head_path)?);
+        let tail = Arc::new(SharedAtomicU64::open(&tail_path)?);
 
         Ok(Self {
             data_file, head, tail,
@@ -534,7 +545,11 @@ mod tests {
         assert_eq!(&out[..payload.len()], payload, "attach lost a queued slot");
         assert!(matches!(
             DirectFileRing::create(&path, 2),
-            Err(DirectFileError::LayoutMismatch),
+            Err(DirectFileError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new(
+                "length",
+                (4 * DIRECT_FILE_SLOT_SIZE) as u64,
+                (2 * DIRECT_FILE_SLOT_SIZE) as u64,
+            ),
         ));
 
         drop(ring);

@@ -15,7 +15,7 @@ use std::time::Duration;
 use subetha_cxc::shared_rate_limiter::{RateLimiterError, SharedRateLimiter};
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_TIMEOUT, SUBETHA_E_WOULD_BLOCK, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_RATE_LIMITER};
@@ -43,6 +43,13 @@ pub(crate) struct RateLimiterObject {
 }
 
 impl RateLimiterObject {
+    /// The limiter as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.limiter
+    }
+}
+
+impl RateLimiterObject {
     /// A waiting acquire spins on its own thread rather than parking, so
     /// a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
@@ -59,11 +66,8 @@ fn code_for(e: RateLimiterError) -> i32 {
             SUBETHA_E_INVALID_ARGUMENT,
             "capacity and refill_rate_per_sec must both be above zero",
         ),
-        RateLimiterError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the limiter on disk was built with another capacity or rate",
-        ),
-        RateLimiterError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        e @ RateLimiterError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
+        RateLimiterError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -105,7 +109,7 @@ unsafe fn read_arguments<'a>(
 /// at `refill_rate_per_sec`: a full bucket is initialized when the file
 /// does not exist, an existing one is attached with its live token count
 /// in place. A limiter built with another capacity or rate is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -133,7 +137,7 @@ pub unsafe extern "C" fn subetha_rate_limiter_create(
 }
 
 /// Attach to the limiter another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent one.
+/// exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

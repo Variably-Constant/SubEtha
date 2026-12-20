@@ -72,17 +72,33 @@ impl From<std::io::Error> for BroadcastCapacityMorphError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
 }
 
+/// A named region's refusal as the morph reports it: one of another
+/// length is the broadcast ring's layout mismatch, anything else I/O.
+fn region_error(e: std::io::Error) -> BroadcastCapacityMorphError {
+    crate::mmf_attach::attach_error(e, |m| {
+        BroadcastCapacityMorphError::Broadcast(BroadcastError::LayoutMismatch(m))
+    })
+}
+
 impl std::fmt::Display for BroadcastCapacityMorphError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidCapacity => write!(f, "capacity must be pow2 >= 2"),
-            Self::Broadcast(e) => write!(f, "broadcast ring error during morph: {e:?}"),
+            Self::Broadcast(e) => write!(f, "broadcast ring error during morph: {e}"),
             Self::Io(e) => write!(f, "io error during morph: {e}"),
         }
     }
 }
 
-impl std::error::Error for BroadcastCapacityMorphError {}
+impl std::error::Error for BroadcastCapacityMorphError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidCapacity => None,
+            Self::Broadcast(e) => Some(e),
+            Self::Io(e) => Some(e),
+        }
+    }
+}
 
 /// Runtime-resizable broadcast ring. See module-level docs for
 /// the morph protocol. Hot-path `try_push` / `try_recv` perform
@@ -107,8 +123,15 @@ pub struct CapacityBroadcastRing {
     morph_seq: AtomicU64,
     /// Consumer indices handed out so far; the next registrant's index.
     /// A settle claims every index below it on the backing it settles.
-    /// Grow-only by design.
+    /// Grow-only by design; reads past the table's end while a registrant
+    /// that found none left gives its add back.
     n_consumers: AtomicU64,
+    /// Set by the registrant that finds no index left, and never cleared,
+    /// since consumers never unregister: a registrant that reads it set is
+    /// refused without touching `n_consumers`.
+    consumers_full: AtomicBool,
+    /// `n_consumers`' bump limit, the table's end.
+    consumer_limit: crate::bump::Limit,
     /// One-slot warm cache: a fully constructed backing at a
     /// predicted capacity, built off the morph's critical path by
     /// [`prewarm`](Self::prewarm). Same design as
@@ -167,6 +190,8 @@ impl CapacityBroadcastRing {
             backing_source,
             morph_seq: AtomicU64::new(morph_seq),
             n_consumers: AtomicU64::new(0),
+            consumers_full: AtomicBool::new(false),
+            consumer_limit: crate::bump::Limit::new(MAX_CONSUMERS as u64),
             warm: WarmSlot::new(),
             warm_hits: AtomicU64::new(0),
         }
@@ -211,7 +236,8 @@ impl CapacityBroadcastRing {
         let total = crate::shared_broadcast_ring::broadcast_file_size(initial_capacity);
         let shm = crate::shm_file::ShmFile::create_named_secured(
             &name, total, crate::shm_file::ShmNamespace::Session, None,
-        )?;
+        )
+        .map_err(region_error)?;
         let ring = SharedBroadcastRing::create_from_shm(shm, initial_capacity)?;
         Ok(Self::around(
             ring,
@@ -238,13 +264,16 @@ impl CapacityBroadcastRing {
     /// active from its first item. It has no slot on the backings
     /// already stale, and the stale walk passes over them.
     pub fn register_consumer(&self) -> Result<usize, BroadcastError> {
-        let idx = self.n_consumers.fetch_add(1, Ordering::SeqCst) as usize;
-        if idx >= MAX_CONSUMERS {
-            // Every index below the table's end is held and none is
-            // given back, so no later registrant can take one.
-            self.n_consumers.fetch_sub(1, Ordering::SeqCst);
+        // Every index below the table's end is held and none is given back,
+        // so once the flag is set no later registrant can take one.
+        if self.consumers_full.load(Ordering::Relaxed) {
             return Err(BroadcastError::NoConsumerSlot);
         }
+        let Some(idx) = crate::bump::take64(&self.n_consumers, &self.consumer_limit) else {
+            self.consumers_full.store(true, Ordering::Relaxed);
+            return Err(BroadcastError::NoConsumerSlot);
+        };
+        let idx = idx as usize;
         // Pairs with the fence in `settle`: a state published after the
         // one loaded here is settled with this index in its count.
         fence(Ordering::SeqCst);
@@ -298,9 +327,9 @@ impl CapacityBroadcastRing {
         // see CapacityAdaptiveRing::try_recv for the full rationale.
         // For broadcast specifically: SharedBroadcastRing.try_recv
         // returns `Err(Empty)` when this consumer's seq >= producer
-        // seq, but a producer mid-write under the SeqLock is also
-        // observable to the consumer as `Empty` until the version
-        // commits. `is_fully_drained()` checks whether every active
+        // seq, so a message the producer is still writing reads as
+        // `Empty` until `producer_seq` advances past it.
+        // `is_fully_drained()` checks whether every active
         // consumer's seq has caught up to producer_seq - the
         // "no mid-claim" condition - so spin until either we get
         // an item or the stale ring is fully drained for this
@@ -420,7 +449,8 @@ impl CapacityBroadcastRing {
                 let total = crate::shared_broadcast_ring::broadcast_file_size(capacity);
                 let shm = crate::shm_file::ShmFile::create_named_secured(
                     &name, total, crate::shm_file::ShmNamespace::Session, None,
-                )?;
+                )
+                .map_err(region_error)?;
                 SharedBroadcastRing::create_from_shm(shm, capacity)?
             }
         };
@@ -643,5 +673,62 @@ mod tests {
             panic!("the consumer the morph overtook missed the item pushed after it: {e:?}");
         }
         assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), 7);
+    }
+
+    /// The registration the count refuses sets the flag, and a registration
+    /// after it is refused from the flag, adding nothing to the count.
+    #[test]
+    fn a_full_ring_refuses_from_its_flag() {
+        let ring = CapacityBroadcastRing::create_anon(4).unwrap();
+        for want in 0..MAX_CONSUMERS {
+            assert!(!ring.consumers_full.load(Ordering::Relaxed), "the flag is set with index {want} free");
+            assert_eq!(ring.register_consumer().expect("a free consumer slot"), want);
+        }
+        assert!(!ring.consumers_full.load(Ordering::Relaxed), "taking the last index leaves the flag clear");
+        assert!(matches!(ring.register_consumer(), Err(BroadcastError::NoConsumerSlot)));
+        assert!(ring.consumers_full.load(Ordering::Relaxed), "the refused registration set the flag");
+        assert_eq!(ring.n_consumers.load(Ordering::Relaxed), MAX_CONSUMERS as u64, "the refused take gave its add back");
+        assert!(matches!(ring.register_consumer(), Err(BroadcastError::NoConsumerSlot)));
+        assert_eq!(ring.n_consumers.load(Ordering::Relaxed), MAX_CONSUMERS as u64, "a refusal from the flag adds nothing");
+    }
+
+    /// A registrant that finds every index handed out before the flag is
+    /// set gives its add back and sets the flag.
+    #[test]
+    fn a_registrant_past_the_end_gives_its_add_back_and_sets_the_flag() {
+        let ring = CapacityBroadcastRing::create_anon(4).unwrap();
+        ring.n_consumers.store(MAX_CONSUMERS as u64, Ordering::Relaxed);
+        assert!(matches!(ring.register_consumer(), Err(BroadcastError::NoConsumerSlot)));
+        assert!(ring.consumers_full.load(Ordering::Relaxed));
+        assert_eq!(ring.n_consumers.load(Ordering::Relaxed), MAX_CONSUMERS as u64);
+    }
+
+    /// Registrants racing past the table's end are handed every index
+    /// once, and leave the flag set and the count at the table's end.
+    #[test]
+    fn racing_registrations_hand_out_every_index_once_and_leave_the_flag() {
+        let ring = Arc::new(CapacityBroadcastRing::create_anon(4).unwrap());
+        let registrants: Vec<_> = (0..4)
+            .map(|_| {
+                let ring = Arc::clone(&ring);
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    for _ in 0..MAX_CONSUMERS {
+                        match ring.register_consumer() {
+                            Ok(idx) => got.push(idx),
+                            Err(BroadcastError::NoConsumerSlot) => {}
+                            Err(e) => panic!("a registration failed other than full: {e:?}"),
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        let mut handed: Vec<usize> =
+            registrants.into_iter().flat_map(|r| r.join().expect("a registrant thread")).collect();
+        handed.sort_unstable();
+        assert_eq!(handed, (0..MAX_CONSUMERS).collect::<Vec<_>>(), "every index is handed out once");
+        assert!(ring.consumers_full.load(Ordering::Relaxed));
+        assert_eq!(ring.n_consumers.load(Ordering::Relaxed), MAX_CONSUMERS as u64);
     }
 }

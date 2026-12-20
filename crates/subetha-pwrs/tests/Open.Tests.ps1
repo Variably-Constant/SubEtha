@@ -11,6 +11,32 @@ AfterAll {
     Remove-SubEthaScratch $script:dir
 }
 
+Describe 'A refused open names its path' {
+    It 'names the path of a file that is not there' {
+        $p = Join-Path $script:dir 'absent'
+        { Open-SubEthaVec -Path $p -Capacity 4 -ElementSize 2 -Writers 2 -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*$p*"
+    }
+
+    It 'names the path, the field and both values of a file of another shape' {
+        $p = Join-Path $script:dir 'shape'
+        $a = New-SubEthaVec -Path $p -Capacity 8 -ElementSize 2 -Writers 2
+        { Open-SubEthaVec -Path $p -Capacity 4 -ElementSize 2 -Writers 2 -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*$p*the file's capacity is 8 where 4 was asked for*"
+        $a.Dispose()
+    }
+
+    It 'names the field and both values of a pub/sub ring of another capacity' {
+        $p = Join-Path $script:dir 'pubsub-shape'
+        $a = New-SubEthaPubSub -Path $p -Capacity 8
+        { Open-SubEthaPubSub -Path $p -Capacity 4 -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*$p*the file's capacity is 8 where 4 was asked for*"
+        { Open-SubEthaPubSub -Path $p -Capacity 16 -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*$p*the file is * bytes where * were asked for*"
+        $a.Dispose()
+    }
+}
+
 Describe 'Open- on the primitives' {
     It 'Open-SubEthaRegion' {
         $p = Join-Path $script:dir 'region'
@@ -26,9 +52,9 @@ Describe 'Open- on the primitives' {
 
     It 'Open-SubEthaVec' {
         $p = Join-Path $script:dir 'vec'
-        $a = New-SubEthaVec -Path $p -Capacity 4 -ElementSize 2
+        $a = New-SubEthaVec -Path $p -Capacity 4 -ElementSize 2 -Writers 2
         $null = $a.Push('ab')
-        $b = Open-SubEthaVec -Path $p -Capacity 4 -ElementSize 2
+        $b = Open-SubEthaVec -Path $p -Capacity 4 -ElementSize 2 -Writers 2
         $b.GetType().FullName | Should -Be 'SubEtha.Vec'
         $b.Count() | Should -Be 1
         Get-SEText $b.Get(0) | Should -Be 'ab'
@@ -279,18 +305,6 @@ Describe 'Open- on the coordination structures' {
     }
 }
 
-Describe 'Open- on the locks' {
-    It 'keeps the type names' {
-        $lock = New-SubEthaRWLock -Path (Join-Path $script:dir 'rw')
-        $lock.GetType().FullName | Should -Be 'SubEtha.RWLock'
-        $sem = New-SubEthaSemaphore -Path (Join-Path $script:dir 'sem') -Initial 1
-        $sem.GetType().FullName | Should -Be 'SubEtha.Semaphore'
-        $lease = New-SubEthaOwnerLease -Path (Join-Path $script:dir 'lease')
-        $lease.GetType().FullName | Should -Be 'SubEtha.OwnerLease'
-        $lease.Dispose(); $sem.Dispose(); $lock.Dispose()
-    }
-}
-
 Describe 'Open- on the sketches' {
     It 'Open-SubEthaBloomFilter and Open-SubEthaBlockedBloomFilter' {
         $p = Join-Path $script:dir 'bloom'
@@ -464,6 +478,25 @@ Describe 'Open- on the versioned structures' {
         $claim.Release()
         $b = Open-SubEthaLanedMap -Directory $p -Lanes 2
         $b.Get(7) | Should -Be 70
+        $b.Dispose(); $a.Dispose()
+    }
+
+    It 'Open-SubEthaVersionedIndex' {
+        $p = Join-Path $script:dir 'vindex'
+        $e = Join-Path $script:dir 'vindex-epochs'
+        $a = New-SubEthaVersionedIndex -Path $p -EpochsPath $e -ChunkBits 6
+        $a.GetType().FullName | Should -Be 'SubEtha.VersionedIndex'
+        $pin = $a.Pin(); $ticket = $a.Begin()
+        $a.Write(7, 70, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        $b = Open-SubEthaVersionedIndex -Path $p -EpochsPath $e
+        $pin = $b.Pin()
+        $b.GetAt(7, $pin, $null) | Should -Be 70
+        $pin.Release()
+        { Open-SubEthaVersionedIndex -Path $p -EpochsPath $e -MaxPins 8 -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*$e*"
+        { Open-SubEthaVersionedIndex -Path (Join-Path $script:dir 'vindex-absent') -EpochsPath $e -ErrorAction Stop } |
+            Should -Throw -ExpectedMessage "*vindex-absent*"
         $b.Dispose(); $a.Dispose()
     }
 

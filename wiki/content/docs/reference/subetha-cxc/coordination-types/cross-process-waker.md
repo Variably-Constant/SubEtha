@@ -78,8 +78,12 @@ sleeps on the event `park_event` names instead.
 - `PARKED` (2): consumer has published target + is waiting on
   the platform syscall.
 - `WOKEN` (3): producer or another waker fired; the consumer's
-  `wait` returns and stores `FREE` on its way out, as `release` does
-  for a parker that decides not to wait.
+  `wait` returns. On its way out a waiter clears the slot's
+  `parked_mask` bit and only then stores `FREE`, as `release` does
+  for a parker that decides not to wait, so a parker that takes the
+  freed slot keeps the bit it sets. A wait that reaches its deadline
+  first takes the slot back from `PARKED`; when a wake's CAS got
+  there first, the wait returns `Ok` rather than a timeout.
 
 ## Protocol
 
@@ -97,18 +101,24 @@ sleeps on the event `park_event` names instead.
      crosses process boundaries.
    - FreeBSD: `_umtx_op(UMTX_OP_WAIT_UINT)`, non-private;
      crosses process boundaries.
-   - Windows, anon-backed: `WaitOnAddress(state, &PARKED,
-     sizeof(u32), timeout_ms)`; intra-process only per Microsoft
-     docs.
-   - Windows, file/shm-backed: store the id of the slot's park
-     event in `slot.park_event` and re-check `state` (both SeqCst),
-     then sleep in `WaitForSingleObject` on the event, re-checking
+   - Windows, anon-backed and untimed: `WaitOnAddress(state, &PARKED,
+     sizeof(u32), INFINITE)`; intra-process only per Microsoft docs.
+   - Windows, file/shm-backed, or anon-backed and timed: store the
+     id of the slot's park event in `slot.park_event` and re-check
+     `state` (both SeqCst), then sleep on the event, re-checking
      `state` at least every 20 ms; store 0 on the way out. The
-     event is a named auto-reset event the waker instance creates
-     per slot on first use: `Local\subetha_park_<id>` beside a
-     file, the region's namespace and SDDL beside a shm region. If
-     it cannot be created, the wait stays on the monitor tier and
-     says so once on stderr.
+     event is an auto-reset event the waker instance creates per
+     slot on first use: `Local\subetha_park_<id>` beside a file, the
+     region's namespace and SDDL beside a shm region, unnamed on an
+     anonymous waker. A timed sleep runs beside the thread's
+     high-resolution waitable timer, so it ends at its timeout
+     rather than at the system timer's next tick, or at the timer's
+     floor, whichever is later: on a Windows 11 test host about
+     0.52 ms at the median and 1 ms at the 99th percentile for
+     timeouts from 5 us to 200 us. Before Windows 10 1803 the timer
+     is refused and a wait keeps the tick, which it reports once on
+     stderr. If an event cannot be created, the wait stays on the
+     monitor tier and says so once on stderr.
    - macOS 14.4+: `os_sync_wait_on_address` (the public futex),
      with `OS_SYNC_WAIT_ON_ADDRESS_SHARED` selected for file /
      shm backings so the wake crosses process boundaries.
@@ -143,9 +153,17 @@ p50 **120 ns** - and the tier's p99 (410 ns raw) is tighter than
 a PAUSE spin's (1,624 ns). Hypervisors may hide the CPUID bits
 from guests (the FreeBSD VM does), in which case the tier
 reports unavailable and the ladder skips straight to the kernel
-park. The `UMONITOR`/`UMWAIT` path has not run on a processor
-with WAITPKG: Intel SDE's Sapphire Rapids model selects it, and
-SDE does not execute `UMONITOR`.
+park. The `UMONITOR`/`UMWAIT` path has run on an emulated
+processor only: a Linux guest of Bochs 3.1, built with SMP and set
+to a Sapphire Rapids model whose CPUID reports WAITPKG, passed 98 of
+98 tests of the wait path (the waker's, the monitor wait's, wait
+calibration's and the blocking structures') with the tier on, and 98
+of 98 with `SUBETHA_NO_MONITOR_WAIT=1`. Bochs ends a wait on another
+CPU's store, keeps its deadline in emulated time and applies the
+operating system's time limit, but never reports a wait that limit
+ended (CF=1), and does not model a host where `UMWAIT` never sleeps
+(`IGN_UMONITOR`). No Windows host with WAITPKG has run the path;
+there it follows Intel's documentation.
 
 ### Wake (producer side)
 
@@ -232,7 +250,7 @@ impl CrossProcessWaker {
 instrumentation. `WakerError` has four variants: `Full` (every slot in use -
 fall back to spinning), `Timeout` (a `wait` deadline elapsed with no wake),
 `LayoutMismatch` (an `open` / `open_from_shm` whose magic or capacity
-disagrees), and `IoError(std::io::ErrorKind)`, which is also what `wait`
+disagrees), and `IoError(std::io::Error)`, which is also what `wait`
 returns when a Windows kernel park's `WaitForSingleObject` fails; it
 implements `Display` + `std::error::Error`.
 

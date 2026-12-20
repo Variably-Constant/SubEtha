@@ -105,7 +105,7 @@ un-freezing.
 SubEtha picks both axes.
 
 **Topology, un-frozen.** `subetha-cxc`'s
-`SharedRing` / `SharedHashMap` / `SharedRWLock` / and the rest
+`SharedRing`, `SharedHashMap`, `SharedBTreeMap` and the rest
 lift the primitive's state into a memory-mapped file. The same
 byte layout serves cross-thread (two threads in one process map
 the same file), cross-process (two processes open the same file
@@ -116,48 +116,48 @@ layout, three deployment modes, no recompile in between. See
 [the MMF substrate explanation](mmf-substrate.md) for why one
 layout is enough.
 
-**Workload, un-frozen.** `subetha-cxc`'s `AdaptiveIpc<T>` and the
-`AutoIpc` builder carry a strategy tag in the handshake header.
-The sidecar watches op-stream samples and swaps the tag when the
-workload shape shifts: `SharedRing` to `SharedDequeKhl` when a
-work-stealing pattern emerges, SPSC to MPMC when a second
-producer thread appears, single-mailbox to `SharedDequeUrd` when
-per-thief mailboxes match the consumer set. The migration is
-non-blocking. Readers in flight on the old strategy continue to
-completion; the next readers come in on the new strategy. The
-`migration` module in `subetha-core` ships the `MigrationGuard`
-RAII protocol that brackets the swap.
+**Workload, un-frozen.** `subetha-cxc`'s `AdaptiveIpc<T>`, which
+the `AutoIpc` builder makes, maps two backings when it is built:
+an `AdaptiveRing` and a `SharedDeque` of pass slots. A 32-bit
+control word, in a small mapping of its own so every process sees
+it, says which backing is active. A payload of up to 16 bytes also
+gets a KHL deque beside them: a `send_batch` of two or more items goes
+there whichever backing is active, and `recv` drains it along with the
+other two. Its sidecar, `AdaptiveIpcSidecar`,
+calls `maybe_promote` on a timer, and when the profile counters
+call for the other backing, the promotion moves the control word
+with one Release store and steps a pin generation, so a handle
+pinned to the old backing can tell that it moved. While the ring
+is the active backing, the ring itself morphs between its SPSC,
+MPSC, MPMC and Vyukov shapes as producers and consumers come and
+go, driven by the ring's own sidecar.
 
-The two un-freezings share the same substrate (`subetha-core`)
-and the same control plane (`subetha-sidecar`). So a primitive
-that wants both - say, an `AdaptiveIpc<u64>` whose underlying
-variant switches based on observed traffic shape - gets both
-axes from the same handshake / observation / policy machinery.
+The two un-freezings sit on the same mapped substrate, so an
+`AdaptiveIpc<u64>` gets both: its bytes live in files any process
+can open, and the backing behind them follows the traffic.
 
 ## What the freeze still buys you
 
 SubEtha does not abolish the freeze. It moves the freeze to
 finer granularity.
 
-On the hot path, the strategy tag is one Relaxed load and a
-branch. Roughly 300 picoseconds on Zen+. The branch target is
-the concrete strategy implementation; for `T = u64` the
-`TypeId`-monomorphized branch in `AdaptiveIpc::send` resolves
-the specialization at codegen time, so LTO inlines the body
-directly at the call site and the indirect-dispatch cost goes
-to zero. Only the inline
-tag-check branch remains.
+On the hot path, choosing the backing is one Acquire load of the
+control word and a branch. On x86 the load is a plain `MOV`, and
+the branch predicts the common case, no migration. For `T = u64`
+a `TypeId` check in `AdaptiveIpc::send` is decided when the code
+is compiled, so the backing's body inlines at the call site and
+only the check of the control word remains. The
+`concurrent_methods` bench measured a send within noise of a
+direct `SharedRing::try_push` on a Zen+ R7 2700.
 
-The handshake bracket - `enter_op` plus `exit_op` plus an
-optional observation push - fires only on flagged ops. Those
-ops are the ones the sidecar wants to know about: lock attempts
-that parked, CAS attempts that lost, snapshot reads that retried.
-A `Mutex::lock` on the uncontended path pays only the bracket
-load + branch; the observation push is gated on the slow-path
-flag, so uncontended ops do not push anything.
+What a policy learns about a structure comes from the
+observation ring: primitives record their operations with
+`ring_sidecar.push_op`. `subetha-core`'s handshake header, with
+its `enter_op`/`exit_op` bracket and the `MigrationGuard` in its
+`migration` module, is a building block that no shipped primitive
+calls.
 
-So the median program pays roughly the same as the frozen
-equivalent. The tail program pays a small bracket cost on the ops
-the sidecar needs to see, and in exchange gets to migrate
-strategies under live traffic. The exchange is now per-op, not
-per-program. That is the part the freeze locked away.
+So a program pays about what the frozen equivalent pays, and in
+exchange its backing can change under live traffic. The choice is
+made per call, not once per program; that is the part the freeze
+locked away.

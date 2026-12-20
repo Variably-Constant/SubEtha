@@ -15,7 +15,7 @@ use subetha_cxc::mmf_dispatcher::{MmfFamily, MmfWorkloadShape};
 use subetha_cxc::qos_policy::{Durability as SubethaDurability, History, Ordering as SubethaOrderingNeed, QosPolicy as SubethaQosPolicy, Reliability as SubethaReliability};
 use subetha_cxc::shared_hash_map::InsertOutcome;
 
-use crate::common::{arg_err, assert_send, bytes, full_path, op_err, seconds, size, SlotValue, SLOT_VALUE_BYTES};
+use crate::common::{arg_err, assert_send, bytes, finite_not_negative, full_path, op_err, optional_duration, size, timeout_seconds, ItemBytes, SlotValue, SLOT_VALUE_BYTES};
 use crate::rings::Locale;
 
 assert_send!(Channel, AdaptiveQueue, WorkQueue, KvMap, QosPolicy, QosSnapshot);
@@ -160,14 +160,6 @@ fn api_err(doing: &str, e: ApiError) -> PsError {
     }
 }
 
-/// Seconds as a duration, or nothing to wait as long as it takes.
-fn optional_duration(timeout: Option<f64>) -> PsResult<Option<Duration>> {
-    match timeout {
-        None => Ok(None),
-        Some(t) => Ok(Some(seconds(t)?)),
-    }
-}
-
 /// The front door: a queue between processes that can be waited on.
 ///
 /// This is the shape to reach for when what is wanted is simply to send
@@ -191,7 +183,7 @@ pub struct Channel {
 impl Channel {
     /// Sends one item. False means the channel is full.
     pub fn send(&self, item: PsObject) -> PsResult<bool> {
-        let held = SlotValue::from_bytes(&bytes(&item)?)?;
+        let held = SlotValue::from_item(&bytes(&item)?)?;
         match self.inner.send(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
@@ -204,7 +196,7 @@ impl Channel {
     pub fn send_many(&self, items: Vec<PsObject>) -> PsResult<u64> {
         let mut sent = 0;
         for item in &items {
-            let held = SlotValue::from_bytes(&bytes(item)?)?;
+            let held = SlotValue::from_item(&bytes(item)?)?;
             match self.inner.send(&held) {
                 Ok(()) => sent += 1,
                 Err(e) if is_full(&e) => break,
@@ -218,7 +210,7 @@ impl Channel {
     /// have passed; absent waits as long as it takes. False on a
     /// timeout.
     pub fn send_for(&self, item: PsObject, timeout: Option<f64>) -> PsResult<bool> {
-        let held = SlotValue::from_bytes(&bytes(&item)?)?;
+        let held = SlotValue::from_item(&bytes(&item)?)?;
         match self.inner.send_blocking(&held, optional_duration(timeout)?) {
             Ok(()) => Ok(true),
             Err(e) if is_timeout(&e) => Ok(false),
@@ -260,9 +252,21 @@ impl Channel {
     }
 }
 
-/// Obtains the channel at Path with Capacity items in flight (1024 when
-/// absent, rounded up to a power of two), creating it for Senders and
-/// Readers when the file does not exist.
+/// The capacity a channel's or an adaptive queue's Capacity makes: at
+/// least 2 and a power of two, rounded up as the C ABI and Python round
+/// it, so a queue made with one number is attached to with the same number
+/// anywhere.
+fn in_flight(capacity: u64) -> PsResult<usize> {
+    size(capacity, "the capacity")?
+        .max(2)
+        .checked_next_power_of_two()
+        .ok_or_else(|| arg_err(format!("a capacity of {capacity} rounds past what this platform addresses")))
+}
+
+/// Makes the channel at Path for Senders and Readers with Capacity items
+/// in flight (1024 when absent, rounded up to a power of two). The file is
+/// made afresh, so the items of a channel already there are lost;
+/// Open-SubEthaChannel joins a channel another process made.
 ///
 /// # Examples
 ///
@@ -277,10 +281,10 @@ pub struct NewSubEthaChannel {
     #[param]
     pub capacity: Option<u64>,
     /// How many senders are expected at once; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub senders: Option<u64>,
     /// How many readers are expected at once; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub readers: Option<u64>,
 }
 
@@ -289,17 +293,15 @@ impl Cmdlet for NewSubEthaChannel {
         let path = full_path(ps, &self.path)?;
         let senders = size(self.senders.unwrap_or(1), "the sender count")?;
         let readers = size(self.readers.unwrap_or(1), "the reader count")?;
-        if senders < 1 || readers < 1 {
-            return Err(arg_err("a channel needs at least one sender and one reader"));
-        }
         let shape = MmfWorkloadShape::StreamingMpmc { n_producers: senders, n_consumers: readers };
-        let inner = SubethaChannel::create(&path, shape, size(self.capacity.unwrap_or(1024), "the capacity")?).map_err(|e| api_err("opening the channel", e))?;
+        let inner = SubethaChannel::create(&path, shape, in_flight(self.capacity.unwrap_or(1024))?).map_err(|e| api_err(&format!("cannot obtain the channel at {path}"), e))?;
         ps.write(Channel { path, max_item_size: SLOT_VALUE_BYTES as u64, inner })
     }
 }
 
-/// Attaches to the channel at Path, which must exist with the Capacity
-/// it was created with.
+/// Attaches to the channel at Path, which must exist, asking for the
+/// Capacity it was made with; the rounding is New-SubEthaChannel's, so the
+/// same number reaches the same file.
 ///
 /// # Examples
 ///
@@ -318,7 +320,7 @@ pub struct OpenSubEthaChannel {
 impl Cmdlet for OpenSubEthaChannel {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
-        let inner = SubethaChannel::open(&path, size(self.capacity.unwrap_or(1024), "the capacity")?).map_err(|e| api_err("attaching to the channel", e))?;
+        let inner = SubethaChannel::open(&path, in_flight(self.capacity.unwrap_or(1024))?).map_err(|e| api_err(&format!("cannot obtain the channel at {path}"), e))?;
         ps.write(Channel { path, max_item_size: SLOT_VALUE_BYTES as u64, inner })
     }
 }
@@ -357,7 +359,7 @@ pub struct AdaptiveQueue {
 impl AdaptiveQueue {
     /// Sends one item. False means the queue is full.
     pub fn send(&self, item: PsObject) -> PsResult<bool> {
-        let held = SlotValue::from_bytes(&bytes(&item)?)?;
+        let held = SlotValue::from_item(&bytes(&item)?)?;
         match self.inner.send(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
@@ -365,20 +367,17 @@ impl AdaptiveQueue {
         }
     }
 
-    /// Sends a run of items as one batch, which is also what tells the
-    /// queue the traffic comes in batches and may be worth a different
-    /// shape. Returns how many went: all of them, or none when the
-    /// queue was full.
+    /// Sends a run of items as one batch without waiting, and returns how
+    /// many went: it stops at the first item a full queue refuses. The run
+    /// is also what tells the queue its traffic comes in batches and may be
+    /// worth a different shape.
     pub fn send_many(&self, items: Vec<PsObject>) -> PsResult<u64> {
         let mut held = Vec::with_capacity(items.len());
         for item in &items {
-            held.push(SlotValue::from_bytes(&bytes(item)?)?);
+            held.push(SlotValue::from_item(&bytes(item)?)?);
         }
-        match self.inner.send_batch(&held) {
-            Ok(()) => Ok(held.len() as u64),
-            Err(e) if is_full(&e) => Ok(0),
-            Err(e) => Err(api_err("sending", e)),
-        }
+        let landed = self.inner.try_send_batch(&held).map_err(|e| api_err("sending", e))?;
+        Ok(landed as u64)
     }
 
     /// The next item, or `$null` when there is nothing there.
@@ -408,7 +407,7 @@ impl AdaptiveQueue {
     /// have passed; absent waits as long as it takes. False on a
     /// timeout.
     pub fn send_for(&self, item: PsObject, timeout: Option<f64>) -> PsResult<bool> {
-        let held = SlotValue::from_bytes(&bytes(&item)?)?;
+        let held = SlotValue::from_item(&bytes(&item)?)?;
         match self.inner.send_blocking(&held, optional_duration(timeout)?) {
             Ok(()) => Ok(true),
             Err(e) if is_timeout(&e) => Ok(false),
@@ -473,8 +472,8 @@ impl AdaptiveQueue {
 }
 
 /// Creates the adaptive queue at Path with Capacity items in flight
-/// (1024 when absent), starting as a ring for Senders and Readers and
-/// changing shape as the traffic says.
+/// (1024 when absent, rounded up to a power of two), starting as a ring
+/// for Senders and Readers and changing shape as the traffic says.
 ///
 /// # Examples
 ///
@@ -485,14 +484,15 @@ pub struct NewSubEthaAdaptiveQueue {
     /// The file the queue lives in.
     #[param(mandatory, position = 0)]
     pub path: String,
-    /// How many items may be in flight; 1024 when absent.
+    /// How many items may be in flight, rounded up to a power of two of at
+    /// least 2; 1024 when absent.
     #[param]
     pub capacity: Option<u64>,
     /// How many senders it starts with; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub senders: Option<u64>,
     /// How many readers it starts with; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub readers: Option<u64>,
     /// Whose order a reader needs, a setting the caller makes and never
     /// inferred from the traffic; each sender's own when absent.
@@ -500,7 +500,7 @@ pub struct NewSubEthaAdaptiveQueue {
     pub ordering: Option<OrderingNeed>,
     /// Cross-sender inversions per second past which the queue may
     /// turn global ordering on by itself; absent means it never does.
-    #[param]
+    #[param(validate_with = finite_not_negative)]
     pub auto_order: Option<f64>,
 }
 
@@ -509,24 +509,16 @@ impl Cmdlet for NewSubEthaAdaptiveQueue {
         let path = full_path(ps, &self.path)?;
         let senders = size(self.senders.unwrap_or(1), "the sender count")?;
         let readers = size(self.readers.unwrap_or(1), "the reader count")?;
-        if senders < 1 || readers < 1 {
-            return Err(arg_err("a queue needs at least one sender and one reader"));
-        }
-        if let Some(rate) = self.auto_order
-            && (!rate.is_finite() || rate < 0.0)
-        {
-            return Err(arg_err("AutoOrder is a number of inversions a second that is not negative"));
-        }
         let shape = MmfWorkloadShape::StreamingMpmc { n_producers: senders, n_consumers: readers };
         let inner = SubethaAdaptiveIpc::create_with_ordering(
             &path,
             shape,
-            size(self.capacity.unwrap_or(1024), "the capacity")?,
+            in_flight(self.capacity.unwrap_or(1024))?,
             readers,
             self.ordering.unwrap_or_default().rust(),
             self.auto_order,
         )
-        .map_err(|e| api_err("opening the queue", e))?;
+        .map_err(|e| api_err(&format!("cannot obtain the queue at {path}"), e))?;
         ps.write(AdaptiveQueue { path, max_item_size: SLOT_VALUE_BYTES as u64, inner })
     }
 }
@@ -557,7 +549,7 @@ pub struct WorkQueue {
 impl WorkQueue {
     /// Adds work at the owner's end. False means the queue is full.
     pub fn push(&self, item: PsObject) -> PsResult<bool> {
-        let held = SlotValue::from_bytes(&bytes(&item)?)?;
+        let held = SlotValue::from_item(&bytes(&item)?)?;
         match self.inner.push(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
@@ -569,7 +561,7 @@ impl WorkQueue {
     pub fn push_many(&self, items: Vec<PsObject>) -> PsResult<u64> {
         let mut pushed = 0;
         for item in &items {
-            let held = SlotValue::from_bytes(&bytes(item)?)?;
+            let held = SlotValue::from_item(&bytes(item)?)?;
             match self.inner.push(&held) {
                 Ok(()) => pushed += 1,
                 Err(e) if is_full(&e) => break,
@@ -626,7 +618,7 @@ pub struct NewSubEthaWorkQueue {
     #[param]
     pub capacity: Option<u64>,
     /// How many thieves are expected; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub thieves: Option<u64>,
 }
 
@@ -634,9 +626,6 @@ impl Cmdlet for NewSubEthaWorkQueue {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
         let thieves = size(self.thieves.unwrap_or(1), "the thief count")?;
-        if thieves < 1 {
-            return Err(arg_err("a queue needs at least one thief"));
-        }
         // A batch hint is what turns the inference toward work-stealing
         // rather than streaming; without it the dispatcher picks a ring
         // and the build is refused.
@@ -645,7 +634,7 @@ impl Cmdlet for NewSubEthaWorkQueue {
             .batch_size(2)
             .capacity(size(self.capacity.unwrap_or(1024), "the capacity")?)
             .build_work_steal_queue::<SlotValue>()
-            .map_err(|e| api_err("opening the queue", e))?;
+            .map_err(|e| api_err(&format!("cannot obtain the queue at {path}"), e))?;
         ps.write(WorkQueue { path, max_item_size: SLOT_VALUE_BYTES as u64, thief: false, inner })
     }
 }
@@ -666,7 +655,7 @@ pub struct OpenSubEthaWorkQueue {
 impl Cmdlet for OpenSubEthaWorkQueue {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
-        let inner = SubethaWorkStealQueue::open_as_thief(&path).map_err(|e| api_err("attaching to the queue", e))?;
+        let inner = SubethaWorkStealQueue::open_as_thief(&path).map_err(|e| api_err(&format!("cannot obtain the queue at {path}"), e))?;
         ps.write(WorkQueue { path, max_item_size: SLOT_VALUE_BYTES as u64, thief: true, inner })
     }
 }
@@ -743,10 +732,10 @@ pub struct NewSubEthaKvMap {
     #[param]
     pub capacity: Option<u64>,
     /// How many readers are expected; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub readers: Option<u64>,
     /// How many writers are expected; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub writers: Option<u64>,
 }
 
@@ -755,15 +744,12 @@ impl Cmdlet for NewSubEthaKvMap {
         let path = full_path(ps, &self.path)?;
         let readers = size(self.readers.unwrap_or(1), "the reader count")?;
         let writers = size(self.writers.unwrap_or(1), "the writer count")?;
-        if readers < 1 || writers < 1 {
-            return Err(arg_err("a map needs at least one reader and one writer"));
-        }
         let inner = AutoIpc::new(&path)
             .consumers(readers)
             .producers(writers)
             .capacity(size(self.capacity.unwrap_or(1024), "the capacity")?)
             .build_kv_map::<u64, u64>()
-            .map_err(|e| api_err("opening the map", e))?;
+            .map_err(|e| api_err(&format!("cannot obtain the map at {path}"), e))?;
         ps.write(KvMap { path, inner })
     }
 }
@@ -968,7 +954,7 @@ pub struct NewSubEthaQosPolicy {
     #[param]
     pub keep_all: bool,
     /// How long an item may take, in seconds; a tenth when absent.
-    #[param]
+    #[param(validate_with = timeout_seconds)]
     pub max_latency: Option<f64>,
     /// Whose order a reader needs; each sender's own when absent.
     #[param]

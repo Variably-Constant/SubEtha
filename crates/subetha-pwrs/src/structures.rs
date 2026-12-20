@@ -18,7 +18,7 @@ use subetha_cxc::shared_ring::RingError;
 use subetha_cxc::shared_string_arena::{ArenaError, SharedStringArena, StringRef};
 use subetha_cxc::spsc_ring::SPSC_PAYLOAD_BYTES;
 
-use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, size};
+use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, power_of_two_count, size};
 use crate::primitives::layout;
 use crate::sidecar::{observe, Registration};
 
@@ -192,8 +192,9 @@ impl Cmdlet for OpenSubEthaArena {
     }
 }
 
-/// A doubly linked list of equal-sized elements in a mapped file, where
-/// a node is named by an index that stays valid until it is removed.
+/// A doubly linked list of equal-sized elements in a mapped file that any
+/// number of threads and processes change at once, where a node is named
+/// by a handle that stays valid until it is removed.
 #[psclass(name = "SubEtha.LinkedList", mode = proxy)]
 pub struct LinkedList {
     /// The file the list lives in.
@@ -202,6 +203,11 @@ pub struct LinkedList {
     pub capacity: u64,
     /// The bytes one element holds.
     pub element_size: u64,
+    /// The alignment of each element, a power of two, as the list's
+    /// layout records it; an open must name the same.
+    pub alignment: u64,
+    /// The tag the list's layout records; an open must name the same.
+    pub tag: u64,
     #[psfield(skip)]
     inner: RawLinkedList,
 }
@@ -212,7 +218,8 @@ impl LinkedList {
         let slots = size(capacity, "the capacity")?;
         let inner = if open { RawLinkedList::open(&path, slots, layout) } else { RawLinkedList::create(&path, slots, layout) }
             .map_err(|e| open_err("the list", &path, e))?;
-        Ok(Self { path, capacity, element_size, inner })
+        let held = inner.layout();
+        Ok(Self { path, capacity, element_size, alignment: held.alignment as u64, tag: held.tag, inner })
     }
 
     fn take(&self, front: bool) -> PsResult<Option<PsObject>> {
@@ -234,27 +241,33 @@ impl LinkedList {
         Ok(self.inner.len() as u64)
     }
 
-    /// Adds at the front and returns the index of the node holding it.
-    pub fn push_front(&self, value: PsObject) -> PsResult<u32> {
+    /// Adds at the front and returns the handle of the node holding it.
+    pub fn push_front(&self, value: PsObject) -> PsResult<u64> {
         let value = bytes(&value)?;
         self.inner.push_front(&value).map_err(|e| op_err("adding at the front", e))
     }
 
-    /// Adds at the back and returns the index of the node holding it.
-    pub fn push_back(&self, value: PsObject) -> PsResult<u32> {
+    /// Adds at the back and returns the handle of the node holding it.
+    pub fn push_back(&self, value: PsObject) -> PsResult<u64> {
         let value = bytes(&value)?;
         self.inner.push_back(&value).map_err(|e| op_err("adding at the back", e))
     }
 
     /// Adds a run of elements at the back in one call and returns their
-    /// indexes.
-    pub fn push_back_many(&self, values: Vec<PsObject>) -> PsResult<Vec<u32>> {
-        let mut indexes = Vec::with_capacity(values.len());
+    /// handles.
+    pub fn push_back_many(&self, values: Vec<PsObject>) -> PsResult<Vec<u64>> {
+        let mut handles = Vec::with_capacity(values.len());
         for value in &values {
             let value = bytes(value)?;
-            indexes.push(self.inner.push_back(&value).map_err(|e| op_err("adding at the back", e))?);
+            handles.push(self.inner.push_back(&value).map_err(|e| op_err("adding at the back", e))?);
         }
-        Ok(indexes)
+        Ok(handles)
+    }
+
+    /// Frees what processes killed mid-operation left in the list now and
+    /// returns how many nodes and value frames came back.
+    pub fn reclaim(&self) -> PsResult<u64> {
+        Ok(self.inner.reclaim() as u64)
     }
 
     /// Takes from the front, or `$null` when the list is empty.
@@ -267,17 +280,17 @@ impl LinkedList {
         self.take(false)
     }
 
-    /// The element in the node at `index`.
-    pub fn get(&self, index: u32) -> PsResult<PsObject> {
+    /// The element in the node `handle` names.
+    pub fn get(&self, handle: u64) -> PsResult<PsObject> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
-        self.inner.get(index, &mut out).map_err(|e| op_err("reading a node", e))?;
+        self.inner.get(handle, &mut out).map_err(|e| op_err("reading a node", e))?;
         out_bytes(&out)
     }
 
-    /// Unlinks the node at `index` and returns what it held.
-    pub fn remove(&self, index: u32) -> PsResult<PsObject> {
+    /// Unlinks the node `handle` names and returns what it held.
+    pub fn remove(&self, handle: u64) -> PsResult<PsObject> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
-        self.inner.remove(index, &mut out).map_err(|e| op_err("removing a node", e))?;
+        self.inner.remove(handle, &mut out).map_err(|e| op_err("removing a node", e))?;
         out_bytes(&out)
     }
 }
@@ -298,10 +311,10 @@ pub struct NewSubEthaLinkedList {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// The bytes one element holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each element, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -331,10 +344,10 @@ pub struct OpenSubEthaLinkedList {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// The bytes one element holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each element, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -349,9 +362,9 @@ impl Cmdlet for OpenSubEthaLinkedList {
 }
 
 /// A fixed-capacity array of equal-sized slots addressed by index, in a
-/// mapped file. Each slot is under a seqlock, so ReadRange is the bulk
-/// path; SlotVersion is the seqlock's own counter, which a reader can
-/// use to tell a change from a repeat.
+/// mapped file. Each slot's reads are checked against its head, so
+/// ReadRange is the bulk path; SlotVersion counts the writes a slot has
+/// taken, which a reader can use to tell a change from a repeat.
 #[psclass(name = "SubEtha.Slab", mode = proxy)]
 pub struct Slab {
     /// The file the slab lives in.
@@ -360,6 +373,11 @@ pub struct Slab {
     pub capacity: u64,
     /// The bytes one slot holds.
     pub element_size: u64,
+    /// The alignment of each slot, a power of two, as the slab's layout
+    /// records it; an open must name the same.
+    pub alignment: u64,
+    /// The tag the slab's layout records; an open must name the same.
+    pub tag: u64,
     /// Whether this handle may write.
     pub writable: bool,
     #[psfield(skip)]
@@ -377,7 +395,8 @@ impl Slab {
         }
         .map_err(|e| open_err("the slab", &path, e))?;
         let writable = inner.is_writable();
-        Ok(Self { path, capacity, element_size, writable, inner })
+        let held = inner.layout();
+        Ok(Self { path, capacity, element_size, alignment: held.alignment as u64, tag: held.tag, writable, inner })
     }
 }
 
@@ -397,15 +416,15 @@ impl Slab {
         self.inner.set(size(index, "the index")?, &value).map_err(|e| op_err("writing a slot", e))
     }
 
-    /// The seqlock counter for a slot. Even means nobody is writing;
-    /// the same value twice means no write landed between the two
-    /// reads.
+    /// Twice the writes a slot has taken, plus one while a writer holds
+    /// it. Even means nobody is writing; the same value twice means no
+    /// write landed between the two reads.
     pub fn slot_version(&self, index: u64) -> PsResult<u32> {
         self.inner.slot_version(size(index, "the index")?).map_err(|e| op_err("reading a slot version", e))
     }
 
     /// `count` slots from `start`, packed end to end in one `byte[]`,
-    /// each read through its seqlock.
+    /// each read checked against its slot's head.
     pub fn read_range(&self, start: u64, count: u64) -> PsResult<PsObject> {
         let element = self.inner.layout().slot_size;
         let start = size(start, "the start")?;
@@ -455,10 +474,10 @@ pub struct NewSubEthaSlab {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// The bytes one slot holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each slot, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -488,10 +507,10 @@ pub struct OpenSubEthaSlab {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// The bytes one slot holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each slot, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -506,6 +525,27 @@ impl Cmdlet for OpenSubEthaSlab {
         let path = full_path(ps, &self.path)?;
         ps.write(Slab::obtain(path, self.capacity, self.element_size, self.alignment, self.tag, true, self.read_only)?)
     }
+}
+
+/// `entries` copied in order into a .NET `OrderedDictionary`, whose
+/// enumerator is the `IDictionaryEnumerator` a map's `GetEnumerator`
+/// answers.
+fn dictionary_copy(entries: &[(Vec<u8>, Vec<u8>)]) -> PsResult<PsObject> {
+    let copy = PsType::from_name("System.Collections.Specialized.OrderedDictionary").new(&[])?;
+    for (key, value) in entries {
+        copy.call("Add", &[out_bytes(key)?, out_bytes(value)?])?;
+    }
+    Ok(copy)
+}
+
+/// The keys of `entries`, or their values, as an `object[]` of `byte[]`.
+fn entry_column(entries: &[(Vec<u8>, Vec<u8>)], keys: bool) -> PsResult<PsObject> {
+    entries.iter().map(|(key, value)| out_bytes(if keys { key } else { value })).collect::<PsResult<Vec<PsObject>>>()?.into_ps()
+}
+
+/// A map's entry count as `ICollection.Count` holds it, an `int`.
+fn dictionary_count(len: usize) -> PsResult<i32> {
+    i32::try_from(len).map_err(|e| op_err("counting", format!("{len} entries are past what ICollection.Count holds: {e}")))
 }
 
 /// A key and a value, both `byte[]`.
@@ -537,9 +577,6 @@ pub struct BTreeMap {
 
 impl BTreeMap {
     fn obtain(path: String, capacity: u64, key_size: u64, value_size: u64, tag: Option<u64>, open: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let cap = size(capacity, "the capacity")?;
         let ks = size(key_size, "the key size")?;
         let vs = size(value_size, "the value size")?;
@@ -673,7 +710,7 @@ pub struct NewSubEthaBTreeMap {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many entries it holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The bytes one key holds.
     #[param(mandatory, position = 2)]
@@ -706,7 +743,7 @@ pub struct OpenSubEthaBTreeMap {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many entries it holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The bytes one key holds.
     #[param(mandatory, position = 2)]
@@ -751,7 +788,13 @@ pub struct Exchange {
 
 /// A hash map in a mapped file, at key and value sizes the caller
 /// declares, shared by every process that opens it.
-#[psclass(name = "SubEtha.HashMap", mode = proxy)]
+///
+/// It is a .NET `IDictionary`, so `$map[$key]` reads and writes, `Keys`,
+/// `Values` and `Count` answer as a hashtable's do, and `GetEnumerator()`
+/// walks the entries a snapshot finds. `Add` refuses a key the map holds
+/// already, in one step no other process can split; the indexer and
+/// `Insert` replace. `SyncRoot` throws: the map is shared without a lock.
+#[psclass(name = "SubEtha.HashMap", mode = proxy, implements = ["System.Collections.IDictionary"], stubs = ["SyncRoot"])]
 pub struct HashMap {
     /// The file the map lives in.
     pub path: String,
@@ -793,9 +836,97 @@ impl HashMap {
         observe(Arc::clone(&self.inner), policy)
     }
 
-    /// How many entries are in it.
-    pub fn count(&self) -> PsResult<u64> {
-        Ok(self.inner.len() as u64)
+    /// How many entries are in it, `ICollection`'s `Count`.
+    #[member = "Count"]
+    pub fn count(&self) -> PsResult<i32> {
+        dictionary_count(self.inner.len())
+    }
+
+    /// The value under `key`, or `$null`: `$map[$key]`. A key of another
+    /// size than the map's is in no entry, so it reads as `$null`.
+    #[member = "Item"]
+    pub fn item(&self, key: PsObject) -> PsResult<Option<PsObject>> {
+        let key = bytes(&key)?;
+        if key.len() != self.inner.key_size() {
+            return Ok(None);
+        }
+        self.read(&key)
+    }
+
+    /// Inserts or replaces the value under `key`: `$map[$key] = $value`.
+    /// A full map is an error.
+    #[member = "Item"]
+    pub fn set_item(&self, key: PsObject, value: PsObject) -> PsResult<()> {
+        let key = bytes(&key)?;
+        let value = bytes(&value)?;
+        self.inner.insert(&key, &value).map_err(|e| op_err("inserting", e))?;
+        Ok(())
+    }
+
+    /// Inserts `value` under `key`, refusing a key the map holds already
+    /// with the error SubEthaKeyPresent: `$map.Add($key, $value)`. The
+    /// check and the insert are one step no other process can split.
+    #[member = "Add"]
+    pub fn add(&self, key: PsObject, value: PsObject) -> PsResult<()> {
+        let key = bytes(&key)?;
+        let value = bytes(&value)?;
+        let mut existing = vec![0u8; self.inner.value_size()];
+        match self.inner.insert_if_absent(&key, &value, &mut existing) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(PsError::new(ErrorCategory::ResourceExists, "SubEthaKeyPresent", "adding: the map holds this key already")),
+            Err(e) => Err(op_err("adding", e)),
+        }
+    }
+
+    /// The keys a snapshot finds, as an `object[]` of `byte[]`.
+    #[member = "Keys"]
+    pub fn keys(&self) -> PsResult<PsObject> {
+        entry_column(&self.inner.snapshot(), true)
+    }
+
+    /// The values a snapshot finds, as an `object[]` of `byte[]`.
+    #[member = "Values"]
+    pub fn values(&self) -> PsResult<PsObject> {
+        entry_column(&self.inner.snapshot(), false)
+    }
+
+    /// False: entries come and go.
+    #[member = "IsReadOnly"]
+    pub fn read_only(&self) -> PsResult<bool> {
+        Ok(false)
+    }
+
+    /// False: entries come and go up to the capacity.
+    #[member = "IsFixedSize"]
+    pub fn fixed_size(&self) -> PsResult<bool> {
+        Ok(false)
+    }
+
+    /// True: any thread or process may use it at once.
+    #[member = "IsSynchronized"]
+    pub fn synchronized(&self) -> PsResult<bool> {
+        Ok(true)
+    }
+
+    /// The entries a snapshot finds as `DictionaryEntry` objects, through
+    /// a .NET copy: `$map.GetEnumerator()`.
+    #[member = "System.Collections.IDictionary.GetEnumerator"]
+    pub fn entries(&self) -> PsResult<PsObject> {
+        dictionary_copy(&self.inner.snapshot())?.call("GetEnumerator", &[])
+    }
+
+    /// The same, for a caller enumerating through `IEnumerable`.
+    #[member = "System.Collections.IEnumerable.GetEnumerator"]
+    pub fn entries_untyped(&self) -> PsResult<PsObject> {
+        self.entries()
+    }
+
+    /// Copies the entries a snapshot finds, as `DictionaryEntry` objects,
+    /// into `array` from `index` on.
+    #[member = "CopyTo"]
+    pub fn copy_to(&self, array: PsObject, index: i32) -> PsResult<()> {
+        dictionary_copy(&self.inner.snapshot())?.call("CopyTo", &[array, index.into_ps()?])?;
+        Ok(())
     }
 
     /// Inserts or replaces, and says which it did, or that the map was
@@ -847,15 +978,38 @@ impl HashMap {
         Ok(answers)
     }
 
-    /// Whether `key` is in the map.
+    /// Whether `key` is in the map, `IDictionary`'s `Contains`. A key of
+    /// another size than the map's is in no entry, so it answers false,
+    /// and `$map.Path` and the map's other properties read past it.
+    #[member = "Contains"]
     pub fn contains(&self, key: PsObject) -> PsResult<bool> {
         let key = bytes(&key)?;
+        if key.len() != self.inner.key_size() {
+            return Ok(false);
+        }
         self.inner.contains_key(&key).map_err(|e| op_err("looking up", e))
+    }
+
+    /// Whether `key` is in the map, as `Contains` answers.
+    pub fn contains_key(&self, key: PsObject) -> PsResult<bool> {
+        self.contains(key)
+    }
+
+    /// Removes `key`, and answers whether it was there.
+    pub fn remove(&self, key: PsObject) -> PsResult<bool> {
+        Ok(self.take(key)?.is_some())
+    }
+
+    /// `IDictionary`'s `Remove`, which answers nothing.
+    #[member = "System.Collections.IDictionary.Remove"]
+    pub fn remove_key(&self, key: PsObject) -> PsResult<()> {
+        self.take(key)?;
+        Ok(())
     }
 
     /// Removes `key` and returns what it held, or `$null` when it held
     /// nothing.
-    pub fn remove(&self, key: PsObject) -> PsResult<Option<PsObject>> {
+    pub fn take(&self, key: PsObject) -> PsResult<Option<PsObject>> {
         let key = bytes(&key)?;
         let mut out = vec![0u8; self.inner.value_size()];
         match self.inner.remove(&key, &mut out) {
@@ -878,12 +1032,15 @@ impl HashMap {
     }
 
     /// Removes every entry.
+    #[member = "Clear"]
     pub fn clear(&self) -> PsResult<()> {
         self.inner.clear();
         Ok(())
     }
 
-    /// How many removed entries still occupy their slots.
+    /// How many removed entries still occupy their slots; always 0 for a
+    /// map whose key and value take 8 bytes or fewer together, whose
+    /// removes free their slots at once.
     pub fn tombstones(&self) -> PsResult<u64> {
         Ok(self.inner.tombstone_count() as u64)
     }
@@ -1071,7 +1228,7 @@ pub struct NewSubEthaMpscPool {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many producers, each with a ring of its own.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub producers: u64,
     /// How many slots each ring holds.
     #[param(mandatory, position = 2)]
@@ -1084,9 +1241,6 @@ pub struct NewSubEthaMpscPool {
 impl Cmdlet for NewSubEthaMpscPool {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
-        if self.producers < 1 {
-            return Err(arg_err("a pool needs at least one producer"));
-        }
         let n = size(self.producers, "the producer count")?;
         let slots = size(self.capacity, "the capacity")?;
         let (producers, consumer) = if self.open { SharedRingMpsc::open_pool(&path, n, slots) } else { SharedRingMpsc::create_pool(&path, n, slots) }
@@ -1208,7 +1362,7 @@ pub struct NewSubEthaMpmcGrid {
     pub producers: u64,
     /// How many consumers share the rings out; no more than the
     /// producers.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub consumers: u64,
     /// How many slots each ring holds.
     #[param(mandatory, position = 3)]
@@ -1221,9 +1375,6 @@ pub struct NewSubEthaMpmcGrid {
 impl Cmdlet for NewSubEthaMpmcGrid {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
-        if self.consumers < 1 {
-            return Err(arg_err("a grid needs at least one consumer"));
-        }
         if self.producers < self.consumers {
             return Err(arg_err("a grid needs at least as many producers as consumers"));
         }

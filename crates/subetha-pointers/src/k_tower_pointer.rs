@@ -18,9 +18,9 @@
 //!   nodes in them. It packs and unpacks the three fields; resolving
 //!   them is the caller's.
 //!
-//! Both are 8 bytes, the size of a native pointer, and hold no virtual
-//! addresses, so a value resolves identically in any process that
-//! holds the same region tables. `subetha_cxc::KTowerCascade<T, DEPTH>`
+//! Both are 8 bytes, a native pointer's size on a 64-bit target, and
+//! hold no virtual addresses, so a value resolves identically in any
+//! process that holds the same region tables. `subetha_cxc::KTowerCascade<T, DEPTH>`
 //! carries the same indices to any depth over shared regions.
 
 use std::marker::PhantomData;

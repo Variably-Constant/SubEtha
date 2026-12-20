@@ -83,3 +83,28 @@ Describe 'the classes and enums' {
         }
     }
 }
+
+# The pages are generated on Windows under PowerShell 7, the host this
+# compares them on.
+Describe 'the generated reference pages' -Skip:(-not $IsWindows) {
+    It '<Section>.md is what Export-Reference writes' -ForEach @(
+        @{ Section = 'cmdlets' }
+        @{ Section = 'classes' }
+        @{ Section = 'enums' }
+    ) {
+        $scratch = New-SubEthaScratch 'reference'
+        try {
+            $written = Join-Path $scratch "$Section.md"
+            $tool = Join-Path $PSScriptRoot '..\tools\Export-Reference.ps1'
+            $exe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+            & $exe -NoProfile -File $tool -Section $Section -OutFile $written -Module $env:PWRS_MODULE | Out-Null
+            $LASTEXITCODE | Should -Be 0
+            $page = Join-Path $PSScriptRoot "..\..\..\wiki\content\docs\reference\subetha-pwrs\$Section.md"
+            $generated = [System.IO.File]::ReadAllText($written) -replace "`r`n", "`n"
+            $committed = [System.IO.File]::ReadAllText($page) -replace "`r`n", "`n"
+            $generated -ceq $committed | Should -BeTrue -Because "$page must be what Export-Reference.ps1 writes"
+        } finally {
+            Remove-SubEthaScratch $scratch
+        }
+    }
+}

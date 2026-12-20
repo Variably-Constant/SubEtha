@@ -12,9 +12,8 @@
 //! single Release-store on the line's state word. A thief takes the
 //! whole line in one CAS, reading all three items in a single
 //! cache-line transfer. The architectural saving is one Release-
-//! store per item amortized over three items - measured at 1.16x
-//! producer-side throughput vs Chase-Lev on a Zen+ R7 2700 when the
-//! workload uses the batch publish API.
+//! store per item amortized over three items when the workload uses
+//! the batch publish API.
 //!
 //! ## Layout
 //!
@@ -51,11 +50,11 @@
 //! - **`SharedDeque<T>` (Chase-Lev)** - per-item dispatch and steal,
 //!   strict LIFO at the owner, optimal at low per-item batch size.
 //! - **`SharedDequeKhpd` (this primitive)** - producer batches
-//!   multiple items per publication line. Beats Chase-Lev by ~16%
-//!   on producer-side throughput when the workload calls
+//!   multiple items per publication line, one Release-store
+//!   publishing up to three, when the workload calls
 //!   [`publish`](KhpdStager::publish) with several staged items.
-//!   On per-item dispatch (one stage + one publish per call), KHPD
-//!   gives back the amortization win and may underperform.
+//!   On per-item dispatch (one stage + one publish per call) each
+//!   line carries one item, so nothing is amortized.
 //!
 //! ## Staging
 //!
@@ -68,7 +67,6 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
@@ -110,7 +108,9 @@ pub struct KhpdHeader {
     pub epoch: AtomicU64,
     /// Padding to push `tail` to its own cache line.
     pub _pad_meta: [u8; 24],
-    /// Producer counter. Owner `fetch_add(1)` per published line.
+    /// Producer counter. A publish claims its lines by one
+    /// compare-and-swap of `tail` past them, refused when they would
+    /// pass the capacity left unclaimed.
     pub tail: AtomicI64,
     /// Padding to push `head` to its own line.
     pub _pad_tail: [u8; 56],
@@ -286,6 +286,18 @@ pub enum PushError {
     PayloadTooLarge,
 }
 
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "the ring is full; the consumers have not caught up"),
+            Self::TooManyItems => write!(f, "more than {LINE_ITEMS} items in one line"),
+            Self::PayloadTooLarge => write!(f, "an item exceeds {KHPD_ITEM_BYTES} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for PushError {}
+
 /// Outcome of [`SharedDequeKhpd::steal_line`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steal {
@@ -310,7 +322,7 @@ pub struct StealResult {
 /// MMF-backed K-axis Hierarchical Publication Deque. Single owner,
 /// arbitrarily many thieves.
 pub struct SharedDequeKhpd {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     capacity_mask: i64,
@@ -373,7 +385,7 @@ impl SharedDequeKhpd {
         mmap.flush()?;
 
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,
@@ -385,10 +397,12 @@ impl SharedDequeKhpd {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<KhpdHeader>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "khpd file too small",
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                std::mem::size_of::<KhpdHeader>() as u64,
+            )
+            .into());
         }
         // SAFETY: same protocol-only-access justification as
         // `create`.
@@ -398,10 +412,7 @@ impl SharedDequeKhpd {
         let (magic, capacity) =
             unsafe { ((*header_ptr).magic, (*header_ptr).capacity as usize) };
         if magic != KHPD_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("khpd magic mismatch {magic:#x}"),
-            ));
+            return Err(crate::layout::Mismatch::new("magic", magic, KHPD_MAGIC).into());
         }
         if !capacity.is_power_of_two() || capacity < 2 {
             return Err(io::Error::new(
@@ -410,16 +421,15 @@ impl SharedDequeKhpd {
             ));
         }
         if size < khpd_file_size(capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "khpd file size {size} below expected {}",
-                    khpd_file_size(capacity)
-                ),
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                khpd_file_size(capacity) as u64,
+            )
+            .into());
         }
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,

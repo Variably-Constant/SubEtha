@@ -48,6 +48,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use crate::adaptive_ring::{AdaptiveRing, PinnedRing};
+use crate::blocking_adaptive_ring::BlockingAdaptiveRing;
 use crate::ordering::{OrderingMode, StampKind, STAMPED_PAYLOAD_BYTES};
 
 /// Default starting window. The observed max out-of-order displacement
@@ -332,6 +333,9 @@ enum ExactMode {
 /// ```
 pub struct AdaptiveOrderedReceiver<'a> {
     ring: &'a AdaptiveRing,
+    /// The waiting ring whose parked producers each pop wakes, for a
+    /// receiver made with [`over_blocking`](Self::over_blocking).
+    waiting: Option<&'a BlockingAdaptiveRing>,
     consumer_id: usize,
     mode: ExactMode,
 }
@@ -368,16 +372,35 @@ impl<'a> AdaptiveOrderedReceiver<'a> {
             }
             _ => ExactMode::Direct,
         };
-        Self { ring, consumer_id, mode }
+        Self { ring, waiting: None, consumer_id, mode }
+    }
+
+    /// [`new`](Self::new) for the ring `waiting` waits on: each pop also
+    /// wakes one producer parked for room, as a pop through `waiting`
+    /// does. A receiver made with `new` pops through the ring alone and
+    /// wakes no one, so a producer blocked in
+    /// [`BlockingAdaptiveRing::send_blocking`] would sleep through its pops.
+    pub fn over_blocking(waiting: &'a BlockingAdaptiveRing, consumer_id: usize) -> Self {
+        let mut receiver = Self::new(waiting.ring(), consumer_id);
+        receiver.waiting = Some(waiting);
+        receiver
     }
 
     /// Deliver the next in-order item, or `None` if none is ready.
     /// Under the reorder strategy this holds the window during
     /// streaming; drain the tail with [`flush`](Self::flush) at end of
-    /// stream.
+    /// stream. An item taken off the ring frees its slot whether or not
+    /// the window releases it yet, so the pop wakes a waiting producer
+    /// either way.
     pub fn try_recv(&mut self, out: &mut [u8]) -> Option<(usize, u64)> {
         let pin = self.ring.pin_current_shape();
         let cid = self.consumer_id;
+        let waiting = self.waiting;
+        let popped = || {
+            if let Some(waiting) = waiting {
+                waiting.popped();
+            }
+        };
         match &mut self.mode {
             ExactMode::Reorder(rb) => {
                 // Producers can grow mid-stream: widen the window with
@@ -400,12 +423,16 @@ impl<'a> AdaptiveOrderedReceiver<'a> {
                 let mut scratch = [0u8; STAMPED_PAYLOAD_BYTES];
                 if let Ok((n, stamp)) = pin.ordered_try_pop_with_stamp(cid, &mut scratch) {
                     rb.push(stamp, &scratch[..n]);
+                    popped();
                 }
                 rb.try_take(out).map(|(stamp, len)| (len, stamp))
             }
             ExactMode::Strict | ExactMode::Direct => {
                 match pin.ordered_try_pop_with_stamp(cid, out) {
-                    Ok((n, stamp)) => Some((n, stamp)),
+                    Ok((n, stamp)) => {
+                        popped();
+                        Some((n, stamp))
+                    }
                     Err(_) => None,
                 }
             }
@@ -594,5 +621,69 @@ mod tests {
         tsc.morph_to(RingShape::Mpsc).unwrap();
         let rx = AdaptiveOrderedReceiver::new(&tsc, 0);
         assert_eq!(rx.strategy(), "direct");
+    }
+
+    /// What a blocked send came to, and how long it waited.
+    type Sent = (Result<(), crate::blocking_spsc_ring::BlockingError>, std::time::Duration);
+
+    /// A full stamped ring with its wakers, and a thread blocked sending
+    /// into it with `timeout`, returned once its wait has begun.
+    fn producer_blocked_on_a_full_ring(
+        timeout: std::time::Duration,
+    ) -> (std::sync::Arc<BlockingAdaptiveRing>, std::thread::JoinHandle<Sent>) {
+        use crate::blocking_adaptive_ring::MAX_WAITERS_DEFAULT;
+        use crate::shared_ring::RingError;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let ring = AdaptiveRing::create_anon(1, 1, 8)
+            .unwrap()
+            .with_ordering_stamps_kind(StampKind::SharedCounter)
+            .unwrap();
+        let waiting = Arc::new(BlockingAdaptiveRing::anon(Arc::new(ring), MAX_WAITERS_DEFAULT).expect("its wakers"));
+        loop {
+            match waiting.try_send(0, b"x") {
+                Ok(()) => {}
+                Err(RingError::Full) => break,
+                Err(e) => panic!("filling the ring: {e}"),
+            }
+        }
+        let blocked = Arc::clone(&waiting);
+        let returned = Arc::new(AtomicBool::new(false));
+        let sender_returned = Arc::clone(&returned);
+        let sender = std::thread::spawn(move || {
+            let began = std::time::Instant::now();
+            let sent = blocked.send_blocking(0, b"late", Some(timeout));
+            sender_returned.store(true, Ordering::Release);
+            (sent, began.elapsed())
+        });
+        waiting.producer_waker().until_a_wait_begins(&returned);
+        (waiting, sender)
+    }
+
+    #[test]
+    fn a_receiver_over_the_waiting_ring_wakes_a_producer_waiting_for_room() {
+        let (waiting, sender) = producer_blocked_on_a_full_ring(std::time::Duration::from_secs(20));
+        let mut receiver = AdaptiveOrderedReceiver::over_blocking(&waiting, 0);
+        let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
+        receiver.try_recv(&mut out);
+        let (sent, waited) = sender.join().expect("the sender thread");
+        sent.expect("the woken send lands in the freed slot");
+        assert!(waited < std::time::Duration::from_secs(10), "woken by the ordered pop, not by the timeout: {waited:?}");
+    }
+
+    #[test]
+    fn a_receiver_over_the_ring_alone_leaves_that_producer_asleep() {
+        let timeout = std::time::Duration::from_millis(600);
+        let (waiting, sender) = producer_blocked_on_a_full_ring(timeout);
+        let mut receiver = AdaptiveOrderedReceiver::new(waiting.ring(), 0);
+        let mut out = [0u8; STAMPED_PAYLOAD_BYTES];
+        receiver.try_recv(&mut out);
+        let (sent, waited) = sender.join().expect("the sender thread");
+        assert!(
+            matches!(sent, Err(crate::blocking_spsc_ring::BlockingError::Timeout)),
+            "nothing woke the send, so it timed out: {sent:?}"
+        );
+        assert!(waited >= timeout - std::time::Duration::from_millis(50), "slept until its timeout: {waited:?}");
     }
 }

@@ -34,7 +34,7 @@ pub type RawLanedPage = (Vec<RawEntry>, Option<Vec<u8>>);
 
 pub struct RawLanedVersionedMap {
     lanes: Vec<RawVersionedBTreeMap>,
-    _claims_file: Option<std::fs::File>,
+    _claims_file: Option<crate::region_file::MappedFile>,
     _claims_mmap: MmapMut,
     claims: HolderTable,
     key_size: usize,
@@ -76,7 +76,8 @@ impl RawLanedVersionedMap {
             &dir.join("lanes.claims"),
             lanes_file_size(lanes),
             |ptr| unsafe { Self::init_region(ptr, lanes) },
-            |ptr| unsafe { (*(ptr as *const LanesHeader)).magic == LANES_MAGIC },
+            |ptr| unsafe { (*(ptr as *const LanesHeader)).magic },
+            LANES_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, LanedError::LayoutMismatch))?;
         Self::attach(trees, Some(file), mmap, lanes, key_size, value_size)
@@ -108,8 +109,13 @@ impl RawLanedVersionedMap {
         let path = dir.join("lanes.claims");
         let file = crate::region_file::open_existing(&path)?;
         let total = lanes_file_size(lanes);
-        if file.metadata()?.len() < total as u64 {
-            return Err(LanedError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(LanedError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::attach(trees, Some(file), mmap, lanes, key_size, value_size)
@@ -139,14 +145,16 @@ impl RawLanedVersionedMap {
         value_size: usize,
     ) -> Result<Self, LanedError> {
         let header = unsafe { &*(mmap.as_ptr() as *const LanesHeader) };
-        if header.magic != LANES_MAGIC || header.lanes as usize != lanes {
-            return Err(LanedError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", header.magic, LANES_MAGIC),
+            ("lanes", header.lanes, lanes as u64),
+        ])
+        .map_err(LanedError::LayoutMismatch)?;
         let base = unsafe { mmap.as_ptr().add(size_of::<LanesHeader>()) };
         let claims = unsafe { HolderTable::from_ptr(base, lanes) };
         Ok(Self {
             lanes: lanes_vec,
-            _claims_file: file,
+            _claims_file: file.map(crate::region_file::MappedFile::kept),
             _claims_mmap: mmap,
             claims,
             key_size,
@@ -233,8 +241,12 @@ impl RawLanedVersionedMap {
     /// Make `key` current in lane `i` at a fresh epoch, for a caller
     /// holding that lane without a guard.
     pub fn insert_in(&self, i: usize, key: &[u8], value: &[u8]) -> Result<(), LanedError> {
-        let lane = self.lanes.get(i).ok_or(LanedError::LayoutMismatch)?;
-        Ok(lane.insert(key, value)?)
+        Ok(self.lane(i)?.insert(key, value)?)
+    }
+
+    /// Lane `i`, refused when it is past the lane count.
+    fn lane(&self, i: usize) -> Result<&RawVersionedBTreeMap, LanedError> {
+        self.lanes.get(i).ok_or(LanedError::LaneOutOfRange { lane: i, lanes: self.lanes.len() })
     }
 
     /// Stamp `key` superseded in lane `i` at a fresh epoch, for a caller
@@ -246,8 +258,7 @@ impl RawLanedVersionedMap {
         key: &[u8],
         out: &mut [u8],
     ) -> Result<bool, LanedError> {
-        let lane = self.lanes.get(i).ok_or(LanedError::LayoutMismatch)?;
-        if lane.remove(key, out)? {
+        if self.lane(i)?.remove(key, out)? {
             return Ok(true);
         }
         match self.lane_of(key)? {
@@ -543,6 +554,20 @@ mod tests {
             matches!(wrong.remove(&key(1), &mut out), Err(LanedError::KeyInAnotherLane(l)) if l == mine),
             "the refusal names the lane that holds the key"
         );
+    }
+
+    #[test]
+    fn a_lane_past_the_count_is_refused_naming_both() {
+        let m = map("past", 2);
+        let mut out = [0u8; 8];
+        assert!(matches!(
+            m.insert_in(2, &key(1), &7u64.to_le_bytes()),
+            Err(LanedError::LaneOutOfRange { lane: 2, lanes: 2 })
+        ));
+        assert!(matches!(
+            m.remove_in(5, &key(1), &mut out),
+            Err(LanedError::LaneOutOfRange { lane: 5, lanes: 2 })
+        ));
     }
 
     /// One page stops at the frontier, which is the smallest last key any

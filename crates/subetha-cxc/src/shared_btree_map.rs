@@ -38,7 +38,14 @@ pub(crate) const MAX_TREE_DEPTH: u32 = 64;
 /// Sentinel "no node".
 pub const NIL: u32 = u32::MAX;
 
-pub const BTREE_MAGIC: u64 = 0x4254_5245_454D_4150; // "BTREEMAP"
+pub const BTREE_MAGIC: u64 = 0x4254_5245_454D_5032; // "BTREEMP2"
+
+/// The free list's head once the list is empty and an insert has found the
+/// bump cursor spent: an insert that needs a node refuses with no locked
+/// operation. The bump limit stays below it, so no node has this
+/// index. A node freed onto it carries it as its link, so the list empties
+/// back to it.
+pub(crate) const EXHAUSTED: u32 = NIL - 1;
 
 #[repr(C, align(64))]
 pub struct BTreeHeader {
@@ -47,8 +54,9 @@ pub struct BTreeHeader {
     pub node_count: AtomicU32,
     pub capacity: u64,
     pub len: AtomicU64,
-    /// Head of the single-writer free list (NIL = empty); merged/removed
-    /// nodes are recycled here so deletes reclaim slots.
+    /// Head of the single-writer free list (NIL = empty, NIL - 1 = empty
+    /// with every node bumped); merged/removed nodes are recycled
+    /// here so deletes reclaim slots.
     pub free_head: AtomicU32,
     _pad0: u32,
     /// Global seqlock. A writer makes it odd for the duration of a
@@ -79,17 +87,42 @@ pub struct BTreeNode<K: Copy + Ord + Default + 'static, V: Copy + Default + 'sta
     pub values: [V; B],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BTreeError {
     Full,
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     InvalidConfig,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for BTreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "every node is in use"),
+            Self::LayoutMismatch(m) => write!(f, "a tree of another shape: {m}"),
+            Self::InvalidConfig => write!(
+                f,
+                "a zero capacity, a key or value size the tree cannot hold, or a wrong-size slice"
+            ),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BTreeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full | Self::LayoutMismatch(_) | Self::InvalidConfig => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for BTreeError {
     fn from(e: std::io::Error) -> Self {
-        Self::IoError(e.kind())
+        Self::IoError(e)
     }
 }
 
@@ -102,10 +135,13 @@ where
 }
 
 pub struct SharedBTreeMap<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     raw_ptr: *mut u8,
     capacity: usize,
+    /// The bump cursor's limit, the capacity held below [`EXHAUSTED`], as
+    /// a take reads it.
+    bump: crate::bump::Limit,
     _phantom: std::marker::PhantomData<(K, V)>,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -144,7 +180,8 @@ impl<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> SharedBTree
             path.as_ref(),
             btree_file_size::<K, V>(capacity),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const BTreeHeader)).magic == BTREE_MAGIC },
+            |ptr| unsafe { (*(ptr as *const BTreeHeader)).magic },
+            BTREE_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, BTreeError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -189,17 +226,18 @@ impl<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> SharedBTree
     /// constrains nothing; one that is set must be this type's.
     fn from_region(file: File, mut mmap: MmapMut, capacity: usize) -> Result<Self, BTreeError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const BTreeHeader) };
-        if hdr.magic != BTREE_MAGIC
-            || hdr.capacity != capacity as u64
-            || (hdr.key_size != 0 && hdr.key_size as usize != size_of::<K>())
-            || (hdr.value_size != 0 && hdr.value_size as usize != size_of::<V>())
-            || hdr.layout_tag != 0
-        {
-            return Err(BTreeError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, BTREE_MAGIC),
+            ("capacity", hdr.capacity, capacity as u64),
+            crate::layout::Mismatch::recorded("key size", u64::from(hdr.key_size), size_of::<K>() as u64),
+            crate::layout::Mismatch::recorded("value size", u64::from(hdr.value_size), size_of::<V>() as u64),
+            ("layout tag", hdr.layout_tag, 0),
+        ])
+        .map_err(BTreeError::LayoutMismatch)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _file: file, mmap, raw_ptr, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, raw_ptr, capacity,
+            bump: crate::bump::Limit::new(capacity.min(EXHAUSTED as usize) as u64),
             _phantom: std::marker::PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -209,8 +247,13 @@ impl<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> SharedBTree
     pub fn open(path: impl AsRef<Path>, expected_capacity: usize) -> Result<Self, BTreeError> {
         let total = btree_file_size::<K, V>(expected_capacity);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(BTreeError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(BTreeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -249,21 +292,26 @@ impl<K: Copy + Ord + Default + 'static, V: Copy + Default + 'static> SharedBTree
         unsafe { self.raw_ptr.add(off) as *mut BTreeNode<K, V> }
     }
 
-    /// Allocate a node: recycle from the free list, else bump-allocate.
-    /// Single-writer, so the free list needs no ABA protection.
+    /// Allocate a node: recycle from the free list, else bump-allocate;
+    /// `Full` when the free list's head holds [`EXHAUSTED`], read with no
+    /// locked operation, or the bump cursor refused. Single-writer, so the
+    /// free list needs no ABA protection and the mark is a plain store.
     fn alloc_node(&self, is_leaf: bool) -> Result<u32, BTreeError> {
         let h = self.header();
         let free = h.free_head.load(Ordering::Acquire);
-        let idx = if free != NIL {
+        // Both tests compare with EXHAUSTED, so one compare's flags serve
+        // them; above it is NIL, the empty list.
+        let idx = if free < EXHAUSTED {
             let next = unsafe { (*self.node(free)).children[0] };
             h.free_head.store(next, Ordering::Release);
             free
+        } else if free == EXHAUSTED {
+            return Err(BTreeError::Full);
         } else {
-            let idx = h.node_count.fetch_add(1, Ordering::AcqRel);
-            if idx as usize >= self.capacity {
-                h.node_count.fetch_sub(1, Ordering::AcqRel);
+            let Some(idx) = crate::bump::take32(&h.node_count, &self.bump) else {
+                h.free_head.store(EXHAUSTED, Ordering::Release);
                 return Err(BTreeError::Full);
-            }
+            };
             idx
         };
         let n = self.node(idx);
@@ -963,6 +1011,42 @@ mod tests {
         crate::test_paths::TmpFile::new(format!("btree_{name}_{}.bin", std::process::id()))
     }
 
+    /// Insert ascending keys from `first` until the map is full: the key
+    /// that did not fit. Any failure but `Full` fails the test.
+    fn fill(m: &SharedBTreeMap<u64, u64>, first: u64) -> u64 {
+        let mut k = first;
+        loop {
+            match m.insert(k, k) {
+                Ok(_) => k += 1,
+                Err(BTreeError::Full) => return k,
+                Err(e) => panic!("insert {k}: {e:?}"),
+            }
+        }
+    }
+
+    /// An insert the bump cursor refuses a node puts the exhausted mark in
+    /// the free list's head: a later insert that needs a node refuses without
+    /// moving the cursor, and the nodes removes free are handed out again
+    /// until the list empties back to the mark.
+    #[test]
+    fn an_exhausted_map_refuses_from_its_free_list_head() {
+        let p = tmp("exhausted");
+        let m: SharedBTreeMap<u64, u64> = SharedBTreeMap::create(&p, 4).unwrap();
+        let k = fill(&m, 0);
+        let free = || m.header().free_head.load(Ordering::Acquire);
+        assert_eq!(free(), EXHAUSTED, "the refused insert left the mark");
+        assert_eq!(m.node_count(), 4, "no take passed the capacity");
+        assert!(matches!(m.insert(k, k), Err(BTreeError::Full)));
+        assert_eq!(m.node_count(), 4, "a refusal from the mark moves no counter");
+        for key in 0..k {
+            assert_eq!(m.remove(&key).unwrap(), Some(key));
+        }
+        assert_ne!(free(), EXHAUSTED, "the removes freed nodes onto the mark");
+        assert_eq!(fill(&m, 0), k, "the freed nodes held as many keys again");
+        assert_eq!(free(), EXHAUSTED, "the list emptied back to the mark");
+        assert_eq!(m.node_count(), 4);
+    }
+
     /// A second create attaches with the live tree in place; reset is
     /// what strips it.
     #[test]
@@ -975,7 +1059,7 @@ mod tests {
         assert_eq!(m2.get(&7), Some(777), "attach lost a live entry");
         assert!(matches!(
             SharedBTreeMap::<u64, u64>::create(&p, 32),
-            Err(BTreeError::LayoutMismatch),
+            Err(BTreeError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 64, wanted: 32 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -1020,9 +1104,10 @@ mod tests {
                     (Unbounded, Unbounded),
                 ] {
                     // std panics rather than returning empty on a range
-                    // it considers malformed - start beyond end, or an
-                    // empty exclusive span. This returns empty for both,
-                    // so the oracle is only consulted where it answers.
+                    // it considers malformed (start beyond end, or an
+                    // empty exclusive span). This returns empty for both,
+                    // so the oracle is consulted only where std returns a
+                    // range.
                     let std_panics = match (lo, hi) {
                         (Included(l) | Excluded(l), Included(h)) => l > h,
                         (Included(l), Excluded(h)) => l > h,

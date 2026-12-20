@@ -17,7 +17,7 @@
 //! bridge that wants UDP's properties without encryption pays nothing
 //! for a TLS stack it does not use.
 //!
-//! [`ReliableUdpSender`] stages items into FEC blocks and answers ARQ
+//! [`ReliableUdpSender`] stages items into FEC blocks and serves ARQ
 //! retransmit requests; [`ReliableUdpReceiver`] reassembles blocks,
 //! FEC-recovers losses, delivers items in order, and feeds ACK / NAK /
 //! loss reports back. The receiver socket parks on a read timeout (zero
@@ -100,7 +100,7 @@ pub type RetxRange = (u64, Option<u32>, Option<u32>);
 pub type TxProbe = (u32, Option<u32>, usize, u64, u64, RetxRange);
 
 /// How long a session challenge waits for its answer. A restarted peer
-/// answers within a round trip; a forged epoch from an address that
+/// replies within a round trip; a forged epoch from an address that
 /// cannot receive never does.
 const SESSION_CHALLENGE_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -858,8 +858,8 @@ impl ReliableUdpSender {
 
     /// Estimated Wi-Fi backhaul-hop count (0..=3) behind the first hop, from the
     /// first-hop PHY rate vs the measured `BtlBw`, gated on a
-    /// healthy first hop and inflated RTT. Nonzero answers "are we behind a
-    /// Wi-Fi-backhauled repeater" - which TTL cannot, since an L2 bridge does
+    /// healthy first hop and inflated RTT. Nonzero says we are behind a
+    /// Wi-Fi-backhauled repeater - which TTL cannot, since an L2 bridge does
     /// not decrement it. Diagnostics / parity-bias input.
     pub fn backhaul_hops(&self) -> u8 {
         self.path_model.backhaul_hops(
@@ -991,7 +991,7 @@ impl ReliableUdpSender {
     }
 
     /// `(last NAK received, last block id stamped on a retransmit)` - what
-    /// this sender is answering and emitting now, as opposed to over its
+    /// this sender is serving and emitting now, as opposed to over its
     /// lifetime.
     pub fn last_nak_and_retx(&self) -> (Option<u32>, Option<u32>) {
         self.enc.last_nak_and_retx()
@@ -2468,7 +2468,7 @@ pub struct ReliableUdpReceiver {
     session_admission_failures: u64,
     /// Challenges armed since this receiver was created. A candidate that
     /// was never challenged leaves this flat, which is a different fault
-    /// from one challenged and never answered.
+    /// from one challenged that never replied.
     session_challenges_armed: u64,
     start: Instant,
     /// Active OS path-event observer (this end's route / carrier / MTU
@@ -3011,7 +3011,7 @@ impl RsSession {
                 {
                     self.dec.note_unknown_epoch(announced);
                 }
-                // Session-challenge answers name a candidate epoch and are
+                // Session-challenge replies name a candidate epoch and are
                 // handled by the receiver's drain, not here.
                 if let Some(t) = cp.timing {
                     let recv_ts = self.start.elapsed().as_micros() as u64;
@@ -3284,7 +3284,7 @@ impl RsSession {
                 fd,
                 msgs.as_mut_ptr(),
                 RECV_BATCH as MmsgLen,
-                libc::MSG_WAITFORONE,
+                libc::MSG_WAITFORONE as _,
                 &mut ts as *mut libc::timespec,
             )
         };
@@ -4736,6 +4736,7 @@ mod tests {
 
         let live = recv.live_sessions().len();
         let (admitted, unanswered) = recv.session_adoption_counts();
+        let armed = recv.session_challenges_armed();
         for s in 0..SENDERS {
             let mine: Vec<u64> =
                 got.iter().filter(|v| (*v >> 56) == s).map(|v| v & 0x00FF_FFFF_FFFF_FFFF).collect();
@@ -4743,7 +4744,7 @@ mod tests {
                 mine,
                 (0..PER).collect::<Vec<_>>(),
                 "sender {s} of {SENDERS} did not deliver ({live} windows live, \
-                 {admitted} admitted, {unanswered} challenges unanswered)",
+                 {admitted} admitted, {armed} challenges armed, {unanswered} unanswered)",
             );
         }
         assert_eq!(
@@ -4835,7 +4836,7 @@ mod tests {
         );
     }
 
-    /// A challenge that is never answered leaves the pending table on its
+    /// A challenge that never gets a reply leaves the pending table on its
     /// own timeout, without needing the candidate to send anything more.
     ///
     /// This is what keeps the table bounded: a peer that announces epochs
@@ -4863,7 +4864,7 @@ mod tests {
         assert_eq!(seen, N, "first session did not deliver");
 
         // A second epoch, from a socket that closes once the receiver has
-        // challenged it, so the challenge can never be answered. A fresh
+        // challenged it, so the challenge can never get a reply. A fresh
         // encoder derives its own epoch, which is what makes this a
         // replacement.
         let mut enc = Encoder::new(4, 2, 8);
@@ -4912,7 +4913,7 @@ mod tests {
     }
 
     /// A replacement sender is delivered once its epoch is challenged and
-    /// answered. Both senders live in this process, so the second one's
+    /// replied to. Both senders live in this process, so the second one's
     /// block ids start at zero against a frontier the first advanced -
     /// the state a restarted peer presents.
     ///
@@ -4990,14 +4991,23 @@ mod tests {
     /// cross-check `peer_pmtu == the other side's local_pmtu`, so it holds
     /// faithfully whether or not the host exposes a readable MTU (both 0 on a
     /// host without one). Distinct injected MTUs make the round-trip
-    /// discriminating rather than coincidental.
+    /// discriminating rather than coincidental. Once the items are through,
+    /// each end keeps its frames flowing, the receiver reading the sender's
+    /// heartbeats as it sends feedback, until both ends have heard the
+    /// other's MTU or 20 s pass, so a heartbeat due after the last item
+    /// still lands.
     #[test]
     fn path_event_registers_and_pmtu_round_trips() {
         let n = 400u64;
         let (addr_tx, addr_rx) = mpsc::channel();
-        // Receiver result: (net_events, peer_pmtu seen, local_pmtu reported).
+        // Receiver result: (net_events, peer_pmtu seen, local_pmtu reported,
+        // the polls and nudges that failed after the items).
         let (rres_tx, rres_rx) = mpsc::channel();
+        // Whether the receiver, then the sender, has heard the other's MTU.
+        let heard = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let both_heard = |h: &[AtomicBool; 2]| h.iter().all(|b| b.load(AtomicOrdering::Acquire));
 
+        let recv_heard = Arc::clone(&heard);
         let rx = std::thread::spawn(move || {
             let mut recv = ReliableUdpReceiver::bind("127.0.0.1:0").unwrap();
             // Force a known egress MTU and a path event on this (receiver) end.
@@ -5014,20 +5024,29 @@ mod tests {
                     got += 1;
                 }
             }
-            // Grace: keep the feedback flowing so the sender's heartbeat (with
-            // its Pmtu frame) is drained and our own feedback Pmtu is sent.
-            for _ in 0..60 {
-                recv.nudge_feedback().ok();
-                std::thread::sleep(Duration::from_millis(2));
+            let mut failed: Vec<String> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !both_heard(&recv_heard) && Instant::now() < deadline {
+                match recv.poll() {
+                    Ok(items) => got += items.len() as u64,
+                    Err(e) => failed.push(format!("poll: {e}")),
+                }
+                if recv.peer_pmtu() != 0 {
+                    recv_heard[0].store(true, AtomicOrdering::Release);
+                }
+                if let Err(e) = recv.nudge_feedback() {
+                    failed.push(format!("nudge: {e}"));
+                }
             }
             rres_tx
-                .send((recv.net_event_count(), recv.peer_pmtu(), recv.local_pmtu()))
+                .send((recv.net_event_count(), recv.peer_pmtu(), recv.local_pmtu(), failed))
                 .unwrap();
             got
         });
 
         let recv_addr = addr_rx.recv().unwrap();
         let (sres_tx, sres_rx) = mpsc::channel();
+        let send_heard = Arc::clone(&heard);
         let tx = std::thread::spawn(move || {
             let mut send = ReliableUdpSender::bind("127.0.0.1:0", recv_addr, 8, 2, 8).unwrap();
             // Force a distinct known egress MTU on the sender.
@@ -5040,21 +5059,27 @@ mod tests {
             }
             send.flush().unwrap();
             send.drain_until_acked(Duration::from_secs(15)).unwrap();
-            // Drain the receiver's feedback so its Pmtu frame lands here.
-            for _ in 0..60 {
-                send.pump_feedback().ok();
+            let mut failed: Vec<String> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !both_heard(&send_heard) && Instant::now() < deadline {
+                if let Err(e) = send.pump_feedback() {
+                    failed.push(format!("pump: {e}"));
+                }
+                if send.peer_pmtu() != 0 {
+                    send_heard[1].store(true, AtomicOrdering::Release);
+                }
                 std::thread::sleep(Duration::from_millis(2));
             }
             sres_tx
-                .send((send.net_event_count(), send.peer_pmtu(), send.local_pmtu()))
+                .send((send.net_event_count(), send.peer_pmtu(), send.local_pmtu(), failed))
                 .unwrap();
         });
 
         let got = rx.join().unwrap();
         tx.join().unwrap();
         assert_eq!(got, n, "all items delivered");
-        let (recv_events, recv_peer_pmtu, recv_local_pmtu) = rres_rx.recv().unwrap();
-        let (send_events, send_peer_pmtu, send_local_pmtu) = sres_rx.recv().unwrap();
+        let (recv_events, recv_peer_pmtu, recv_local_pmtu, recv_failed) = rres_rx.recv().unwrap();
+        let (send_events, send_peer_pmtu, send_local_pmtu, send_failed) = sres_rx.recv().unwrap();
         // The injected path event registered on the receiver.
         assert!(recv_events >= 1, "receiver path event registered");
         // The injected path event (MTU drop on the sender, plus the inject)
@@ -5062,12 +5087,18 @@ mod tests {
         assert!(send_events >= 1, "sender path event registered");
         // Each endpoint's egress MTU rode its frame to the peer, faithfully.
         assert_eq!(
-            send_peer_pmtu, recv_local_pmtu,
-            "sender learned the receiver's MTU via the feedback Pmtu frame"
+            send_peer_pmtu,
+            recv_local_pmtu,
+            "sender learned the receiver's MTU via the feedback Pmtu frame; {} failed after the items, the first {:?}",
+            send_failed.len(),
+            &send_failed[..send_failed.len().min(4)],
         );
         assert_eq!(
-            recv_peer_pmtu, send_local_pmtu,
-            "receiver learned the sender's MTU via the heartbeat Pmtu frame"
+            recv_peer_pmtu,
+            send_local_pmtu,
+            "receiver learned the sender's MTU via the heartbeat Pmtu frame; {} failed after the items, the first {:?}",
+            recv_failed.len(),
+            &recv_failed[..recv_failed.len().min(4)],
         );
     }
 }

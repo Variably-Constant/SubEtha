@@ -1,6 +1,5 @@
-//! Bench: SharedHandleTable vs in-process slotmap (using the
-//! already-shipped Slotmap from subetha-pointers' AdaptiveHandle) and
-//! vs Arc<RwLock<HashMap<u64, T>>> as a baseline.
+//! Bench: SharedHandleTable vs Arc<RwLock<HashMap<u64, T>>> as a
+//! baseline.
 
 // clippy::disallowed_types is allowed here: this bench measures against lock-based baselines.
 #![allow(clippy::disallowed_types)]

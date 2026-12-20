@@ -632,7 +632,7 @@ mod tests {
         }
     }
 
-    /// One loss past the redundancy is refused rather than answered with
+    /// One loss past the redundancy is refused rather than repaired with
     /// wrong chunks.
     #[test]
     fn past_the_redundancy_is_refused() {

@@ -218,7 +218,7 @@ impl RawVersionedBTreeMap {
         born: Epoch,
     ) -> Result<(), VersionedError> {
         if value.len() != self.value_size {
-            return Err(VersionedError::LayoutMismatch);
+            return Err(VersionedError::InvalidConfig);
         }
         // Reclaimable is `died <= horizon`, because the horizon is the
         // newest epoch no reader holds. A tombstone above it is one a live
@@ -463,9 +463,8 @@ mod tests {
         let mut out = [0u8; 8];
         assert!(m.remove(&key(2), &mut out).expect("the remove runs"));
 
-        assert_eq!(
-            m.insert(&key(2), &3u64.to_le_bytes()).unwrap_err(),
-            VersionedError::RebornUnderPin,
+        assert!(
+            matches!(m.insert(&key(2), &3u64.to_le_bytes()).unwrap_err(), VersionedError::RebornUnderPin),
             "the pin can still reach the tombstone"
         );
         drop(pin);
@@ -509,9 +508,8 @@ mod tests {
         let mut out = [0u8; 8];
         m.remove(&key(5), &mut out).expect("the remove runs");
 
-        assert_eq!(
-            m.sweep().unwrap_err(),
-            VersionedError::Full,
+        assert!(
+            matches!(m.sweep().unwrap_err(), VersionedError::Full),
             "the pin predates the death, so the tombstone still covers it"
         );
         drop(held);

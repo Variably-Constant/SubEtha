@@ -5,8 +5,8 @@ weight: 400
 
 # Cross-platform benchmarks
 
-Per-primitive benchmark results across five CPU microarchitectures and
-four operating systems. Each cell is the Criterion median of the
+Per-primitive benchmark results on five hosts: four CPU
+microarchitectures under four operating systems. Each cell is the Criterion median of the
 primitive's own (MMF-backed) operation; baselines are shown where the
 contrast is the point (B-tree vs `Mutex<BTreeMap>`, blocked vs standard
 Bloom, shared cell vs `RwLock`).
@@ -27,11 +27,12 @@ process-global armed flag, so a raw handle pays a hot-path load and a
 predicted branch and nothing else - the numbers below are with
 observation present but unarmed, the production shape.
 
-The four Zen columns read left to right as a clean microarchitecture
-ladder: Zen+ is roughly 2x the Zen3 across the board; Zen2 sits between.
-Zen3 on Linux and Zen3 on FreeBSD land within a few percent of each
-other (same silicon class), with each OS marginally ahead on different
-ops - the allocator and syscall paths differ even when the CPU does not.
+The four Zen columns read left to right as a microarchitecture ladder:
+Zen+ takes 1.3x to 13.8x the Zen3's time, 2.8x at the median of the 51
+rows below, and Zen2 sits between the two on 47 of those rows. Zen3 on
+Linux and Zen3 on FreeBSD land within 10% of each other on 47 of the 51
+rows (same silicon class), with each OS ahead on different ops - the
+allocator and syscall paths differ even when the CPU does not.
 The fifth column is the outlier: a 2012 Intel Core i5 (Ivy Bridge) on
 macOS, a 13-year-old 2-core part that lands well behind the Zen chips
 and flips a handful of cells where its memory subsystem or low core
@@ -110,8 +111,8 @@ as "a cross-process ordered map costs nothing here", not as a win.
 | `SharedHistogram::percentile_p99` | 213 ns | 32.5 ns | 21.2 ns | 19.3 ns | 347 ns |
 | `SharedReservoirSampler::record` (under cap) | 27.2 ns | 16.5 ns | 8.56 ns | 8.92 ns | 90.7 ns |
 
-The blocked Bloom's single-cache-line `contains` is 1.7-2.1x the
-standard filter's scattered-probe `contains` on every platform once the
+The blocked Bloom's single-cache-line `contains` is 1.6-2.2x faster than
+the standard filter's scattered-probe `contains` on every platform once the
 filter (16M items, ~19 MB) exceeds L3, where the standard filter's
 `n_hashes` probes each miss to RAM. Below L3 the two tie (the
 out-of-order core overlaps the standard filter's independent probes).
@@ -123,14 +124,12 @@ out-of-order core overlaps the standard filter's independent probes).
 | Op | Zen+ / Win | Zen2 / Linux | Zen3 / Linux | Zen3 / FreeBSD | Ivy / macOS |
 |---|---:|---:|---:|---:|---:|
 | `SharedRateLimiter::try_acquire` | 12.7 ns | 8.44 ns | 3.73 ns | 3.94 ns | 32.4 ns |
-| `SharedRwLock::try_read` | 18.3 ns | 11.4 ns | 4.84 ns | 4.96 ns | 73.1 ns |
-| `SharedRwLock::try_write` | 53.1 ns | 11.4 ns | 3.85 ns | 3.88 ns | 47.4 ns |
-| `FenceClock::tick` | 12.7 ns | 11.6 ns | 9.18 ns | 8.28 ns | 21.2 ns |
-| `FenceClock::get_local` | 15.0 ns | 8.22 ns | 8.32 ns | 8.27 ns | 21.0 ns |
-| `FenceClock::read_fence` | 12.8 ns | 7.87 ns | 6.28 ns | 6.28 ns | 19.3 ns |
-| `TopologyMap::read_recommendation` | 2.57 ns | 1.15 ns | 667 ps | 674 ps | 6.62 ns |
-| `TopologyMap::fan_out` | 24.2 ns | 12.4 ns | 7.03 ns | 7.61 ns | 56.3 ns |
-| `TopologyMap::record_send` | 21.2 ns | 11.7 ns | 5.43 ns | 5.22 ns | 37.3 ns |
+| `SharedFenceClock::tick` | 12.7 ns | 11.6 ns | 9.18 ns | 8.28 ns | 21.2 ns |
+| `SharedFenceClock::get_local` | 15.0 ns | 8.22 ns | 8.32 ns | 8.27 ns | 21.0 ns |
+| `SharedFenceClock::read_fence` | 12.8 ns | 7.87 ns | 6.28 ns | 6.28 ns | 19.3 ns |
+| `SharedTopologyMap::read_recommendation` | 2.57 ns | 1.15 ns | 667 ps | 674 ps | 6.62 ns |
+| `SharedTopologyMap::fan_out` | 24.2 ns | 12.4 ns | 7.03 ns | 7.61 ns | 56.3 ns |
+| `SharedTopologyMap::record_send` | 21.2 ns | 11.7 ns | 5.43 ns | 5.22 ns | 37.3 ns |
 
 ---
 
@@ -176,9 +175,8 @@ where every claim on this page actually lives.
 Timings on the same host move 20-40% between runs. Ratios within a
 column are the durable part; the digits are one capture.
 
-Each Zen platform ran the full Criterion suite - 68 bench targets today,
-`shared_btree_map` and `shared_blocked_bloom_filter` among them - under
-the same flags. The 2012 Mac ran the same suite minus the
+Each Zen platform ran the full Criterion suite, `shared_btree_map` and
+`shared_blocked_bloom_filter` among its targets, under the same flags. The 2012 Mac ran the same suite minus the
 8-thread capacity-adaptive-ring stress bench, which is pathological on a
 2-core CPU. MMF files were backed by disk on every host (the benches
 that mmap large files need a backing store with free space, not a small

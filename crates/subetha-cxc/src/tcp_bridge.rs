@@ -24,6 +24,14 @@
 //! whatever bytes the wire has (never blocking for a full batch),
 //! complete 64-byte slots are pushed into the consumer ring, and a
 //! partial slot carries over to the next read.
+//!
+//! Items cross as 64-byte records: a plain item or an inline frame is
+//! one record carrying its kind in its last byte, and an offset frame
+//! goes as its payload (a header record holding its length, then the
+//! payload in whole records), which the server sends into its own ring as
+//! an offset frame in that ring's own payload region. A receiving ring
+//! that is full makes the server wait; any other refusal ends it with
+//! that refusal.
 
 #![cfg(feature = "tcp-bridge")]
 
@@ -33,7 +41,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::adaptive_ring::{AdaptiveRing, ADAPTIVE_SPSC_PAYLOAD_BYTES};
+use crate::adaptive_ring::{AdaptiveRing, Took};
+use crate::bridge_wire::{self, Incoming, Reader, RECORD};
+use crate::shared_ring::RingError;
 
 /// Slots per batched egress write (16 KiB of payload per syscall at
 /// the 64-byte slot size).
@@ -41,6 +51,11 @@ pub const EGRESS_BATCH_SLOTS: usize = 256;
 
 /// Ingress socket-read buffer in bytes.
 const INGRESS_BUF_BYTES: usize = 64 * 1024;
+
+/// The bridge's error for a ring's refusal, saying which ring and what.
+fn refused(what: &str, e: RingError) -> TcpBridgeError {
+    std::io::Error::other(format!("{what}: {e}")).into()
+}
 
 // ===================================================================
 // Stream-generic data path: the burst-batched egress + chunked
@@ -61,36 +76,44 @@ pub(crate) async fn ship_stream<S: AsyncRead + AsyncWrite + Unpin>(
     producer_ring: &AdaptiveRing,
     n_items: u64,
 ) -> Result<(), TcpBridgeError> {
-    const SLOT: usize = ADAPTIVE_SPSC_PAYLOAD_BYTES;
     stream.write_all(&n_items.to_be_bytes()).await?;
 
-    let mut batch = vec![0u8; EGRESS_BATCH_SLOTS * SLOT];
+    let mut batch = vec![0u8; EGRESS_BATCH_SLOTS * RECORD];
+    let mut frame = Vec::new();
+    let mut framed = Vec::new();
     let mut shipped: u64 = 0;
     while shipped < n_items {
         let budget = EGRESS_BATCH_SLOTS.min((n_items - shipped) as usize);
         let mut filled = 0usize;
+        let mut frame_taken = false;
         while filled < budget {
-            let dst = &mut batch[filled * SLOT..(filled + 1) * SLOT];
-            match producer_ring.try_recv(0, dst) {
-                Ok(_) => filled += 1,
+            let dst = <&mut [u8; RECORD]>::try_from(&mut batch[filled * RECORD..(filled + 1) * RECORD])
+                .expect("one record");
+            match producer_ring.take_record(0, dst, &mut frame) {
+                Ok(Took::Record) => filled += 1,
+                Ok(Took::Frame) => {
+                    frame_taken = true;
+                    break;
+                }
                 // Nothing queued right now: ship what is filled.
-                Err(crate::shared_ring::RingError::Empty) => break,
+                Err(RingError::Empty) => break,
                 // The ring itself refused the pop; the bridge cannot
                 // continue past it and says which error ended it.
-                Err(e) => {
-                    return Err(std::io::Error::other(format!(
-                        "the producer ring refused a pop: {e:?}"
-                    ))
-                    .into());
-                }
+                Err(e) => return Err(refused("the producer ring refused a pop", e)),
             }
         }
-        if filled == 0 {
-            tokio::task::yield_now().await;
-            continue;
+        if filled > 0 {
+            stream.write_all(&batch[..filled * RECORD]).await?;
+            shipped += filled as u64;
         }
-        stream.write_all(&batch[..filled * SLOT]).await?;
-        shipped += filled as u64;
+        if frame_taken {
+            bridge_wire::frame_records(&frame, &mut framed)
+                .map_err(|e| refused("a frame too long for the wire", e))?;
+            stream.write_all(&framed).await?;
+            shipped += 1;
+        } else if filled == 0 {
+            tokio::task::yield_now().await;
+        }
     }
     // Flush before the half-close so any plaintext still buffered in the
     // record layer is encrypted and written to the socket (a no-op for a
@@ -128,20 +151,19 @@ pub(crate) async fn ship_stream<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Drain a framed payload stream off any async-readable stream into
-/// the consumer ring. Reads the 8-byte item-count header, then chunks
-/// reads into complete slots (a partial slot carries to the next
-/// read). Returns the framed item count.
+/// the consumer ring. Reads the 8-byte item-count header, then turns
+/// each read into whole items (a partial one carries to the next read).
+/// Returns the framed item count.
 pub(crate) async fn drain_stream<R: AsyncRead + Unpin>(
     stream: &mut R,
     consumer_ring: &AdaptiveRing,
 ) -> Result<u64, TcpBridgeError> {
-    const SLOT: usize = ADAPTIVE_SPSC_PAYLOAD_BYTES;
     let mut header = [0u8; 8];
     stream.read_exact(&mut header).await?;
     let total: u64 = u64::from_be_bytes(header);
 
     let mut buf = vec![0u8; INGRESS_BUF_BYTES];
-    let mut carry: Vec<u8> = Vec::with_capacity(SLOT);
+    let mut reader = Reader::default();
     let mut received: u64 = 0;
     while received < total {
         let n = stream.read(&mut buf).await?;
@@ -149,28 +171,24 @@ pub(crate) async fn drain_stream<R: AsyncRead + Unpin>(
             return Err(TcpBridgeError::Closed);
         }
         let mut data: &[u8] = &buf[..n];
-        if !carry.is_empty() {
-            let need = SLOT - carry.len();
-            let take = need.min(data.len());
-            carry.extend_from_slice(&data[..take]);
-            data = &data[take..];
-            if carry.len() == SLOT {
-                while consumer_ring.try_send(0, &carry).is_err() {
-                    tokio::task::yield_now().await;
+        while received < total {
+            match reader.next(&mut data) {
+                None => break,
+                Some(Incoming::Record(record)) => {
+                    bridge_wire::push_record(consumer_ring, record)
+                        .await
+                        .map_err(|e| refused("the consumer ring refused an item", e))?;
+                    received += 1;
                 }
-                carry.clear();
-                received += 1;
+                Some(Incoming::FrameHeader(len)) => bridge_wire::frame_fits(consumer_ring, len)
+                    .map_err(|e| refused(&format!("the consumer ring cannot take a {len}-byte frame"), e))?,
+                Some(Incoming::Frame(payload)) => {
+                    bridge_wire::push_frame(consumer_ring, payload)
+                        .await
+                        .map_err(|e| refused("the consumer ring refused a frame", e))?;
+                    received += 1;
+                }
             }
-        }
-        while data.len() >= SLOT && received < total {
-            while consumer_ring.try_send(0, &data[..SLOT]).is_err() {
-                tokio::task::yield_now().await;
-            }
-            data = &data[SLOT..];
-            received += 1;
-        }
-        if !data.is_empty() {
-            carry.extend_from_slice(data);
         }
     }
     Ok(total)
@@ -192,7 +210,14 @@ impl std::fmt::Display for TcpBridgeError {
     }
 }
 
-impl std::error::Error for TcpBridgeError {}
+impl std::error::Error for TcpBridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Closed => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for TcpBridgeError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }
@@ -264,5 +289,43 @@ impl TcpBridgeServer {
         crate::net_tune::tune_tcp_socket(std::os::fd::AsRawFd::as_raw_fd(&stream));
         let mut stream = stream;
         drain_stream(&mut stream, &self.consumer_ring).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adaptive_ring::{RingItem, PLAIN_ITEM_BYTES};
+    use crate::frame_ring::{FrameClass, LayoutHint};
+
+    #[tokio::test]
+    async fn plain_items_inline_frames_and_offset_frames_cross_with_their_kinds() {
+        let from = Arc::new(AdaptiveRing::create_anon(1, 1, 64).unwrap());
+        let to = Arc::new(AdaptiveRing::create_anon(1, 1, 64).unwrap());
+        let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        from.try_send(0, &[7u8; PLAIN_ITEM_BYTES]).unwrap();
+        from.send_frame_as(0, b"inline", LayoutHint::Auto).unwrap();
+        from.send_frame_as(0, &big, LayoutHint::Auto).unwrap();
+        from.send_frame_as(0, b"short but offset", LayoutHint::ForceOffset).unwrap();
+        from.try_send(0, b"last").unwrap();
+
+        let server = TcpBridgeServer::bind(Arc::clone(&to), "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let accepting = tokio::spawn(async move { server.accept_one().await });
+        TcpBridgeClient::new(Arc::clone(&from), addr).run(5).await.unwrap();
+        assert_eq!(accepting.await.unwrap().unwrap(), 5);
+
+        let mut out = Vec::new();
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+        assert_eq!(out, [7u8; PLAIN_ITEM_BYTES]);
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Frame(FrameClass::Inline));
+        assert_eq!(out, b"inline");
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Frame(FrameClass::Offset));
+        assert_eq!(out, big, "an offset frame's payload crosses into the receiving ring's region");
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Frame(FrameClass::Offset));
+        assert_eq!(out, b"short but offset");
+        assert_eq!(to.recv_any(0, &mut out).unwrap(), RingItem::Plain);
+        assert_eq!(&out[..4], b"last");
+        assert!(matches!(to.recv_any(0, &mut out), Err(RingError::Empty)));
     }
 }

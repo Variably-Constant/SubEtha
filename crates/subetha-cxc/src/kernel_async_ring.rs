@@ -9,9 +9,12 @@
 //! syscalls are gated, the verb shape (prepare / submit / reap) and the
 //! normalized [`Completion`] are shared:
 //!
-//! - Linux (`#[cfg(target_os = "linux")]`): `io_uring` via the
+//! - Linux on the architectures the `io-uring` crate has bindings for
+//!   (`#[cfg(subetha_io_uring)]`, which `build.rs` sets on x86_64,
+//!   aarch64, riscv64, loongarch64 and powerpc64): `io_uring` via the
 //!   mainline `io-uring` crate (`IoUring::new` / `opcode::Read` /
-//!   `submit_and_wait` / completion iterator).
+//!   `submit_and_wait` / completion iterator). On other Linux targets the
+//!   module is absent.
 //! - Windows (`#[cfg(windows)]`): `IoRing` via `windows-sys`
 //!   (`CreateIoRing` / `BuildIoRingReadFile` / `SubmitIoRing` /
 //!   `PopIoRingCompletion`), gated on `QueryIoRingCapabilities` +
@@ -38,11 +41,11 @@
 //! all three are normalized to a single [`Completion`] with an
 //! `io::Result<usize>` byte count.
 
-#![cfg(any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos"))]
+#![cfg(any(subetha_io_uring, windows, target_os = "freebsd", target_os = "macos"))]
 
 use std::io;
 
-/// One reaped completion: which submission it answers (`user_data`, the
+/// One reaped completion: which submission it completes (`user_data`, the
 /// tag the caller passed to `prepare_read`) and its result - the number
 /// of bytes transferred, or the error the kernel reported.
 pub struct Completion {
@@ -76,7 +79,7 @@ pub fn open_for_async_read(path: impl AsRef<std::path::Path>) -> io::Result<std:
 // Linux: io_uring via the mainline `io-uring` crate.
 // ---------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(subetha_io_uring)]
 mod linux_impl {
     use super::Completion;
     use io_uring::{opcode, types, IoUring};
@@ -146,7 +149,7 @@ mod linux_impl {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(subetha_io_uring)]
 pub use linux_impl::KernelAsyncRing;
 
 // ---------------------------------------------------------------------
@@ -645,7 +648,11 @@ mod tests {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("skipping: kernel async ring unavailable ({e})");
-                std::fs::remove_file(&path).ok();
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("could not clear {}: {e}", path.display()),
+                }
                 return;
             }
         };
@@ -666,6 +673,10 @@ mod tests {
         assert_eq!(&buf[..n], content, "bytes match the file content");
 
         drop(file);
-        std::fs::remove_file(&path).ok();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("could not clear {}: {e}", path.display()),
+        }
     }
 }

@@ -21,8 +21,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::bump::Refusal;
 use crate::shared_treiber_stack::{
-    pack, stack_file_size, unpack, StackError, StackHeader, STACK_MAGIC, STACK_NIL,
+    mark_exhausted, pack, stack_file_size, unpack, StackError, StackHeader, STACK_EXHAUSTED, STACK_MAGIC,
+    STACK_NIL,
 };
 
 /// The element layout a raw attacher declares. `tag` is caller-chosen;
@@ -36,12 +38,14 @@ pub struct ElementLayout {
 }
 
 pub struct RawTreiberStack {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     layout: ElementLayout,
     next_offset: usize,
     slots_offset: usize,
+    /// The bump cursor's limit, the capacity, as a take reads it.
+    bump: crate::bump::Limit,
 }
 
 unsafe impl Send for RawTreiberStack {}
@@ -60,7 +64,8 @@ impl RawTreiberStack {
             path.as_ref(),
             stack_file_size(capacity, layout.slot_size),
             |ptr| unsafe { Self::init_region(ptr, capacity, &layout) },
-            |ptr| unsafe { (*(ptr as *const StackHeader)).magic == STACK_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const StackHeader)).magic) },
+            u64::from(STACK_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, StackError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity, layout)
@@ -89,8 +94,13 @@ impl RawTreiberStack {
         Self::check_shape(capacity, &layout);
         let total = stack_file_size(capacity, layout.slot_size);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(StackError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(StackError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, capacity, layout)
@@ -130,17 +140,20 @@ impl RawTreiberStack {
         file: File, mmap: MmapMut, capacity: usize, layout: ElementLayout,
     ) -> Result<Self, StackError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const StackHeader) };
-        if hdr.magic != STACK_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size != layout.slot_size as u32
-            || hdr.layout_tag != layout.tag
-            || hdr.alignment != layout.alignment as u32
-        {
-            return Err(StackError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", u64::from(hdr.magic), u64::from(STACK_MAGIC)),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("slot size", u64::from(hdr.slot_size), layout.slot_size as u64),
+            ("layout tag", hdr.layout_tag, layout.tag),
+            ("alignment", u64::from(hdr.alignment), layout.alignment as u64),
+        ])
+        .map_err(StackError::LayoutMismatch)?;
         let next_offset = size_of::<StackHeader>();
         let slots_offset = next_offset + capacity * size_of::<AtomicU32>();
-        Ok(Self { _file: file, mmap, capacity, layout, next_offset, slots_offset })
+        Ok(Self {
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, layout, next_offset, slots_offset,
+            bump: crate::bump::Limit::new(capacity as u64),
+        })
     }
 
     #[inline]
@@ -166,25 +179,40 @@ impl RawTreiberStack {
         unsafe { base.add(idx * self.layout.slot_size) as *mut u8 }
     }
 
-    fn acquire_slot(&self) -> Result<u32, StackError> {
+    /// A free slot's index, from the free list, else from the bump cursor;
+    /// refuses when the free-list head holds [`STACK_EXHAUSTED`], read with
+    /// no locked operation, or the cursor refused.
+    fn acquire_slot(&self) -> Result<u32, Refusal> {
         loop {
             let head = self.header().free_head.load(Ordering::Acquire);
             let (counter, idx) = unpack(head);
-            if idx == STACK_NIL { break; }
-            let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
-            let new_head = pack(counter.wrapping_add(1), next_idx);
-            if self.header().free_head.compare_exchange(
-                head, new_head, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
-                return Ok(idx);
+            // Both tests compare with STACK_EXHAUSTED, so one compare's flags
+            // serve them; above it is STACK_NIL, the empty list.
+            if idx < STACK_EXHAUSTED {
+                let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
+                let new_head = pack(counter.wrapping_add(1), next_idx);
+                if self.header().free_head.compare_exchange(
+                    head, new_head, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok() {
+                    return Ok(idx);
+                }
+                continue;
             }
+            if idx == STACK_EXHAUSTED {
+                return Err(Refusal::Recorded);
+            }
+            break;
         }
-        let idx = self.header().bump_next.fetch_add(1, Ordering::AcqRel);
-        if (idx as usize) >= self.capacity {
-            self.header().bump_next.fetch_sub(1, Ordering::AcqRel);
-            return Err(StackError::Full);
-        }
-        Ok(idx)
+        crate::bump::take32(&self.header().bump_next, &self.bump).ok_or(Refusal::Counter)
+    }
+
+    /// The return of a push the bump cursor refused: marks the free-list
+    /// head exhausted. Out of line, so a push holds nothing across a call.
+    #[cold]
+    #[inline(never)]
+    fn refuse_push(&self) -> Result<(), StackError> {
+        mark_exhausted(&self.header().free_head);
+        Err(StackError::Full)
     }
 
     fn release_slot(&self, idx: u32) {
@@ -203,13 +231,17 @@ impl RawTreiberStack {
 
     /// Push `bytes` as one element. `bytes` is at most `slot_size`
     /// long; the rest of the slot is zeroed. Returns `Err(Full)` at
-    /// capacity and `Err(LayoutMismatch)` for a payload longer than a
+    /// capacity and `Err(PayloadTooLarge)` for a payload longer than a
     /// slot.
     pub fn push(&self, bytes: &[u8]) -> Result<(), StackError> {
         if bytes.len() > self.layout.slot_size {
-            return Err(StackError::LayoutMismatch);
+            return Err(StackError::PayloadTooLarge);
         }
-        let idx = self.acquire_slot()?;
+        let idx = match self.acquire_slot() {
+            Ok(i) => i,
+            Err(Refusal::Recorded) => return Err(StackError::Full),
+            Err(Refusal::Counter) => return self.refuse_push(),
+        };
         let dst = self.slot(idx as usize);
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
@@ -346,7 +378,7 @@ mod tests {
         assert_eq!(s.pop(&mut out), Some(16));
         assert_eq!(&out[..3], &[0xAB; 3]);
         assert_eq!(&out[3..], &[0u8; 13]);
-        assert!(matches!(s.push(&[0; 17]), Err(StackError::LayoutMismatch)));
+        assert!(matches!(s.push(&[0; 17]), Err(StackError::PayloadTooLarge)));
     }
 
     #[test]
@@ -361,6 +393,27 @@ mod tests {
         s.push(&[3; 8]).unwrap();
     }
 
+    /// The push a raw stack's bump cursor refuses puts the exhausted mark in
+    /// its free-list head; a later push refuses from the mark without moving
+    /// the cursor, and a slot a pop releases onto the mark is taken again.
+    #[test]
+    fn an_exhausted_raw_stack_refuses_from_its_free_list_head() {
+        let p = tmp("exhausted");
+        let s = RawTreiberStack::create(&p, 2, layout(8)).unwrap();
+        s.push(&[1; 8]).unwrap();
+        s.push(&[2; 8]).unwrap();
+        let free = || unpack(s.header().free_head.load(Ordering::Acquire)).1;
+        assert_eq!(free(), STACK_NIL, "taking the last slot leaves the list empty, unmarked");
+        assert!(matches!(s.push(&[3; 8]), Err(StackError::Full)));
+        assert_eq!(free(), STACK_EXHAUSTED, "the refused push left the mark");
+        assert!(matches!(s.push(&[3; 8]), Err(StackError::Full)));
+        assert_eq!(s.header().bump_next.load(Ordering::Acquire), 2, "a refusal from the mark moves no counter");
+        let mut out = [0u8; 8];
+        assert_eq!(s.pop(&mut out), Some(8));
+        s.push(&[3; 8]).unwrap();
+        assert_eq!(free(), STACK_EXHAUSTED, "the list empties back to the mark");
+    }
+
     #[test]
     fn attach_checks_capacity_slot_size_alignment_and_tag() {
         let p = tmp("attach");
@@ -372,20 +425,20 @@ mod tests {
         assert_eq!(opened.approx_len(), 1);
         assert!(matches!(
             RawTreiberStack::create(&p, 4, layout(16)),
-            Err(StackError::LayoutMismatch)
+            Err(StackError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 8, wanted: 4 }))
         ));
         assert!(matches!(
             RawTreiberStack::open(&p, 8, ElementLayout { slot_size: 16, alignment: 4, tag: layout(16).tag }),
-            Err(StackError::LayoutMismatch)
+            Err(StackError::LayoutMismatch(crate::layout::Mismatch { field: "alignment", found: 8, wanted: 4 }))
         ));
         assert!(matches!(
             RawTreiberStack::open(&p, 8, ElementLayout { tag: 1, ..layout(16) }),
-            Err(StackError::LayoutMismatch)
+            Err(StackError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("layout tag", layout(16).tag, 1)
         ));
         let missing = tmp("absent");
         assert!(matches!(
             RawTreiberStack::open(&missing, 8, layout(16)),
-            Err(StackError::IoError(std::io::ErrorKind::NotFound))
+            Err(StackError::IoError(e)) if e.kind() == std::io::ErrorKind::NotFound
         ));
     }
 

@@ -50,15 +50,36 @@ const _: () = {
     assert!(size_of::<CMSHeader>() == 64);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CMSError {
     InvalidConfig,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for CMSError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidConfig => write!(f, "the sketch needs a depth and a width of at least 1"),
+            Self::LayoutMismatch(m) => write!(f, "a sketch of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CMSError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::InvalidConfig | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for CMSError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub fn cms_file_size(d: u32, w: u32) -> usize {
@@ -90,7 +111,7 @@ fn fmix64(mut h: u64) -> u64 {
 }
 
 pub struct SharedCountMinSketch {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     d: u32,
     w: u32,
@@ -135,7 +156,8 @@ impl SharedCountMinSketch {
             path.as_ref(),
             cms_file_size(d, w),
             |ptr| unsafe { Self::init_region(ptr, d, w) },
-            |ptr| unsafe { (*(ptr as *const CMSHeader)).magic == CMS_MAGIC },
+            |ptr| unsafe { (*(ptr as *const CMSHeader)).magic },
+            CMS_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, CMSError::LayoutMismatch))?;
         Self::from_region(file, mmap, d, w)
@@ -161,11 +183,14 @@ impl SharedCountMinSketch {
     /// config.
     fn from_region(file: File, mmap: MmapMut, d: u32, w: u32) -> Result<Self, CMSError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const CMSHeader) };
-        if hdr.magic != CMS_MAGIC || hdr.d != d || hdr.w != w {
-            return Err(CMSError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, CMS_MAGIC),
+            ("depth", u64::from(hdr.d), u64::from(d)),
+            ("width", u64::from(hdr.w), u64::from(w)),
+        ])
+        .map_err(CMSError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, d, w,
+            _file: crate::region_file::MappedFile::kept(file), mmap, d, w,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -176,8 +201,13 @@ impl SharedCountMinSketch {
     ) -> Result<Self, CMSError> {
         let total = cms_file_size(expected_d, expected_w);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(CMSError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(CMSError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_d, expected_w)
@@ -327,7 +357,7 @@ mod tests {
         assert_eq!(cms2.estimate_count(b"key"), 2, "attach zeroed live counts");
         assert!(matches!(
             SharedCountMinSketch::create(&p, 2, 256),
-            Err(CMSError::LayoutMismatch),
+            Err(CMSError::LayoutMismatch(crate::layout::Mismatch { field: "depth", found: 4, wanted: 2 })),
         ));
 
         cms2.reset();
@@ -339,14 +369,14 @@ mod tests {
     #[test]
     fn invalid_config_rejected() {
         let p = tmp("invalid");
-        assert_eq!(
+        assert!(matches!(
             SharedCountMinSketch::create(&p, 0, 256).err(),
             Some(CMSError::InvalidConfig)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             SharedCountMinSketch::create(&p, 4, 0).err(),
             Some(CMSError::InvalidConfig)
-        );
+        ));
     }
 
     #[test]
@@ -444,11 +474,23 @@ mod tests {
         let _w = SharedCountMinSketch::create(&p, 4, 256).unwrap();
         assert!(matches!(
             SharedCountMinSketch::open(&p, 5, 256),
-            Err(CMSError::LayoutMismatch)
+            Err(CMSError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new(
+                "length",
+                cms_file_size(4, 256) as u64,
+                cms_file_size(5, 256) as u64,
+            )
         ));
         assert!(matches!(
             SharedCountMinSketch::open(&p, 4, 512),
-            Err(CMSError::LayoutMismatch)
+            Err(CMSError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new(
+                "length",
+                cms_file_size(4, 256) as u64,
+                cms_file_size(4, 512) as u64,
+            )
+        ));
+        assert!(matches!(
+            SharedCountMinSketch::open(&p, 2, 256),
+            Err(CMSError::LayoutMismatch(crate::layout::Mismatch { field: "depth", found: 4, wanted: 2 }))
         ));
     }
 

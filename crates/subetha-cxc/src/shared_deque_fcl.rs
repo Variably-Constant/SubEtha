@@ -1,9 +1,8 @@
 //! `SharedDequeFcl` - Fat Chase-Lev: counter-only Chase-Lev with
 //! `K_inner = 3` items per slot.
 //!
-//! This primitive answers the design-cube question "is there middle
-//! ground between Chase-Lev (`K_inner=1`, counter-only) and KHL
-//! (`K_inner=3`, per-slot atomic)?". The answer is **yes**: Chase-
+//! This primitive lies between Chase-Lev (`K_inner=1`, counter-only) and
+//! KHL (`K_inner=3`, per-slot atomic): Chase-
 //! Lev's safety proof never required `K_inner = 1`; it only required
 //! that the producer's bottom store be Release-fenced after the slot
 //! bytes are written. With `K_inner = 3` the protocol becomes:
@@ -27,8 +26,8 @@
 //! | Primitive | Producer atomics |
 //! |---|---:|
 //! | `SharedDeque<u64>` (Chase-Lev `K_inner=1`) | 64 Release fences + 64 Relaxed bottom stores + 64 top loads |
-//! | `SharedDequeKhpd::publish_batch` | 22 slot Release-stores on state + 1 `fetch_add` (`LOCK XADD`) |
-//! | `SharedDequeLoh::publish_batch` | 64 slot Release-stores on sequence + 1 `LOCK XADD` |
+//! | `SharedDequeKhpd::publish_batch` | 22 slot Release-stores on state + 1 compare-and-swap on `tail` |
+//! | `SharedDequeLoh::publish_batch` | 64 slot Release-stores on sequence + 1 compare-and-swap on `tail` |
 //! | `SharedDequeKhl::publish_batch` | 22 slot Acquire-loads on sequence + 22 slot Release-stores on sequence + 1 Release-store on owner-private tail |
 //! | **`SharedDequeFcl::publish_batch`** | **1 top Acquire-load + 22 cache-line writes + 1 Release fence + 1 Relaxed bottom store** |
 //!
@@ -72,7 +71,7 @@ use std::io;
 use std::path::Path;
 
 use crate::shared_deque::{DequeError, SharedDeque};
-use crate::shared_deque_khpd::{FatLineItem, LineItem, PushError, LINE_ITEMS};
+use crate::shared_deque_khpd::{FatLineItem, LineItem, LINE_ITEMS};
 
 /// MMF-backed Fat Chase-Lev deque. Counter-only Chase-Lev protocol
 /// with `K_inner = 3` items per slot, single owner, N thieves.
@@ -174,12 +173,6 @@ impl SharedDequeFcl {
     }
 }
 
-impl From<PushError> for DequeError {
-    fn from(e: PushError) -> Self {
-        DequeError::Io(format!("Fcl pack: {e:?}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,7 +227,7 @@ mod tests {
         let err = d
             .publish_batch(&[u32_item(99)])
             .expect_err("publish past capacity");
-        assert_eq!(err, DequeError::Full);
+        assert!(matches!(err, DequeError::Full), "{err:?}");
     }
 
     #[test]

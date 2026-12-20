@@ -33,17 +33,19 @@ slab is untouched and no existing user pays for versioning.
 - **`T: Copy + 'static`**, as the slab asks. No `Default`: a record
   with a 160-byte array is what this is for.
 - **`D` is the chain depth and the caller's**, fixed at the type. A
-  slot holds `D` stamped copies of `T` plus a count, rounded up to
-  whole cache lines as every slab slot is; a 168-byte record at `D = 4`
-  takes a 768-byte slot.
+  chain holds `D` stamped copies of `T` plus a count, and a slab slot
+  holds two copies of its value plus a 16-byte prefix, rounded up to
+  whole cache lines; a 168-byte record at `D = 4` takes a 1536-byte
+  slot.
 - **A full chain sweeps before it refuses.** A push into a full chain
   first drops every version no pin can reach, then pushes into the
   room that makes. Only when every version is still reachable by a
   live pin does it refuse with `VersionedSlabError::Pinned`. See below.
-- **One writer per slot, any number of readers.** A push is a
-  read-modify-write of the whole slot under the slab's SeqLock, so two
-  writers on one slot lose an update to each other exactly as on
-  `SharedSlab`. Readers never see a half-written chain.
+- **One writer per slot, any number of readers.** A push reads the
+  slot's whole chain and writes it back through the slab, so two
+  writers on one slot can lose a version to each other: the second
+  chain written replaces the first. Readers never see a half-written
+  chain.
 - **Reclaimable is `died <= horizon`**, the horizon being the newest
   epoch no reader holds. A version superseded at the horizon itself is
   reachable by no pin, because a pin sees `born <= pin < died`.
@@ -223,8 +225,9 @@ t.publish();
   holding the oldest reachable version releases; retrying under the
   same pins fails identically.
 
-- **Two threads writing one slot.** A push reads and writes the whole
-  slot; the SeqLock detects a torn read, not a torn write. Serialize
+- **Two threads writing one slot.** A push reads the whole chain and
+  writes it back, and the slab takes the second chain written over the
+  first, so a version can be lost with nothing reporting it. Serialize
   the writer per slot.
 
 - **A separate epoch table per structure.** An index on one table and

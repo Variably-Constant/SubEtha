@@ -9,7 +9,7 @@
 //!   load sits in a band with no wake set, it takes the set from the cache
 //!   or measures it: the wake latency of a spin, of each monitor state and
 //!   of each park kind, filed under the band that reading named.
-//! - [`plan_for`] answers the plan for the calling thread's core class, the
+//! - [`plan_for`] returns the plan for the calling thread's core class, the
 //!   current band and a park kind. Where there is none, a wait keeps
 //!   0.5.1's fixed ladder.
 //! - A fact is the smallest statistic of five windows run back to back,
@@ -55,10 +55,10 @@ const PAUSE_BLOCKS: usize = 9;
 const PAUSE_BLOCK: u32 = 10_000;
 /// The sweep requests 2^0 through 2^SWEEP_TOP timer units.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-const SWEEP_TOP: u32 = 21;
+pub(crate) const SWEEP_TOP: u32 = 21;
 /// Reads of each sweep request; the request keeps their median.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-const SWEEP_READS: usize = 5;
+pub(crate) const SWEEP_READS: usize = 5;
 /// Round trips one wake window runs; the window keeps their median.
 const TRIPS: u64 = 101;
 /// The gap between a spin or monitor waiter reporting ready and the store.
@@ -71,6 +71,15 @@ const PARK_GAP: Duration = Duration::from_micros(500);
 const TRIP_BOUND: Duration = Duration::from_millis(500);
 /// How often the background thread reads the machine's load.
 const LOAD_PERIOD: Duration = Duration::from_secs(1);
+/// The span of the background thread's first load reading, so a process
+/// waits in its own band a tenth of a second after its first wait.
+const FIRST_READING: Duration = Duration::from_millis(100);
+/// The cache record of the band the host's last load reading took, which
+/// a process waits in until its own first reading.
+const LOAD_BAND_FILE: &str = "wait-load-band.txt";
+/// The class and record names of [`LOAD_BAND_FILE`]'s record.
+const LOAD_BAND_CLASS: &str = "host";
+const LOAD_BAND_RECORD: &str = "load band";
 /// The cache's record format.
 const SCHEMA: u32 = 3;
 /// The value a storer leaves on the line when it abandons its window.
@@ -125,6 +134,10 @@ struct Window {
     busy: Option<f64>,
 }
 
+/// The words that open a fact's refusal when its windows spread past their
+/// median, which is what noise on the host does to a measurement.
+const SPREAD_REFUSAL: &str = "the windows spread";
+
 /// The fact `windows` give: the smallest statistic, with its window's busy
 /// reading. `Err` when a statistic is not finite, or when the largest minus
 /// the smallest exceeds their median.
@@ -140,7 +153,7 @@ fn take(windows: &[Window]) -> Result<Fact, String> {
     let median = sorted[(sorted.len() - 1) / 2];
     let spread = sorted[sorted.len() - 1] - sorted[0];
     if spread > median {
-        return Err(format!("the windows spread {spread} past their median {median}: {sorted:?}"));
+        return Err(format!("{SPREAD_REFUSAL} {spread} past their median {median}: {sorted:?}"));
     }
     Ok(Fact { value: least.statistic, busy: least.busy })
 }
@@ -341,6 +354,10 @@ fn sweep_window(family: MonitorFamily) -> Result<[f64; 3], String> {
                     let token = Waitpkg::on_this_host().ok_or("this host has no WAITPKG")?;
                     token.wait(&line.0, || true, state, first.wrapping_add(u64::from(request.get())));
                 }
+                MonitorFamily::Tpause(state) => {
+                    let token = Waitpkg::on_this_host().ok_or("this host has no WAITPKG")?;
+                    token.pause(state, first.wrapping_add(u64::from(request.get())));
+                }
                 MonitorFamily::ArmWfe => return Err("WFE has no timer to sweep".to_string()),
             }
             *read = stamp().wrapping_sub(first);
@@ -449,14 +466,16 @@ fn wakes_in_bounds(wakes: &WakeSet, rate_per_us: f64, processors: u32) -> Result
 }
 
 /// The monitor states this host measures: `MWAITX` with each hint, `UMWAIT`
-/// at C0.1, or `WFE`. None where the host has no family or the environment
-/// switched the monitor off.
+/// and `TPAUSE` slices at C0.1, or `WFE`. None where the host has no family
+/// or the environment switched the monitor off.
 fn monitor_states() -> Vec<MonitorFamily> {
     match monitor_wait_kind() {
         Some(MonitorWaitKind::Mwaitx) => {
             vec![MonitorFamily::Mwaitx(MwaitxHint::C0), MonitorFamily::Mwaitx(MwaitxHint::C1)]
         }
-        Some(MonitorWaitKind::Waitpkg) => vec![MonitorFamily::Waitpkg(UserWait::C01)],
+        Some(MonitorWaitKind::Waitpkg) => {
+            vec![MonitorFamily::Waitpkg(UserWait::C01), MonitorFamily::Tpause(UserWait::C01)]
+        }
         Some(MonitorWaitKind::ArmWfe) => vec![MonitorFamily::ArmWfe],
         None => Vec::new(),
     }
@@ -521,7 +540,7 @@ impl Spent {
 
 /// The calling thread's processor time, where the platform reports it.
 #[cfg(unix)]
-fn thread_cpu() -> Option<Duration> {
+pub(crate) fn thread_cpu() -> Option<Duration> {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `now` is a valid timespec for the call to write.
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
@@ -530,7 +549,7 @@ fn thread_cpu() -> Option<Duration> {
 
 /// The calling thread's processor time, where the platform reports it.
 #[cfg(windows)]
-fn thread_cpu() -> Option<Duration> {
+pub(crate) fn thread_cpu() -> Option<Duration> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 
@@ -548,7 +567,7 @@ fn thread_cpu() -> Option<Duration> {
 
 /// The calling thread's processor time, where the platform reports it.
 #[cfg(not(any(unix, windows)))]
-fn thread_cpu() -> Option<Duration> {
+pub(crate) fn thread_cpu() -> Option<Duration> {
     None
 }
 
@@ -741,7 +760,7 @@ fn wait_trips(
 }
 
 /// One wake window: [`TRIPS`] round trips of a stamped store `gap` cycles
-/// after the waiter reports ready, each abandoned past `bound`, answering
+/// after the waiter reports ready, each abandoned past `bound`, returning
 /// the median cycles from the stamp to the waiter's return. Adds its
 /// threads' processor time to `spent`.
 fn wake_window(
@@ -876,32 +895,48 @@ fn measure_wakes(
 }
 
 /// The monitor facts of `family` from a class's timers, with its wake. `None`
-/// for a timed family whose timer was not taken.
+/// for a timed family whose timer was not taken. A `Tpause` phase starts at
+/// its shortest pause, so its wake is its timer's floor rather than the
+/// measured wake, which depends on how long the phase had run.
 fn monitor_facts(intrinsic: &Intrinsic, family: MonitorFamily, wake: f64) -> Option<MonitorFacts> {
-    let (floor_cycles, units_per_cycle) = match family {
-        MonitorFamily::ArmWfe => (0, 1.0),
-        MonitorFamily::Mwaitx(_) | MonitorFamily::Waitpkg(_) => {
-            let timer = intrinsic.timers.iter().find(|timer| timer.family == family)?;
-            (timer.guard_floor.value as u64, 1.0 / timer.cycles_per_unit.value)
-        }
+    if family == MonitorFamily::ArmWfe {
+        return Some(MonitorFacts { family, wake: wake as u64, floor_cycles: 0, units_per_cycle: 1.0 });
+    }
+    let timer = intrinsic.timers.iter().find(|timer| timer.family == family)?;
+    let wake = if matches!(family, MonitorFamily::Tpause(_)) { timer.floor.value } else { wake };
+    Some(MonitorFacts {
+        family,
+        wake: wake as u64,
+        floor_cycles: timer.guard_floor.value as u64,
+        units_per_cycle: 1.0 / timer.cycles_per_unit.value,
+    })
+}
+
+/// The monitor state a plan takes from a class's timers and one band's
+/// wakes: the lowest wake among the monitor states that have their facts,
+/// and `TPAUSE` slices only where none has them.
+fn monitor_of(intrinsic: &Intrinsic, wakes: &WakeSet) -> Option<MonitorFacts> {
+    let lowest = |pausing: bool| {
+        wakes
+            .monitor
+            .iter()
+            .filter(|(family, _)| matches!(family, MonitorFamily::Tpause(_)) == pausing)
+            .filter_map(|(family, wake)| monitor_facts(intrinsic, *family, wake.value))
+            .min_by_key(|facts| facts.wake)
     };
-    Some(MonitorFacts { family, wake: wake as u64, floor_cycles, units_per_cycle })
+    lowest(false).or_else(|| lowest(true))
 }
 
 /// The plan for a `park` wait from a class's intrinsic facts and one band's
-/// wake set, with the monitor state of the lowest wake among those that have
-/// their facts. `None` when the set has no park of that kind, or when the
-/// hold, the park's wake less the spin's, lies outside 1 cycle to 1 ms.
+/// wake set, with the monitor state [`monitor_of`] takes. `None` when the
+/// set has no park of that kind, or when the hold, the park's wake less the
+/// spin's, lies outside 1 cycle to 1 ms.
 fn plan_of(intrinsic: &Intrinsic, wakes: &WakeSet, park: ParkKind, overrides: &Overrides) -> Option<Plan> {
     let park_wake = wakes.park.iter().find(|(kind, _)| *kind == park)?.1.value;
     if !within(duration_bounds(intrinsic.rate_per_us.value), park_wake - wakes.spin.value) {
         return None;
     }
-    let monitor = wakes
-        .monitor
-        .iter()
-        .filter_map(|(family, wake)| monitor_facts(intrinsic, *family, wake.value))
-        .min_by_key(|facts| facts.wake);
+    let monitor = monitor_of(intrinsic, wakes);
     let facts = Facts {
         pause_cycles: intrinsic.pause.value,
         spin_wake: wakes.spin.value as u64,
@@ -1038,7 +1073,7 @@ fn current_processor() -> Option<(u16, u32)> {
 /// The processor group and number the calling thread is running on.
 #[cfg(target_os = "linux")]
 fn current_processor() -> Option<(u16, u32)> {
-    // SAFETY: sched_getcpu has no precondition; it answers -1 on failure.
+    // SAFETY: sched_getcpu has no precondition; it returns -1 on failure.
     let number = unsafe { libc::sched_getcpu() };
     (number >= 0).then_some((0, number as u32))
 }
@@ -1083,6 +1118,8 @@ fn family_name(family: MonitorFamily) -> &'static str {
         MonitorFamily::Waitpkg(UserWait::C01) => "umwait-c0.1",
         MonitorFamily::Waitpkg(UserWait::C02) => "umwait-c0.2",
         MonitorFamily::ArmWfe => "wfe",
+        MonitorFamily::Tpause(UserWait::C01) => "tpause-c0.1",
+        MonitorFamily::Tpause(UserWait::C02) => "tpause-c0.2",
     }
 }
 
@@ -1093,6 +1130,8 @@ fn family_from_name(name: &str) -> Result<MonitorFamily, String> {
         MonitorFamily::Waitpkg(UserWait::C01),
         MonitorFamily::Waitpkg(UserWait::C02),
         MonitorFamily::ArmWfe,
+        MonitorFamily::Tpause(UserWait::C01),
+        MonitorFamily::Tpause(UserWait::C02),
     ]
     .into_iter()
     .find(|family| family_name(*family) == name)
@@ -1142,6 +1181,18 @@ fn band_file(label: &str, band: LoadBand) -> String {
 
 fn band_record(band: LoadBand) -> String {
     format!("band {}", band_name(band))
+}
+
+/// The band a [`LOAD_BAND_FILE`] record's body, one [`band_record`] line,
+/// names.
+fn parse_load_band(body: &[Vec<&str>]) -> Result<LoadBand, String> {
+    match body {
+        [line] if line.len() == 2 && line[0] == "band" => LoadBand::ALL
+            .into_iter()
+            .find(|&band| band_name(band) == line[1])
+            .ok_or_else(|| format!("no band is named {}", line[1])),
+        _ => Err("a load band record is one line: band <name>".to_string()),
+    }
 }
 
 /// A fact as the cache writes it: the value, then the busy reading or `-`.
@@ -1290,13 +1341,19 @@ fn parse_wakes(body: &[Vec<&str>]) -> Result<WakeSet, String> {
 }
 
 /// Writes `text` to `name` in `dir` under a temporary name, then renames it
-/// into place, so a reader finds a whole record.
+/// into place, so a reader finds a whole record. The temporary name carries
+/// the writer's pid and start stamp, and a temporary file of `name` whose
+/// writer is gone, left by a process that died between its write and its
+/// rename, is removed first.
 fn write_record(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
+    let swept = remove_dead_temporaries(dir, name);
     let target = dir.join(name);
+    let me = crate::process_identity::current();
     let temporary = dir.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
+        "{name}.{}.{}.{}.tmp",
+        crate::process_identity::holder_pid(me),
+        crate::process_identity::holder_stamp(me),
         WRITES.fetch_add(1, Ordering::Relaxed)
     ));
     let outcome = std::fs::write(&temporary, text)
@@ -1306,13 +1363,68 @@ fn write_record(dir: &Path, name: &str, text: &str) -> Result<(), String> {
                 format!("renaming {} to {}: {e}", temporary.display(), target.display())
             })
         });
-    match outcome {
-        Ok(()) => Ok(()),
-        Err(reason) => match std::fs::remove_file(&temporary) {
-            Ok(()) => Err(reason),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(reason),
-            Err(e) => Err(format!("{reason}; {} was left: {e}", temporary.display())),
-        },
+    let reason = match (outcome, swept) {
+        (Ok(()), Ok(())) => return Ok(()),
+        (Ok(()), Err(sweep)) => return Err(format!("the record was written; {sweep}")),
+        (Err(reason), Ok(())) => reason,
+        (Err(reason), Err(sweep)) => format!("{reason}; {sweep}"),
+    };
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => Err(reason),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(reason),
+        Err(e) => Err(format!("{reason}; {} was left: {e}", temporary.display())),
+    }
+}
+
+/// Remove each temporary file of `name` in `dir` whose writer is gone (see
+/// [`temporary_writer`]): its pid names no process, or names one started at
+/// another time. A writer that lives keeps its file. What could not be
+/// listed or removed comes back as the error.
+fn remove_dead_temporaries(dir: &Path, name: &str) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("listing {}: {e}", dir.display()))?;
+    let prefix = format!("{name}.");
+    let mut failures = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failures.push(format!("reading an entry of {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let file = entry.file_name();
+        let writer = file.to_str().and_then(|file| temporary_writer(file, &prefix));
+        let Some((pid, stamp)) = writer else { continue };
+        if crate::process_identity::gone(pid, stamp) {
+            let path = entry.path();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failures.push(format!("removing {}: {e}", path.display())),
+            }
+        }
+    }
+    if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
+}
+
+/// The writer a temporary file of a record names: its pid and start stamp
+/// from `<prefix><pid>.<stamp>.<n>.tmp`, or its pid with the start unknown
+/// (0) from `<prefix><pid>.<n>.tmp`; `None` for any other file.
+fn temporary_writer(file: &str, prefix: &str) -> Option<(u32, u32)> {
+    let number = |text: &str| -> Option<u32> {
+        if text.is_empty() {
+            return None;
+        }
+        text.bytes().try_fold(0u32, |n, digit| {
+            if digit.is_ascii_digit() { n.checked_mul(10)?.checked_add(u32::from(digit - b'0')) } else { None }
+        })
+    };
+    let middle = file.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+    let fields: Vec<&str> = middle.split('.').collect();
+    match fields[..] {
+        [pid, stamp, n] if number(n).is_some() => Some((number(pid)?, number(stamp)?)),
+        [pid, n] if number(n).is_some() => Some((number(pid)?, 0)),
+        _ => None,
     }
 }
 
@@ -1445,18 +1557,24 @@ impl Calibrator {
         });
     }
 
-    /// The calibration thread's loop: each class's intrinsic facts, then a
-    /// load reading every [`LOAD_PERIOD`] and each class's wake set for a
-    /// band it has not taken. A reading never spans a measurement.
+    /// The calibration thread's loop: the band the host's last reading took,
+    /// from the cache, then each class's intrinsic facts, then a load reading
+    /// after [`FIRST_READING`] and every [`LOAD_PERIOD`] after that, and each
+    /// class's wake set for a band it has not taken. A reading never spans a
+    /// measurement. A reading whose band differs from the one this thread
+    /// last stored is written to the cache.
     fn run(&self) {
+        let mut stored = self.take_cached_band();
         for index in 0..self.classes.len() {
             self.take_intrinsic(index);
         }
         let Some(mut earlier) = CpuTimes::read() else {
             return;
         };
+        let mut period = FIRST_READING;
         loop {
-            std::thread::sleep(LOAD_PERIOD);
+            std::thread::sleep(period);
+            period = LOAD_PERIOD;
             let Some(now) = CpuTimes::read() else {
                 continue;
             };
@@ -1468,6 +1586,10 @@ impl Calibrator {
             let band = LoadBand::of(busy, now.processors());
             self.busy.store(Some(Arc::new(busy)));
             self.band.store(band_slot(band), Ordering::Relaxed);
+            if stored != Some(band) {
+                self.store_band(band);
+                stored = Some(band);
+            }
             let mut measured = false;
             for index in 0..self.classes.len() {
                 measured |= self.take_band(index, band);
@@ -1475,6 +1597,24 @@ impl Calibrator {
             if measured && let Some(after) = CpuTimes::read() {
                 earlier = after;
             }
+        }
+    }
+
+    /// Set the band slot to the band the cache records for the host's last
+    /// load reading, so waits use that band's plans until this process's
+    /// first reading: that band, or `None` when the cache holds none.
+    fn take_cached_band(&self) -> Option<LoadBand> {
+        let band = self.cached(LOAD_BAND_FILE, LOAD_BAND_CLASS, LOAD_BAND_RECORD, parse_load_band)?;
+        self.band.store(band_slot(band), Ordering::Relaxed);
+        Some(band)
+    }
+
+    /// Write `band` to the cache as the band of the host's last load
+    /// reading; a failure is noted.
+    fn store_band(&self, band: LoadBand) {
+        let text = record_text(&self.key, LOAD_BAND_CLASS, LOAD_BAND_RECORD, &[band_record(band)]);
+        if let Err(reason) = self.store(LOAD_BAND_FILE, &text) {
+            self.note(format!("{LOAD_BAND_FILE}: {reason}"));
         }
     }
 
@@ -1705,7 +1845,8 @@ pub fn plan_for(park: ParkKind) -> Option<Plan> {
 /// Where calibration stands in this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// `SUBETHA_WAIT_CALIBRATION=off`.
+    /// `SUBETHA_WAIT_CALIBRATION=off`, or
+    /// [`turn_off_wait_calibration`](crate::wait_active::turn_off_wait_calibration).
     Off,
     /// No wait has started it, or its thread is starting.
     NotStarted,
@@ -2138,6 +2279,112 @@ mod tests {
         assert_eq!(plan.monitor, None);
     }
 
+    /// `TPAUSE` slices take the phase only where no monitor state has its
+    /// facts, and start at the shortest pause rather than the measured wake.
+    #[test]
+    fn tpause_slices_take_the_phase_only_where_no_monitor_holds() {
+        let none = Overrides::default();
+        let timer = |family, floor| Timer {
+            family,
+            floor: fact(floor),
+            guard_floor: fact(floor + 50.0),
+            cycles_per_unit: fact(1.0),
+        };
+        let umwait = timer(MonitorFamily::Waitpkg(UserWait::C01), 700.0);
+        let tpause = timer(MonitorFamily::Tpause(UserWait::C01), 600.0);
+        let wakes = WakeSet {
+            monitor: vec![
+                (MonitorFamily::Waitpkg(UserWait::C01), fact(1_800.0)),
+                (MonitorFamily::Tpause(UserWait::C01), fact(9_000.0)),
+            ],
+            ..wakes()
+        };
+
+        let both = Intrinsic { timers: vec![umwait, tpause], ..intrinsic() };
+        assert_eq!(
+            monitor_of(&both, &wakes),
+            Some(MonitorFacts {
+                family: MonitorFamily::Waitpkg(UserWait::C01),
+                wake: 1_800,
+                floor_cycles: 750,
+                units_per_cycle: 1.0,
+            }),
+            "a monitor that holds takes the phase over the slices"
+        );
+
+        let tpause_only = Intrinsic { timers: vec![tpause], ..intrinsic() };
+        assert_eq!(
+            monitor_of(&tpause_only, &wakes),
+            Some(MonitorFacts {
+                family: MonitorFamily::Tpause(UserWait::C01),
+                wake: 600,
+                floor_cycles: 650,
+                units_per_cycle: 1.0,
+            }),
+            "the slices start at the 600-cycle floor, not the 9,000-cycle measured wake"
+        );
+        assert_eq!(plan_of(&tpause_only, &wakes, ParkKind::Local, &none), Some(derive(
+            &Facts {
+                pause_cycles: 57.9,
+                spin_wake: 260,
+                park_wake: 19_952,
+                monitor: monitor_of(&tpause_only, &wakes),
+                invariant_tsc: invariant_counter(),
+            },
+            &none,
+        )));
+    }
+
+    /// The band the cache records for the host's last load reading is the
+    /// band a new calibrator's waits use before its own first reading, and a
+    /// band one calibrator stores is the band the next one takes.
+    #[test]
+    fn a_cached_load_band_is_in_force_before_the_first_reading() {
+        let dir = scratch("cached-load-band");
+        let first = Calibrator::new(Ok(dir.clone()), None).expect("a calibrator");
+        assert_eq!(first.take_cached_band(), None, "an empty cache holds no band");
+        assert_eq!(first.band.load(Ordering::Relaxed), NO_BAND);
+        first.store_band(LoadBand::UnderThreeQuarters);
+        let second = Calibrator::new(Ok(dir), None).expect("a calibrator");
+        assert_eq!(second.take_cached_band(), Some(LoadBand::UnderThreeQuarters));
+        assert_eq!(second.band.load(Ordering::Relaxed), band_slot(LoadBand::UnderThreeQuarters));
+    }
+
+    /// A record's write removes the temporary files of that record whose
+    /// writer is gone, in either name form, and a reused pid's with another
+    /// start, and leaves this process's own and every other file.
+    #[test]
+    fn a_write_removes_the_temporaries_dead_writers_left() {
+        let dir = scratch("dead-temporaries");
+        let me = crate::process_identity::current();
+        let (pid, stamp) = (crate::process_identity::holder_pid(me), crate::process_identity::holder_stamp(me));
+        let other_stamp = stamp.wrapping_add(1).max(1);
+        let gone = [
+            "rec.txt.4294967294.0.tmp".to_string(),
+            "rec.txt.4294967294.7.3.tmp".to_string(),
+            format!("rec.txt.{pid}.{other_stamp}.0.tmp"),
+        ];
+        // This process's own temporary, numbered past any count of writes
+        // the record's own temporary takes in a run, yet a number the
+        // sweep reads, so the sweep judges it and keeps it.
+        let kept = [
+            format!("rec.txt.{pid}.{stamp}.{}.tmp", u32::MAX),
+            "rec.txt.other.tmp".to_string(),
+            "other.txt.4294967294.0.tmp".to_string(),
+        ];
+        for name in gone.iter().chain(&kept) {
+            std::fs::write(dir.join(name), "x").expect("a leftover");
+        }
+        write_record(&dir, "rec.txt", "record").expect("the write");
+        for name in &gone {
+            assert!(!dir.join(name).exists(), "{name} was left by a writer that is gone");
+        }
+        for name in &kept {
+            assert!(dir.join(name).exists(), "{name} is not a dead writer's");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("rec.txt")).expect("the record"), "record");
+    }
+
     #[test]
     fn a_cached_class_publishes_the_plans_of_its_cached_bands() {
         let dir = scratch("cached-class");
@@ -2171,9 +2418,63 @@ mod tests {
         std::fs::remove_dir(dir).expect("removing the test directory");
     }
 
+    /// What `measure` returns, taken again for up to `budget` while it is
+    /// refused as noise: a fact whose windows spread past their median is
+    /// the module's answer to a noisy host, so the load delays the test
+    /// instead of failing it. Any other refusal, or noise past the budget,
+    /// fails the test with the reason and the count of refusals as noise.
+    fn through_noise<T>(budget: Duration, mut measure: impl FnMut() -> Result<T, String>) -> T {
+        let deadline = Instant::now() + budget;
+        let mut noisy = 0u32;
+        loop {
+            match measure() {
+                Ok(measured) => return measured,
+                Err(reason) if reason.contains(SPREAD_REFUSAL) && Instant::now() < deadline => noisy += 1,
+                Err(reason) => panic!("{reason} (after {noisy} refusals as noise)"),
+            }
+        }
+    }
+
+    /// Windows spread past their median, as a loaded host leaves them.
+    fn noisy_windows() -> [Window; WINDOWS] {
+        [window(10.0, 0.0), window(11.0, 0.0), window(12.0, 0.0), window(13.0, 0.0), window(23.0, 0.0)]
+    }
+
+    #[test]
+    fn a_measurement_refused_as_noise_is_taken_again() {
+        let mut calls = 0;
+        let measured = through_noise(LOST, || {
+            calls += 1;
+            if calls <= 2 { take(&noisy_windows()).map(|fact| fact.value) } else { Ok(7.0) }
+        });
+        assert_eq!((measured, calls), (7.0, 3));
+    }
+
+    #[test]
+    fn a_measurement_refused_for_another_reason_fails_at_once() {
+        let mut calls = 0;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            through_noise(LOST, || {
+                calls += 1;
+                check("a spin hint", 0.0, PAUSE_BOUNDS)
+            })
+        }));
+        assert!(failed.is_err(), "a value outside its bound was taken as a measurement");
+        assert_eq!(calls, 1, "a value outside its bound was measured again as noise");
+    }
+
+    #[test]
+    fn noise_that_outlasts_the_budget_fails_naming_the_spread() {
+        let failed = std::panic::catch_unwind(|| through_noise(Duration::ZERO, || take(&noisy_windows())))
+            .expect_err("noise past the budget fails the test");
+        let text = panic_text(&*failed);
+        assert!(text.contains(SPREAD_REFUSAL), "the failure does not name the spread: {text}");
+        assert!(text.ends_with("(after 0 refusals as noise)"), "{text}");
+    }
+
     #[test]
     fn this_hosts_intrinsic_facts_lie_within_their_bounds() {
-        let intrinsic = measure_intrinsic().expect("the intrinsic facts");
+        let intrinsic = through_noise(LOST, measure_intrinsic);
         intrinsic_in_bounds(&intrinsic, u32::MAX).expect("this host's facts lie within their bounds");
         let timed = monitor_states().into_iter().filter(|family| *family != MonitorFamily::ArmWfe).count();
         assert_eq!(intrinsic.timers.len() + intrinsic.omitted.len(), timed, "{:?}", intrinsic.omitted);

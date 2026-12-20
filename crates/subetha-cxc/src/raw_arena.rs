@@ -25,14 +25,18 @@
 //!
 //! # A block's life
 //!
-//! `Unbuilt -> Free -> Writing(pid) -> Published -> Retired(epoch) -> Free`,
+//! `Unbuilt -> Free -> Writing(writer) -> Published -> Retired(epoch) -> Free`,
 //! each step one compare-and-swap on the block's state word, which carries
-//! the writer's pid or the retire epoch beside the state. A writer takes a
-//! free block, fills its payload, makes the handle reachable from whatever
-//! structure names its values, and only then publishes it; the block it
-//! replaced is retired at the epoch [`SharedEpochs::advance`] hands back,
-//! and comes free again once [`SharedEpochs::reclaim_horizon`] has passed
-//! that epoch, so a reader pinned before the replacement still reads it.
+//! the writer's pid or the retire epoch beside the state. The claim that
+//! makes a block `Writing` is one 16-byte swap of the state word and the
+//! word beside it, which records the writer's pid and start time; an arena
+//! opens only on a processor with such a swap. A
+//! writer takes a free block, fills its payload, makes the handle reachable
+//! from whatever structure names its values, and only then publishes it;
+//! the block it replaced is retired at the epoch [`SharedEpochs::advance`]
+//! hands back, and comes free again once [`SharedEpochs::reclaim_horizon`]
+//! has passed that epoch, so a reader pinned before the replacement still
+//! reads it.
 //!
 //! # Bitmaps, not lists
 //!
@@ -47,14 +51,16 @@
 //! Nothing repairs the file. When a writer finds its class empty after
 //! reclaiming, no chunk left to carve and no larger block to halve, the
 //! caller [`collect`](RawArena::collect)s: one process at a time, holding
-//! a pid-stamped slot that is reaped when its holder has died, walks the
-//! block headers from the front to the bump. An unbuilt chunk becomes
-//! free; a free or retired block gets its bit back; a published block the
-//! caller's roots do not reach is retired at the current epoch; a block a
-//! dead process was writing is published when the roots reach it, since
-//! its payload was complete before its handle became reachable, and
-//! retired when they do not. The ordinary reclaim then returns whatever
-//! no pin can see.
+//! a slot that names its pid and start time and is reaped when its holder
+//! has died, walks the block headers from the front to the bump. An
+//! unbuilt chunk becomes free; a free or retired block gets its bit back;
+//! a published block the caller's roots do not reach is retired at the
+//! current epoch; a block a dead process was writing is published when the
+//! roots reach it, since its payload was complete before its handle became
+//! reachable, and retired when they do not. The ordinary reclaim then
+//! returns whatever no pin can see. A writer is dead when its pid names no
+//! process, or names one that started after the writer did, so a reused
+//! pid never keeps a dead writer's block.
 
 use std::fs::File;
 use std::io;
@@ -64,12 +70,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::atomic_pair::AtomicPair;
 use crate::holder_table::HolderTable;
 use crate::shared_epochs::SharedEpochs;
 
 /// Format tag written last when a region is initialized, and required to
 /// match on open.
-pub const RAW_ARENA_MAGIC: u64 = 0x5241_5741_5245_4E41;
+pub const RAW_ARENA_MAGIC: u64 = 0x5241_5741_5245_4E32;
 
 /// Bytes a block gives to its header; the payload follows.
 pub const BLOCK_HEADER_BYTES: usize = 32;
@@ -120,6 +127,36 @@ fn payload_of(word: u64) -> u64 {
     word & PAYLOAD_MASK
 }
 
+/// This process's holder word, its pid and start stamp: what a claim
+/// records as a block's writer.
+#[inline]
+fn this_writer() -> u64 {
+    crate::process_identity::current()
+}
+
+/// The state of a block the holder `writer` is writing: its pid beside the
+/// tag.
+#[inline]
+fn writing_state(writer: u64) -> u64 {
+    state_word(WRITING, u64::from(crate::process_identity::holder_pid(writer)))
+}
+
+/// A block's writer and state as the one 16-byte word they make.
+#[inline]
+fn header_pair(writer: u64, state: u64) -> u128 {
+    u128::from(writer) | (u128::from(state) << 64)
+}
+
+#[inline]
+fn writer_half(pair: u128) -> u64 {
+    pair as u64
+}
+
+#[inline]
+fn state_half(pair: u128) -> u64 {
+    (pair >> 64) as u64
+}
+
 #[repr(C)]
 struct ArenaHeader {
     magic: AtomicU64,
@@ -133,9 +170,15 @@ struct ArenaHeader {
 
 const _: () = assert!(size_of::<ArenaHeader>() == COLLECTOR_OFFSET);
 
-/// The first bytes of every block.
+/// The first bytes of every block. `writer` and `state` are the low and
+/// high halves of one 16-byte [`AtomicPair`], so the claim that makes a
+/// block `Writing` records its writer in the same swap.
 #[repr(C)]
 struct BlockHeader {
+    /// The holder word of the process the block's last claim was for: its
+    /// pid and start stamp. It names the writer while the block is
+    /// `Writing`, and nothing in any other state.
+    writer: AtomicU64,
     /// The tag in the top byte, the writer's pid or the retire epoch in
     /// the rest.
     state: AtomicU64,
@@ -143,7 +186,7 @@ struct BlockHeader {
     /// Payload bytes, written by the writer before the block is
     /// published.
     len: AtomicU32,
-    _pad: [u8; 16],
+    _pad: [u8; 8],
 }
 
 const _: () = assert!(size_of::<BlockHeader>() == BLOCK_HEADER_BYTES);
@@ -163,11 +206,14 @@ impl BlockHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RawArenaError {
-    IoError(io::ErrorKind),
+    /// The operating system refused to open, size or map the file, or the
+    /// processor has no lock-free 16-byte compare-and-swap
+    /// (`ErrorKind::Unsupported`); the error carries the code and message.
+    IoError(io::Error),
     /// The region on disk was built with another capacity or class range.
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     /// A payload larger than the largest class holds.
     TooLarge { len: usize, max: usize },
     /// No free block of the class, nothing left to carve and nothing
@@ -185,15 +231,15 @@ pub enum RawArenaError {
 
 impl From<io::Error> for RawArenaError {
     fn from(e: io::Error) -> Self {
-        Self::IoError(e.kind())
+        Self::IoError(e)
     }
 }
 
 impl std::fmt::Display for RawArenaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::IoError(k) => write!(f, "I/O error: {k:?}"),
-            Self::LayoutMismatch => write!(f, "the arena on disk has another capacity or class range"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+            Self::LayoutMismatch(m) => write!(f, "an arena of another shape: {m}"),
             Self::TooLarge { len, max } => write!(f, "a payload of {len} bytes; the largest block holds {max}"),
             Self::Exhausted => write!(f, "no free block, nothing to carve and nothing to halve"),
             Self::BadHandle => write!(f, "the handle names no block of this arena"),
@@ -203,7 +249,19 @@ impl std::fmt::Display for RawArenaError {
     }
 }
 
-impl std::error::Error for RawArenaError {}
+impl std::error::Error for RawArenaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_)
+            | Self::TooLarge { .. }
+            | Self::Exhausted
+            | Self::BadHandle
+            | Self::NotWriting
+            | Self::Corrupt { .. } => None,
+        }
+    }
+}
 
 /// What one [`collect`](RawArena::collect) walk found and did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +286,7 @@ pub struct CollectReport {
 }
 
 pub struct RawArena {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     min_class: u32,
@@ -276,12 +334,14 @@ impl RawArena {
     /// largest class's block.
     pub fn create(path: impl AsRef<Path>, capacity: usize, min_class: u32, max_class: u32) -> Result<Self, RawArenaError> {
         Self::check_shape(capacity, min_class, max_class);
+        Self::supported()?;
         let total = raw_arena_file_size(capacity, min_class, max_class);
         let (file, mmap) = crate::mmf_attach::create_or_attach(
             path.as_ref(),
             total,
             |ptr| unsafe { Self::init_region(ptr, capacity, min_class, max_class) },
-            |ptr| unsafe { (*(ptr as *const ArenaHeader)).magic.load(Ordering::Acquire) == RAW_ARENA_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ArenaHeader)).magic.load(Ordering::Acquire) },
+            RAW_ARENA_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RawArenaError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity, min_class, max_class)
@@ -291,13 +351,31 @@ impl RawArena {
     /// region of another shape a `LayoutMismatch`.
     pub fn open(path: impl AsRef<Path>, capacity: usize, min_class: u32, max_class: u32) -> Result<Self, RawArenaError> {
         Self::check_shape(capacity, min_class, max_class);
+        Self::supported()?;
         let total = raw_arena_file_size(capacity, min_class, max_class);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(RawArenaError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(RawArenaError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, capacity, min_class, max_class)
+    }
+
+    /// An arena claims a block with a 16-byte swap; a processor without one
+    /// is refused.
+    fn supported() -> Result<(), RawArenaError> {
+        if crate::atomic_pair::supported() {
+            return Ok(());
+        }
+        Err(RawArenaError::IoError(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this processor has no lock-free 16-byte compare-and-swap",
+        )))
     }
 
     fn check_shape(capacity: usize, min_class: u32, max_class: u32) {
@@ -332,13 +410,13 @@ impl RawArena {
 
     fn from_region(file: File, mmap: MmapMut, capacity: usize, min_class: u32, max_class: u32) -> Result<Self, RawArenaError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const ArenaHeader) };
-        if hdr.magic.load(Ordering::Acquire) != RAW_ARENA_MAGIC
-            || hdr.capacity.load(Ordering::Acquire) != capacity as u64
-            || hdr.min_class.load(Ordering::Acquire) != min_class
-            || hdr.max_class.load(Ordering::Acquire) != max_class
-        {
-            return Err(RawArenaError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic.load(Ordering::Acquire), RAW_ARENA_MAGIC),
+            ("capacity", hdr.capacity.load(Ordering::Acquire), capacity as u64),
+            ("smallest class", u64::from(hdr.min_class.load(Ordering::Acquire)), u64::from(min_class)),
+            ("largest class", u64::from(hdr.max_class.load(Ordering::Acquire)), u64::from(max_class)),
+        ])
+        .map_err(RawArenaError::LayoutMismatch)?;
         let words = bitmap_words(capacity, min_class, max_class);
         let mut free_start = Vec::with_capacity(words.len());
         let mut next = 0usize;
@@ -355,7 +433,7 @@ impl RawArena {
         let blocks_offset = (bitmaps_offset + next * size_of::<AtomicU64>()).next_multiple_of(64);
         let collector = unsafe { HolderTable::from_ptr(mmap.as_ptr().add(COLLECTOR_OFFSET), 1) };
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             min_class,
@@ -466,6 +544,32 @@ impl RawArena {
         unsafe { &*(self.mmap.as_ptr().add(self.blocks_offset + offset as usize) as *const BlockHeader) }
     }
 
+    /// The writer and state words of the block at `offset`, as one pair.
+    #[inline]
+    fn pair_at(&self, offset: u64) -> &AtomicPair {
+        // SAFETY: a block starts on a 64-byte boundary of the mapping with its
+        // writer and state words, which are read and swapped as one pair or a
+        // half at a time, and an arena opens only where a 16-byte swap exists.
+        unsafe { AtomicPair::at(self.mmap.as_ptr().add(self.blocks_offset + offset as usize) as *mut u8) }
+    }
+
+    /// Make the block at `offset` `Writing` for `writer`, recording the
+    /// writer in the same swap, while its state is `first` or another that
+    /// `takes` accepts: whether this claim made it. A swap that finds the
+    /// writer half changed beside a state it takes tries again.
+    fn claim(&self, offset: u64, writer: u64, first: u64, takes: impl Fn(u64) -> bool) -> bool {
+        let pair = self.pair_at(offset);
+        let mine = header_pair(writer, writing_state(writer));
+        let mut seen = header_pair(self.block(offset).writer.load(Ordering::Relaxed), first);
+        loop {
+            match pair.compare_exchange(seen, mine) {
+                Ok(_was) => return true,
+                Err(found) if takes(state_half(found)) => seen = found,
+                Err(_taken) => return false,
+            }
+        }
+    }
+
     #[inline]
     fn payload_ptr(&self, offset: u64) -> *mut u8 {
         unsafe { self.mmap.as_ptr().add(self.blocks_offset + offset as usize + BLOCK_HEADER_BYTES) as *mut u8 }
@@ -507,7 +611,7 @@ impl RawArena {
         }
         let bits = self.bits(class);
         let hint = self.hint(class).load(Ordering::Relaxed) as usize % words;
-        let pid = u64::from(std::process::id());
+        let writer = this_writer();
         for step in 0..words {
             let w = (hint + step) % words;
             let mut word = self.word(self.free_start[ci] + w).load(Ordering::Acquire);
@@ -524,11 +628,8 @@ impl RawArena {
                 if b.class.load(Ordering::Acquire) != class {
                     continue;
                 }
-                if b
-                    .state
-                    .compare_exchange(state_word(FREE, 0), state_word(WRITING, pid), Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
+                let free = state_word(FREE, 0);
+                if !self.claim(offset, writer, free, |s| s == free) {
                     continue;
                 }
                 let got = b.class.load(Ordering::Acquire);
@@ -598,7 +699,7 @@ impl RawArena {
     /// `None` when the block space is used up.
     fn carve(&self) -> Option<BlockHandle> {
         let top = 1u64 << self.max_class;
-        let pid = u64::from(std::process::id());
+        let writer = this_writer();
         loop {
             let at = self.header().bump.load(Ordering::Acquire);
             if at + top > self.capacity as u64 {
@@ -617,14 +718,9 @@ impl RawArena {
             b.len.store(0, Ordering::Relaxed);
             // A collector that found the chunk unbuilt has made it free,
             // and another writer may have taken it from there.
-            let writing = state_word(WRITING, pid);
-            let mut from = state_word(UNBUILT, 0);
-            loop {
-                match b.state.compare_exchange(from, writing, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_was) => return Some(BlockHandle { offset: at, class: self.max_class }),
-                    Err(now) if tag_of(now) == FREE => from = now,
-                    Err(_taken) => break,
-                }
+            let unbuilt = state_word(UNBUILT, 0);
+            if self.claim(at, writer, unbuilt, |s| s == unbuilt || tag_of(s) == FREE) {
+                return Some(BlockHandle { offset: at, class: self.max_class });
             }
         }
     }
@@ -675,10 +771,14 @@ impl RawArena {
         Err(RawArenaError::Exhausted)
     }
 
-    /// Whether `h` is a block this process is writing.
+    /// Whether `h` is a block this process is writing: its state names this
+    /// pid and its writer this process's start, so a block left by an
+    /// earlier process with the same pid is not this one's.
     fn writing_here(&self, h: BlockHandle) -> bool {
         let b = self.block(h.offset);
-        b.state.load(Ordering::Acquire) == state_word(WRITING, u64::from(std::process::id()))
+        let me = this_writer();
+        b.state.load(Ordering::Acquire) == writing_state(me)
+            && b.writer.load(Ordering::Relaxed) == me
             && b.class.load(Ordering::Acquire) == h.class
     }
 
@@ -702,15 +802,11 @@ impl RawArena {
     pub fn publish(&self, h: BlockHandle) -> Result<(), RawArenaError> {
         self.check_handle(h)?;
         let b = self.block(h.offset);
-        if b.class.load(Ordering::Acquire) != h.class {
+        let me = this_writer();
+        if b.class.load(Ordering::Acquire) != h.class || b.writer.load(Ordering::Relaxed) != me {
             return Err(RawArenaError::NotWriting);
         }
-        match b.state.compare_exchange(
-            state_word(WRITING, u64::from(std::process::id())),
-            state_word(PUBLISHED, 0),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match b.state.compare_exchange(writing_state(me), state_word(PUBLISHED, 0), Ordering::AcqRel, Ordering::Acquire) {
             Ok(_was) => Ok(()),
             Err(_found) => Err(RawArenaError::NotWriting),
         }
@@ -807,6 +903,18 @@ impl RawArena {
         Ok((tag_of(state) == WRITING).then_some(payload_of(state) as u32))
     }
 
+    /// Whether a block is being written by a process that has exited: its
+    /// pid names no process, or a process started after the writer. A
+    /// block no process is writing returns `false`.
+    pub fn writer_gone(&self, h: BlockHandle) -> Result<bool, RawArenaError> {
+        self.check_handle(h)?;
+        if self.block(h.offset).class.load(Ordering::Acquire) != h.class {
+            return Ok(false);
+        }
+        let pair = self.pair_at(h.offset).load();
+        Ok(tag_of(state_half(pair)) == WRITING && crate::process_identity::holder_gone(writer_half(pair)))
+    }
+
     /// Whether the process `pid` is alive on this host.
     pub fn process_alive(pid: u32) -> bool {
         pid != 0 && crate::peer_directory::process_alive(pid)
@@ -863,8 +971,10 @@ impl RawArena {
                     report.free += 1;
                 }
                 WRITING => {
-                    let pid = payload_of(state) as u32;
-                    if pid != 0 && crate::peer_directory::process_alive(pid) {
+                    // The writer and the state read as one, so the writer is
+                    // the one this state's claim recorded.
+                    let pair = self.pair_at(at).load();
+                    if state_half(pair) != state || !crate::process_identity::holder_gone(writer_half(pair)) {
                         report.writing += 1;
                     } else if reached(h) {
                         if b
@@ -921,9 +1031,12 @@ impl std::fmt::Debug for RawArena {
 /// Ways a test puts the arena into a state a crash would leave.
 #[cfg(test)]
 impl RawArena {
-    /// Overwrite a block's state word.
-    fn set_state(&self, h: BlockHandle, tag: u64, payload: u64) {
-        self.block(h.offset).state.store(state_word(tag, payload), Ordering::Release);
+    /// Leave a block `Writing` for the holder word `writer`, as a claim for
+    /// that holder does.
+    fn set_writing(&self, h: BlockHandle, writer: u64) {
+        let b = self.block(h.offset);
+        b.writer.store(writer, Ordering::Release);
+        b.state.store(writing_state(writer), Ordering::Release);
     }
 
     /// Move the bump past one chunk without building it, as a carver
@@ -956,7 +1069,7 @@ mod tests {
     const MIN: u32 = 6;
     const MAX: u32 = 12;
     const PINS: usize = 4;
-    /// A pid the alive check answers false for on every host: past a
+    /// A pid the alive check returns false for on every host: past a
     /// pid_t on Unix, and naming no process on Windows.
     const NO_SUCH_PID: u64 = u32::MAX as u64 - 1;
 
@@ -995,7 +1108,7 @@ mod tests {
         a.publish(h).unwrap();
         assert_eq!(read(&a, h).as_deref(), Some(&bytes[..]));
         assert_eq!(a.carved(), 1 << MAX, "one chunk was carved for it");
-        assert_eq!(a.publish(h), Err(RawArenaError::NotWriting), "a published block is not written again");
+        assert!(matches!(a.publish(h), Err(RawArenaError::NotWriting)), "a published block is not written again");
     }
 
     #[test]
@@ -1058,14 +1171,42 @@ mod tests {
         a.write_payload(reached, b"kept").unwrap();
         let lost = a.allocate(10, &e).unwrap();
         a.write_payload(lost, b"gone").unwrap();
-        a.set_state(reached, WRITING, NO_SUCH_PID);
-        a.set_state(lost, WRITING, NO_SUCH_PID);
+        a.set_writing(reached, NO_SUCH_PID);
+        a.set_writing(lost, NO_SUCH_PID);
         let report = a.collect(&e, |h| h == reached).unwrap();
         assert_eq!((report.published_for_dead, report.retired_dead), (1, 1));
         assert_eq!(read(&a, reached).as_deref(), Some(&b"kept"[..]));
         assert_eq!(a.retired_blocks(MIN), 1);
         assert_eq!(a.reclaim(MIN, &e), 1);
         assert_eq!(read(&a, lost), None);
+    }
+
+    /// A writer recorded with this process's pid and another start is a
+    /// process that held the pid before this one: dead, though the pid is
+    /// alive, and its block is not this process's to write or publish.
+    #[test]
+    fn a_writer_whose_pid_was_reused_is_dead_and_a_live_one_is_not() {
+        let (_p, a, e) = arena("reused-pid");
+        let live = a.allocate(10, &e).unwrap();
+        a.write_payload(live, b"live").unwrap();
+        let reused = a.allocate(10, &e).unwrap();
+        a.write_payload(reused, b"kept").unwrap();
+        let me = this_writer();
+        assert_eq!(a.block(live.offset).writer.load(Ordering::Acquire), me, "a claim records the whole holder word");
+        let stamp = crate::process_identity::holder_stamp(me);
+        assert_ne!(stamp, 0, "this process reads its own start");
+        a.set_writing(reused, crate::process_identity::holder(std::process::id(), stamp.wrapping_add(1).max(1)));
+        assert_eq!(a.writer_of(reused).unwrap(), Some(std::process::id()), "the pid is this process's");
+        assert!(a.writer_gone(reused).unwrap(), "the start is not");
+        assert!(matches!(a.write_payload(reused, b"mine"), Err(RawArenaError::NotWriting)), "nor is the block");
+        assert!(matches!(a.publish(reused), Err(RawArenaError::NotWriting)));
+        assert!(!a.writer_gone(live).unwrap(), "this process is writing it");
+        let report = a.collect(&e, |h| h == reused).unwrap();
+        assert_eq!((report.writing, report.published_for_dead), (1, 1));
+        assert_eq!(read(&a, reused).as_deref(), Some(&b"kept"[..]));
+        a.publish(live).unwrap();
+        assert_eq!(read(&a, live).as_deref(), Some(&b"live"[..]));
+        assert!(!a.writer_gone(live).unwrap(), "a published block has no writer");
     }
 
     #[test]
@@ -1148,13 +1289,19 @@ mod tests {
             BlockHandle { offset: 0, class: MAX + 1 },
             BlockHandle { offset: 0, class: MIN - 1 },
         ] {
-            assert_eq!(a.read_into(bad, &mut out), Err(RawArenaError::BadHandle), "{bad:?}");
+            assert!(matches!(a.read_into(bad, &mut out), Err(RawArenaError::BadHandle)), "{bad:?}");
         }
         let max = a.max_payload();
-        assert_eq!(a.allocate(max + 1, &e), Err(RawArenaError::TooLarge { len: max + 1, max }));
+        assert!(matches!(
+            a.allocate(max + 1, &e),
+            Err(RawArenaError::TooLarge { len: l, max: m }) if l == max + 1 && m == max
+        ));
         let h = a.allocate(max, &e).unwrap();
         assert_eq!(h.class, MAX);
-        assert_eq!(a.write_payload(h, &vec![1u8; max + 1]), Err(RawArenaError::TooLarge { len: max + 1, max }));
+        assert!(matches!(
+            a.write_payload(h, &vec![1u8; max + 1]),
+            Err(RawArenaError::TooLarge { len: l, max: m }) if l == max + 1 && m == max
+        ));
     }
 
     #[test]
@@ -1162,10 +1309,21 @@ mod tests {
         let (p, a, e) = arena("abandon");
         let h = a.allocate(1, &e).unwrap();
         a.abandon(h).unwrap();
-        assert_eq!(a.abandon(h), Err(RawArenaError::NotWriting));
+        assert!(matches!(a.abandon(h), Err(RawArenaError::NotWriting)));
         assert_eq!(a.allocate(1, &e).unwrap(), h, "the abandoned block is handed out again");
-        assert_eq!(RawArena::open(&p, CAPACITY * 2, MIN, MAX).err(), Some(RawArenaError::LayoutMismatch));
-        assert_eq!(RawArena::open(&p, CAPACITY, MIN, MAX - 1).err(), Some(RawArenaError::LayoutMismatch));
+        assert!(matches!(
+            RawArena::open(&p, CAPACITY * 2, MIN, MAX).err(),
+            Some(RawArenaError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new(
+                "length",
+                raw_arena_file_size(CAPACITY, MIN, MAX) as u64,
+                raw_arena_file_size(CAPACITY * 2, MIN, MAX) as u64,
+            )
+        ));
+        assert!(matches!(
+            RawArena::open(&p, CAPACITY, MIN, MAX - 1).err(),
+            Some(RawArenaError::LayoutMismatch(m))
+                if m == crate::layout::Mismatch::new("largest class", u64::from(MAX), u64::from(MAX - 1))
+        ));
         let again = RawArena::open(&p, CAPACITY, MIN, MAX).unwrap();
         assert_eq!(again.carved(), 1 << MAX);
     }

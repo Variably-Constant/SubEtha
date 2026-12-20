@@ -34,6 +34,7 @@ fn group_capability_validation(c: &mut Criterion) {
             black_box(ok)
         });
     });
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if std::is_x86_feature_detected!("avx2") {
         // Wrapper marked #[target_feature(enable = "avx2")] so the
         // inlined SoA SIMD body folds into the call site without
@@ -51,6 +52,7 @@ fn group_capability_validation(c: &mut Criterion) {
             });
         });
     }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx512f") {
         // Wrapper marked #[target_feature(enable = "avx512f")] so the
         // AVX-512 body folds into the call site. Only runs on hosts
@@ -113,10 +115,9 @@ fn group_capability_validation(c: &mut Criterion) {
         });
     });
 
-    // Fair baseline for the writable path: same workload via direct
-    // mutable slice access. Per rule 3b, the writable_capability
-    // contender needs a native counterpart to isolate the capability
-    // overhead from the underlying write+read cost.
+    // Baseline for the writable path: the same workload via direct
+    // mutable slice access, so the gap between the two is the
+    // capability's overhead and not the write and read.
     grp.bench_function("baseline_native_slice_write_then_read", |b| {
         b.iter(|| {
             let mut sum = 0u64;
@@ -141,10 +142,12 @@ fn group_owned_capability_raii(c: &mut Criterion) {
     let mut grp = c.benchmark_group("owned_capability_construct_drop_1k");
     grp.throughput(Throughput::Elements(1_000));
 
+    // Each arm passes its allocation through black_box: the optimizer
+    // removes a Box nothing observes, along with its allocate and free.
     grp.bench_function("owned_readable_construct_then_drop", |b| {
         b.iter(|| {
             for i in 0..1_000u64 {
-                let owned = OwnedReadableCapability::new(i);
+                let owned = black_box(OwnedReadableCapability::new(i));
                 black_box(owned.cap().read().expect("capability read"));
                 // Dropped at end of iteration; RAII reclaims Box.
             }
@@ -154,7 +157,7 @@ fn group_owned_capability_raii(c: &mut Criterion) {
     grp.bench_function("owned_writable_construct_write_drop", |b| {
         b.iter(|| {
             for i in 0..1_000u64 {
-                let mut owned = OwnedWritableCapability::new(i);
+                let mut owned = black_box(OwnedWritableCapability::new(i));
                 owned.cap_mut().write(i.wrapping_add(1)).expect("capability write");
                 black_box(owned.cap().read().expect("capability read"));
                 // Dropped at end of iteration; RAII reclaims Box.
@@ -165,7 +168,7 @@ fn group_owned_capability_raii(c: &mut Criterion) {
     grp.bench_function("baseline_box_new_drop", |b| {
         b.iter(|| {
             for i in 0..1_000u64 {
-                let b = Box::new(i);
+                let b = black_box(Box::new(i));
                 black_box(*b);
                 // Standard Box drop.
             }

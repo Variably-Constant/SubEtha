@@ -462,9 +462,8 @@ mod tests {
         for v in 0..layout().depth as u64 {
             s.set(0, &v.to_le_bytes()).expect("a version lands");
         }
-        assert_eq!(
-            s.set(0, &99u64.to_le_bytes()).unwrap_err(),
-            VersionedSlabError::Pinned,
+        assert!(
+            matches!(s.set(0, &99u64.to_le_bytes()).unwrap_err(), VersionedSlabError::Pinned),
             "every version is still reachable by the pin"
         );
         drop(pin);

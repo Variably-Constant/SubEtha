@@ -14,7 +14,7 @@ use subetha_cxc::shared_bit_vec::{BitVecError, SharedBitVec};
 
 use crate::error::{
     fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_OUT_OF_BOUNDS, SUBETHA_E_RING_IO,
-    SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
+    SUBETHA_E_LAYOUT_MISMATCH, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_BIT_VEC};
 use crate::ring::text;
@@ -45,6 +45,13 @@ pub(crate) struct BitVecObject {
 }
 
 impl BitVecObject {
+    /// The bit vector as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.bits
+    }
+}
+
+impl BitVecObject {
     /// A bit vector parks nothing inside a call, so a destroy has nobody
     /// to wake.
     pub(crate) fn interrupt(&self) {}
@@ -55,10 +62,7 @@ fn code_for(e: BitVecError) -> i32 {
         BitVecError::OutOfBounds => {
             fail(SUBETHA_E_OUT_OF_BOUNDS, "the index is past the end of the vector")
         }
-        BitVecError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the vector on disk was built with another capacity",
-        ),
+        e @ BitVecError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
         BitVecError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
     }
 }
@@ -150,7 +154,7 @@ pub unsafe extern "C" fn subetha_bit_vec_reset(
 
 /// Attach to a vector another process created at `path`. The file must
 /// exist and must be at least as large as `capacity_bits` needs, or the
-/// answer is `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// answer is `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

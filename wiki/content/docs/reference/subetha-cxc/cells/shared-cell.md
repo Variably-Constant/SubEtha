@@ -8,57 +8,64 @@ weight: 10
 ![Rust](https://img.shields.io/badge/Rust-1.96+-orange?logo=rust)
 ![Edition](https://img.shields.io/badge/Edition-2024-blue)
 ![Layout](https://img.shields.io/badge/Layout-MMF--backed-green)
-![Protocol](https://img.shields.io/badge/SeqLock-version_parity-brightgreen)
+![Protocol](https://img.shields.io/badge/publish-one_CAS_of_the_head-brightgreen)
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
-![Payload](https://img.shields.io/badge/payload-up_to_52_bytes-informational)
+![Payload](https://img.shields.io/badge/payload-up_to_56_bytes-informational)
 
-Cross-process single-value cell with SeqLock protocol. `T: Copy +
-'static + repr(C)`, payload up to 52 bytes. Reads never observe a
-torn write across the writer's payload-update window; writers use
-an odd-version-then-memcpy-then-even-version sequence.
+Cross-process single-value cell that any number of processes write and
+read at once, none waiting on another. A write fills a buffer that is
+not current and makes it current with one compare-and-swap of the head;
+a read copies the buffer the head names and checks the head again, so a
+reader never sees a torn value and a writer that dies mid-write costs
+one buffer, not the cell.
 
 > **The "snapshot-able cross-process struct cell" primitive.** When
 > a producer wants to publish a small struct (config, transform,
 > world-state header) such that readers in other processes always
 > see a consistent snapshot, SharedCell is the lock-free answer.
-> Cross-handle visibility tested at sub-microsecond.
 
 **Constraints (read first):**
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
-- **`T: Copy + 'static`** (source line 66). Stable `#[repr(C)]`
-  layout is the caller's responsibility for cross-language /
-  cross-version use.
-- **Payload size up to `PAYLOAD_BYTES = 52`** (source line 41).
-  `create` returns `PayloadTooLarge` for larger T. Bigger structs
-  use [Shared Vec](../specialized/shared-vec/) or a custom layout.
-- **Alignment up to 8 bytes**: `align_of::<T>() > 8` is rejected.
-- **One writer at a time**: source line 130 has
-  `debug_assert!(v_old & 1 == 0)` catching concurrent writers in
-  debug. Multi-writer use is UB.
-- **Multi-reader is safe**: the SeqLock retry loop ensures every
-  reader observes a consistent value.
-- **Header layout** (source lines 43-50): magic (4) + size (4) +
-  version (4 atomic) + pad (4) + payload (52) = 68 bytes,
-  cache-line aligned.
-- **SeqLock protocol** (rustdoc lines 20-30):
-  Writer: bump version V -> V+1 (odd); memcpy payload; bump V+1 -> V+2 (even).
-  Reader: load version; if odd retry; memcpy payload; reload
-  version; if changed retry.
-- **`open` rejects mismatched payload size** (source line 104):
-  opening a u64 file via `SharedCell<u32>::open` returns
-  `LayoutMismatch`.
-- **Durability via `flush` / `flush_async`** (source lines 173-181).
-- **Cross-process backed by MMF.**
+- **`T: Copy + 'static`**. A stable `#[repr(C)]` layout is the
+  caller's responsibility for cross-language and cross-version use.
+- **Payload size up to `PAYLOAD_BYTES = 56`, alignment up to 8.**
+  `create` and `open` return `PayloadTooLarge` for anything else. Bigger
+  structs use [Shared Slab](../specialized/shared-slab/) or a custom
+  layout.
+- **Any number of writers and readers.** Racing `set`s each land in
+  turn; of racing `compare_and_set`s on one generation exactly one
+  lands.
+- **A reader never waits on a writer.** It retries only when a publish
+  landed during its copy.
+- **A write can wait in one case**: a write that claims a buffer waits
+  only while every buffer but the current one is held by a live writer
+  mid-copy or by a live handle's pair. Pairs come from the first
+  `OWNED_BUFFERS = 12` of `BUFFERS = 16`, which leaves it the other
+  four.
+- **A dead writer costs its buffers.** A claim records its process's
+  pid and start time, and a write that finds no free buffer takes over
+  one whose holder is gone, by a compare-and-swap from that exact
+  holder word.
+- **`create` obtains, `reset` truncates.** `create(path)` initializes
+  an empty cell only when the path does not yet exist, and otherwise
+  attaches with the current value and generation in place; a region
+  built for a different payload type is a `LayoutMismatch`. `reset`
+  truncates and reinitializes, and on Windows succeeds only once every
+  process has unmapped the region.
+- **Durability via `flush` / `flush_async`.**
+- **Cross-process backed by MMF.** The file is `CELL_FILE_SIZE` = 4096
+  bytes.
 
 ---
 
 ## Table of contents
 
 - [What it is](#what-it-is)
-- [SeqLock protocol](#seqlock-protocol)
+- [The protocol](#the-protocol)
 - [Layout](#layout)
+- [API](#api)
 - [Worked examples](#worked-examples)
 - [Bench evidence](#bench-evidence)
 - [Use case patterns](#use-case-patterns)
@@ -71,102 +78,87 @@ an odd-version-then-memcpy-then-even-version sequence.
 ## What it is
 
 `SharedCell<T>` is an MMF-backed single-value cell with consistent
-cross-process snapshot semantics:
-
-```rust
-#[repr(C, align(64))]
-pub struct CellHeader {
-    pub magic: u32,
-    pub size: u32,
-    pub version: AtomicU32,
-    pub _pad_to_payload: u32,
-    pub payload: [u8; 52],
-}
-```
-
-The payload bytes are reinterpreted as `T` via
-`ptr::write_unaligned` / `ptr::read_unaligned`. The version field
-parity (odd during write, even when stable) is the SeqLock
-synchronization mechanism.
+cross-process snapshot semantics. The head word holds, in its low
+eleven bits, where the current value lies from the start of the region
+and, above them, the generation: how many publishes have landed.
 
 ```mermaid
 graph TB
     W[Writer]
-    V[version atomic]
-    P[payload bytes]
+    B[a buffer that is not current]
+    H[head: offset and generation]
+    C[the current buffer]
     R[Reader]
 
-    W -- "1: fetch_add(1) → odd" --> V
-    W -- "2: memcpy T into payload" --> P
-    W -- "3: fetch_add(1) → even" --> V
-    R -- "1: load(Acquire)" --> V
-    R -- "2: if odd, retry" --> V
-    R -- "3: memcpy payload → buffer" --> P
-    R -- "4: load(Acquire), check unchanged" --> V
+    W -- "1: fill" --> B
+    W -- "2: one CAS: head names it" --> H
+    R -- "1: load" --> H
+    R -- "2: copy" --> C
+    R -- "3: load again, retry if it moved" --> H
 
     classDef writer fill:#1e3a5f,stroke:#5b9bd5,color:#e8f1f5
     classDef state fill:#1f4a3a,stroke:#5cb85c,color:#e8f5e8
     classDef reader fill:#5a3a1f,stroke:#d5a05b,color:#f5ede0
 
     class W writer
-    class V,P state
+    class B,H,C state
     class R reader
 ```
 
 ---
 
-## SeqLock protocol
+## The protocol
 
-The writer's three-step sequence guarantees readers can detect a
-torn read:
+**A write through an owned pair.** The first thread to write through a
+handle claims a pair of buffers for that handle, the hot pair when it
+is free, and keeps them while the handle lives. Its writes fill
+whichever of the two it did not publish last, which is never current,
+and publish it with one compare-and-swap of the head.
 
-1. **Bump version to odd**: `fetch_add(1, AcqRel)` from V (even)
-   to V+1 (odd). The Acquire pairs with any prior reader's
-   Release; the Release publishes the "I'm writing" flag.
-2. **Memcpy payload**: `ptr::write_unaligned` copies the new T
-   into the payload bytes. Single-writer assumption means no
-   other writer interferes.
-3. **Bump version to even**: `fetch_add(1, Release)` from V+1 to V+2.
-   The Release publishes the new payload bytes.
+**Any other write** takes a buffer that is not current by a
+compare-and-swap of its claim word from zero to its holder word, loads
+the head again so a buffer made current since it looked is never
+written, copies the value in, makes the buffer current with one
+compare-and-swap of the head, and frees the claim.
 
-The reader's four-step sequence is symmetric:
-
-1. **Load version**: `load(Acquire)`. If odd, the writer is
-   mid-update; spin and retry.
-2. **Memcpy payload**: `ptr::read_unaligned` copies into a local
-   buffer.
-3. **Reload version**: `load(Acquire)`. If different from step 1,
-   a writer raced; retry.
-4. **Return local buffer**: the payload is guaranteed consistent.
-
-The retry is bounded by writer frequency, not by reader count.
-N readers do not slow each other down.
+**A read** loads the head, copies the value at the offset it holds, and
+loads the head again. The generation moves on every publish and a
+buffer is filled only while it is not current, so an unchanged head
+means the copy is whole.
 
 ---
 
 ## Layout
 
-```mermaid
-block-beta
-  columns 5
-  m["magic u32"] s["size u32"] v["version u32"] p["pad u32"] pl["payload [u8; 52]"]
-  classDef hdrC fill:#1e3a8a,color:#ffffff
-  classDef verC fill:#9a3412,color:#ffffff
-  classDef padC fill:#475569,color:#ffffff
-  classDef plC fill:#0f766e,color:#ffffff
-  class m,s hdrC
-  class v verC
-  class p padC
-  class pl plC
-```
+| Lines | Holds |
+|---|---|
+| 1 | `CellHeader`: magic, value size, buffer count; read when a handle attaches |
+| 2 | The hot lines: the head and the two hot buffers, each value's size rounded up to 8 bytes |
+| 1 | The hot buffers' claim words, on a line no read touches |
+| 14 | Overflow buffers, each a claim word and a value, for writers that find both hot buffers held |
 
-Total: 68 bytes, cache-line-aligned. The padding to the payload
-ensures the payload starts at a known offset that the
-`payload.as_ptr() as *const T` cast finds valid.
+A value of 24 bytes or less keeps both hot buffers in the head's own
+line, and a larger one keeps the first there and the second in the next
+line, so no hot buffer crosses a line. The file is padded to 4096 bytes.
 
-The 52-byte payload limit comes from fitting the header + payload
-in a single cache line (64 bytes) plus 4 padding. Larger T need a
-different primitive.
+---
+
+## API
+
+| Call | What it does |
+|---|---|
+| `SharedCell::<T>::create(path)` | Obtain the cell: initialize when the path does not yet exist, else attach. |
+| `SharedCell::<T>::reset(path)` | Truncate and reinitialize. |
+| `SharedCell::<T>::open(path)` | Attach to a cell that must exist. |
+| `cell.set(value) -> u64` | Make `value` current, after any publish that lands first; the generation it landed at. |
+| `cell.compare_and_set(seen, value) -> Result<u64, u64>` | Make `value` current if the generation is still `seen`: `Ok` with the new generation, or `Err` with the generation that landed first, in which case `value` was never visible. |
+| `cell.load() -> (u64, T)` | The current value and the generation that made it current. |
+| `cell.get() -> T` | The current value. |
+| `cell.version() -> u64` | How many publishes have landed. |
+| `cell.flush()` / `cell.flush_async()` | Push to disk and wait; schedule a writeback (on Windows only partly asynchronous). |
+
+`SharedCellError` is `LayoutMismatch(Mismatch)` / `PayloadTooLarge` /
+`NotInitialized` / `IoError(std::io::Error)`.
 
 ---
 
@@ -195,102 +187,45 @@ let cfg = reader.get();
 assert_eq!(cfg.sample_rate, 48000);
 ```
 
-### Versioned snapshot (monotonic check)
+### An update that depends on what it read
 
 ```rust
 use subetha_cxc::shared_cell::SharedCell;
 
-let cell: SharedCell<u64> = SharedCell::create("/tmp/monotonic.bin").unwrap();
-let v0 = cell.version();
+let cell: SharedCell<u64> = SharedCell::create("/tmp/counter.bin").unwrap();
+loop {
+    let (generation, value) = cell.load();
+    if cell.compare_and_set(generation, value + 1).is_ok() {
+        break;
+    }
+}
+```
+
+### Generations
+
+```rust
+use subetha_cxc::shared_cell::SharedCell;
+
+let cell: SharedCell<u64> = SharedCell::create("/tmp/generations.bin").unwrap();
+let before = cell.version();
 cell.set(1);
-let v1 = cell.version();
 cell.set(2);
-let v2 = cell.version();
-
-assert_eq!(v1, v0 + 2);
-assert_eq!(v2, v0 + 4);
+assert_eq!(cell.version(), before + 2);
 ```
 
-Each set advances version by 2 (odd transit, then even resting).
-
-### Concurrent readers + single writer
-
-```rust
-use std::sync::Arc;
-use std::thread;
-use subetha_cxc::shared_cell::SharedCell;
-
-let cell: Arc<SharedCell<u64>> = Arc::new(
-    SharedCell::create("/tmp/concurrent.bin").unwrap()
-);
-cell.set(0);
-
-let writer_c = cell.clone();
-let writer = thread::spawn(move || {
-    for i in 1..1000u64 { writer_c.set(i); }
-});
-
-let readers: Vec<_> = (0..4).map(|_| {
-    let reader_c = cell.clone();
-    thread::spawn(move || {
-        let mut last = 0u64;
-        for _ in 0..1000 {
-            let v = reader_c.get();
-            // SeqLock ensures monotonic observation.
-            assert!(v >= last);
-            last = v;
-        }
-    })
-}).collect();
-
-writer.join().unwrap();
-for r in readers { r.join().unwrap(); }
-```
-
-The source's `concurrent_readers_during_writes` unit test
-verifies the monotonicity invariant under 4-reader contention.
+Each publish advances the generation by one.
 
 ---
 
 ## Bench evidence
 
-Bench harness: `crates/subetha-cxc/benches/shared_cell.rs`.
-Captured 2026-06-01 on Windows 11 / Zen+ R7 2700, Criterion with
-`--sample-size=15 --warm-up-time=1 --measurement-time=2`.
-
-Workload: 24-byte struct (`State { epoch: u64, counter: u64,
-flags: u32, pad: u32 }`).
-
-| Op | `std::sync::RwLock<State>` | `SharedCell<State>` | Ratio |
-|---|---:|---:|---:|
-| get | 17.50 ns | 2.48 ns | **7.0x faster** |
-| set | 17.14 ns | 14.06 ns | 1.22x faster |
-
-The architectural claim validates: SeqLock readers do not acquire
-a lock, so they skip the RwLock's reader-acquire serialization.
-The 7x get win is the architectural lever; the set win is more
-modest because both paths write to memory + atomic version bump.
-
-### Rule 3b bench audit
-
-- **Fair contender**: `std::sync::RwLock<State>` is the
-  textbook in-process baseline for "snapshot-of-a-struct."
-- **Both backings store the same 24-byte struct**.
-- **No surplus indirection on the SeqLock side**: bench calls
-  `get` / `set` directly.
-- **MMF lifecycle managed**: file created at bench start, deleted
-  at end.
-
-### What the numbers do not show
-
-- **Multi-reader scaling**: SeqLock's win widens with reader
-  count (no contention); RwLock's reader-acquire still serializes
-  cache-line traffic at the lock state. Unit test
-  `concurrent_readers_during_writes` covers correctness; bench
-  is single-threaded.
-- **Writer-frequency-driven reader retry**: at very high writer
-  rates the SeqLock retry can dominate; the bench measures one
-  write per iter so retry never fires.
+Bench: `crates/subetha-cxc/benches/shared_cell.rs`, run with
+`cargo bench -p subetha-cxc --bench shared_cell`. It times `get` and
+`set` of a 24-byte struct against `std::sync::RwLock` holding the same
+struct, the same two calls at 32, 48 and 52 bytes, one read from each
+of 512 cells in turn (more lines than L1 holds, so each read comes from
+L2), reads while another thread sets as fast as it can, and writes while
+three threads read as fast as they can.
 
 ---
 
@@ -298,9 +233,9 @@ modest because both paths write to memory + atomic version bump.
 
 ### Pattern: cross-process configuration cell
 
-A monolith's config struct that all child processes need to read.
-Master writes via set; children open and call get on each loop
-iteration. No IPC channel; no daemon process; just the MMF.
+A config struct that all child processes need to read. A master
+writes via `set`; children open and call `get` on each loop iteration.
+No IPC channel; no daemon process; just the MMF.
 
 ### Pattern: snapshot of small world-state
 
@@ -310,73 +245,60 @@ threads in separate processes read the current snapshot.
 
 ### Pattern: leader's view of cluster topology
 
-Leader process writes the current cluster topology (small fixed-
+A leader process writes the current cluster topology (small fixed-
 size record); followers read on demand.
 
 ### Pattern: telemetry headline
 
 A monitor cell that holds the latest summary metrics (current
-RPS, last-update timestamp, error flag). External monitor process
+RPS, last-update timestamp, error flag). An external monitor process
 reads it.
 
 ---
 
 ## Known limitations
 
-- **52-byte payload limit**: larger T are rejected at create with
-  `PayloadTooLarge`. For larger structs, use SHARED_VEC or a custom
-  MMF layout.
-- **Single-writer assumption**: source debug-asserts on concurrent
-  writers (the v_old & 1 == 0 check). Multi-writer use corrupts
-  the version protocol.
-- **`Copy + 'static + repr(C)` bound**: types with Drop or
-  unstable layout cannot use SharedCell. Use a serialization
-  layer for arbitrary types.
-- **Reader retry loop is unbounded**: theoretically a high-rate
-  writer can stall readers indefinitely. In practice writers run
-  at a known rate (config update, tick rate) so reader retry is
-  bounded.
-- **Open rejects mismatched T size**: opening a 16-byte struct file
-  via `SharedCell<u32>::open` returns LayoutMismatch. The type
+- **56-byte payload limit**: larger T are rejected at create with
+  `PayloadTooLarge`.
+- **`Copy + 'static` bound**: types with Drop or an unstable layout
+  need a serialization layer.
+- **A read retries while publishes keep landing during its copy**: a
+  reader makes progress whenever a copy finishes between two publishes,
+  and no writer blocks it.
+- **Open rejects a mismatched T size**: opening a 16-byte struct file
+  via `SharedCell<u32>::open` returns `LayoutMismatch`. The type
   identity is not encoded; size is the only check.
 - **No on-disk durability until flush**: visibility is immediate
   via the MMF mapping; durable persistence requires flush.
-- **Cross-process backed by MMF.**
 
 ---
 
 ## Common pitfalls
 
-- **Concurrent writers.** UB; the SeqLock protocol assumes single
-  writer. For multi-writer scenarios use an external mutex on the
-  writer side or pick a different primitive.
+- **A read-modify-write through `get` and `set`.** Each `set` lands
+  whole, but the second writer's value replaces the first's. Use `load`
+  and `compare_and_set` when a write depends on what it read.
 
 - **Sending a `SharedCell<T>` reference across processes.** The
   reference is process-local; cross-process visibility is achieved
   via opening the same path with `SharedCell::open`.
 
-- **Wrapping `SharedCell` in `Mutex`.** Pointless; SeqLock is
-  already lock-free for readers, and the assumed-single-writer
-  contract means no inner mutex is needed.
+- **Holding many handles that write.** Each handle whose thread writes
+  owns a pair of buffers while it lives, up to the `OWNED_BUFFERS`
+  there are; a writer past them claims a buffer per write.
 
-- **Using `SharedCell` for large T.** Hits PayloadTooLarge.
-  SharedCell is for small fixed-size snapshots; large state goes
-  through SHARED_VEC or a streaming primitive.
-
-- **Treating `version()` as a monotonic clock.** It is a per-cell
-  counter that advances by 2 per set. Cross-cell monotonicity
-  requires a [Shared Fence Clock](../locks/shared-fence-clock/) or
-  similar.
+- **Treating `version()` as a clock.** It is a per-cell count of
+  publishes. Ordering across cells needs a
+  [Shared Fence Clock](../locks/shared-fence-clock/) or similar.
 
 ---
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_cell.rs` (344 lines, 8 unit
-  tests: round-trip, cross-handle visibility, version advances on
-  set, disk persistence survives reopen, open rejects wrong size,
-  struct payload round-trip, concurrent readers during writes,
-  payload-too-large at create).
+- Source: `crates/subetha-cxc/src/shared_cell.rs`.
+- Bench: `crates/subetha-cxc/benches/shared_cell.rs` (get and set at
+  24 to 52 bytes against `RwLock`, a read across cold cells, and reads
+  and writes under contention).
 - Sibling primitive: [Shared Atomic](../atomics/shared-atomic/) - for
   cross-process atomic ops on primitive widths. SharedAtomic
   for fetch_add semantics; SharedCell for struct snapshots.

@@ -1,17 +1,16 @@
 //! `UmbraPointer<T>` - generic content-prefixed pointer.
 //!
-//! 16-byte slot. Actual `#[repr(C, align(16))]` layout is:
-//! `target: *const T` at offset 0..8, `prefix: u32` at offset 8..12,
-//! `_pad: u32` at offset 12..16. The prefix is 4 bytes derived from
-//! the target's content (the first 4 bytes of its `Marshal` encoding,
-//! a 4-byte hash, or a prefix the caller supplies).
+//! 16-byte slot, `#[repr(C, align(16))]`: `target: *const T` at offset
+//! 0..8, `prefix: u32` at offset 8..12, `_pad: u32` at offset 12..16.
+//! The prefix is 4 bytes derived from the target's content (the first
+//! 4 bytes of its `Marshal` encoding, a 4-byte hash, or a prefix the
+//! caller supplies).
 //!
-//! The architectural win: equality / lookup operations check the
-//! 4-byte prefix in-register before dereferencing `target`. For
-//! workloads where most comparisons fail (HashMap bucket-chain
-//! walks, dedup scans, RDF subject lookups), the prefix short-
-//! circuits the dereference, eliminating the cache miss on the
-//! pointed-to object.
+//! Equality and lookup operations check the 4-byte prefix in-register
+//! before dereferencing `target`. For workloads where most comparisons
+//! fail (HashMap bucket-chain walks, dedup scans, RDF subject lookups),
+//! the prefix short-circuits the dereference, eliminating the cache
+//! miss on the pointed-to object.
 //!
 //! Callers choose what the prefix means per content type, such as the
 //! first 4 bytes of a string's UTF-8 bytes, through
@@ -115,12 +114,7 @@ impl<T> UmbraPointer<T> {
     pub fn with_content_prefix(value: T) -> Box<UmbraOwner<T>>
     where T: subetha_core::Marshal,
     {
-        let mut encoded = vec![0u8; T::PAYLOAD_BYTES];
-        value.marshal(&mut encoded);
-        let mut bytes = [0u8; 4];
-        let n = encoded.len().min(4);
-        bytes[..n].copy_from_slice(&encoded[..n]);
-        let prefix = u32::from_le_bytes(bytes);
+        let prefix = subetha_core::marshal::encoded_prefix(&value);
         let boxed = Box::new(value);
         let target = Box::into_raw(boxed) as *const T;
         let ptr = unsafe { Self::from_raw(prefix, target) };
@@ -316,8 +310,8 @@ mod tests {
 
     #[test]
     fn dedup_scan_via_prefix() {
-        // Realistic workload: scan an array of UmbraOwners, count
-        // distinct prefixes. No dereference required.
+        // Scan an array of UmbraOwners and count distinct prefixes. No
+        // dereference required.
         let owners: Vec<_> = (0..100u32)
             .map(UmbraPointer::with_content_prefix)
             .collect();

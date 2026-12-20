@@ -65,6 +65,17 @@ pub(crate) struct AtomicObject {
 }
 
 impl AtomicObject {
+    /// The atomic as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        match &self.atomic {
+            Atomic::U32(a) => a,
+            Atomic::U64(a) => a,
+            Atomic::Bool(a) => a,
+        }
+    }
+}
+
+impl AtomicObject {
     /// An atomic parks nothing inside a call, so a destroy has nobody to
     /// wake.
     pub(crate) fn interrupt(&self) {}
@@ -208,7 +219,7 @@ fn place(atomic: Result<Atomic, SharedAtomicError>, mode: u32, out: *mut subetha
 /// Obtain the 32-bit atomic at `path`, initialized to `init` when the file
 /// does not exist and attached with its live value when it does, so a
 /// racing peer never resets a counter another process is already using. A
-/// file built for another width is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// file built for another width is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

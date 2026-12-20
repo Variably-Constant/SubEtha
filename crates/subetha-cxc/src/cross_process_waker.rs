@@ -36,12 +36,16 @@
 //!   sleep queues the kernel keys by physical address exactly so
 //!   process-shared synchronization works (per `_umtx_op(2)`).
 //!   Same cross-process semantics as the Linux arm.
-//! - Windows: `WaitOnAddress` / `WakeByAddressSingle` for
-//!   process-private (anon-backed) wakers - those calls are
+//! - Windows: `WaitOnAddress` / `WakeByAddressSingle` for an untimed
+//!   waiter on a process-private (anon-backed) waker - those calls are
 //!   intra-process only per Microsoft's docs. A cross-process
 //!   (file / named-shm backed) waiter waits on the `MONITOR` tier
 //!   (`crate::monitor_wait`), then sleeps on a named event whose id
-//!   it publishes in its slot, which the waker sets.
+//!   it publishes in its slot, which the waker sets. A timed waiter on
+//!   an anon-backed waker sleeps the same way on an unnamed event,
+//!   since `WaitOnAddress` ends a timeout on the system timer's tick,
+//!   and a timed sleep on either kind of event runs beside the thread's
+//!   high-resolution waitable timer, so it ends at its deadline.
 //! - macOS / other: polling fallback (correct, but wastes CPU
 //!   when idle).
 //!
@@ -91,11 +95,15 @@
 //!    WaitOnAddress likewise); if a producer's wake-CAS already
 //!    landed (`state == STATE_WOKEN`), wait returns immediately without
 //!    entering the kernel sleep path. On Windows with a file or shm
-//!    backing the kernel sleep is on the slot's park event instead:
-//!    store the event's id in `park_event`, re-check `state`, sleep on
-//!    the event re-checking at least every 20 ms, and store zero on the
-//!    way out.
-//! 6. On return, store state back to `STATE_FREE` and release the slot.
+//!    backing, and for a timed wait on an anonymous one, the kernel
+//!    sleep is on the slot's park event instead: store the event's id in
+//!    `park_event`, re-check `state`, sleep on the event (a named one
+//!    re-checking at least every 20 ms), and store zero on the way out.
+//! 6. On return, clear the slot's parked-mask bit and only then store
+//!    `STATE_FREE`, so a parker that takes the freed slot keeps the bit
+//!    it sets. A wait that ran to its deadline first takes the slot back
+//!    from `STATE_PARKED`; when a wake's exchange beat it there, the wait
+//!    returns `Ok` rather than `Timeout`, so the wake is not lost.
 //!
 //! ## Producer (waker) side
 //!
@@ -138,7 +146,6 @@
 //! `FUTEX_WAIT_BITSET`, `FUTEX_REQUEUE`, or other ops the portable
 //! `atomic-wait` abstraction does not expose. Linux-only.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -194,7 +201,7 @@ const _: () = {
 };
 
 /// Errors returned by waker operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum WakerError {
     /// All slots in use. Caller's fallback path: spin until the
     /// thing they care about is ready (the same path they'd use
@@ -205,13 +212,14 @@ pub enum WakerError {
     Timeout,
     /// `open()` rejected the MMF because magic / capacity did
     /// not match.
-    LayoutMismatch,
-    /// I/O error from the underlying mmap.
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused the mapping, or on Windows the park
+    /// event's sleep; the error carries its code and message.
+    IoError(std::io::Error),
 }
 
 impl From<std::io::Error> for WakerError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 impl std::fmt::Display for WakerError {
@@ -219,13 +227,42 @@ impl std::fmt::Display for WakerError {
         match self {
             Self::Full => write!(f, "no free waker slot"),
             Self::Timeout => write!(f, "wait timed out"),
-            Self::LayoutMismatch => write!(f, "waker layout mismatch on open"),
-            Self::IoError(k) => write!(f, "waker mmap io error: {k:?}"),
+            Self::LayoutMismatch(m) => write!(f, "a waker of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
         }
     }
 }
 
-impl std::error::Error for WakerError {}
+impl std::error::Error for WakerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full | Self::Timeout | Self::LayoutMismatch(_) => None,
+        }
+    }
+}
+
+/// The first of the header's magic and capacity that differs from a
+/// waker of `capacity` slots.
+fn header_matches(hdr: &WakerHeader, capacity: usize) -> Result<(), WakerError> {
+    crate::layout::Mismatch::first(&[
+        ("magic", hdr.magic, WAKER_MAGIC),
+        ("capacity", u64::from(hdr.capacity), capacity as u64),
+    ])
+    .map_err(WakerError::LayoutMismatch)
+}
+
+/// A backing of `len` bytes, refused when it is shorter than `wanted`.
+fn long_enough(len: u64, wanted: usize) -> Result<(), WakerError> {
+    if len < wanted as u64 {
+        return Err(WakerError::LayoutMismatch(crate::layout::Mismatch::new(
+            "length",
+            len,
+            wanted as u64,
+        )));
+    }
+    Ok(())
+}
 
 /// Returned by `try_park`; identifies which slot the parker
 /// reserved. Pass back into `wait` and `release`.
@@ -259,10 +296,13 @@ pub struct CrossProcessWaker {
     _backing: WakerBacking,
     raw_ptr: *mut u8,
     capacity: usize,
-    /// The events this waker's waiters sleep on and its wakers set, for
-    /// a file or shm backing; `None` for an anonymous one.
+    /// The events this waker's waiters sleep on and its wakers set: named
+    /// for a file or shm backing, unnamed for an anonymous one.
     #[cfg(windows)]
-    park: Option<crate::park_event::ParkEvents>,
+    park: crate::park_event::ParkEvents,
+    /// Waits begun on this handle.
+    #[cfg(test)]
+    waits_begun: std::sync::atomic::AtomicUsize,
 }
 
 unsafe impl Send for CrossProcessWaker {}
@@ -271,7 +311,7 @@ unsafe impl Sync for CrossProcessWaker {}
 #[allow(dead_code)]
 enum WakerBacking {
     Anon(MmapMut),
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     Shm(crate::shm_file::ShmFile),
 }
 
@@ -304,10 +344,10 @@ impl CrossProcessWaker {
     fn with_backing(backing: WakerBacking, raw_ptr: *mut u8, capacity: usize) -> Self {
         #[cfg(windows)]
         let park = match &backing {
-            WakerBacking::Anon(_) => None,
-            WakerBacking::File(..) => Some(crate::park_event::ParkEvents::file(capacity)),
+            WakerBacking::Anon(_) => crate::park_event::ParkEvents::anon(capacity),
+            WakerBacking::File(..) => crate::park_event::ParkEvents::file(capacity),
             WakerBacking::Shm(shm) => {
-                Some(crate::park_event::ParkEvents::shm(shm.directory(), shm.sddl(), capacity))
+                crate::park_event::ParkEvents::shm(shm.directory(), shm.sddl(), capacity)
             }
         };
         Self {
@@ -316,6 +356,8 @@ impl CrossProcessWaker {
             capacity,
             #[cfg(windows)]
             park,
+            #[cfg(test)]
+            waits_begun: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -342,15 +384,14 @@ impl CrossProcessWaker {
             path.as_ref(),
             total,
             |ptr| unsafe { init_waker_layout_raw(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const WakerHeader)).magic == WAKER_MAGIC },
+            |ptr| unsafe { (*(ptr as *const WakerHeader)).magic },
+            WAKER_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, WakerError::LayoutMismatch))?;
         let raw_ptr = mmap.as_mut_ptr();
         let hdr = unsafe { &*(raw_ptr as *const WakerHeader) };
-        if hdr.capacity as usize != capacity {
-            return Err(WakerError::LayoutMismatch);
-        }
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, capacity))
+        header_matches(hdr, capacity)?;
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity))
     }
 
     /// Reinitialize the waker at `path`, discarding any parked waiters a live
@@ -362,7 +403,7 @@ impl CrossProcessWaker {
             init_waker_layout_raw(ptr, capacity)
         })?;
         let raw_ptr = mmap.as_mut_ptr();
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, capacity))
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, capacity))
     }
 
     /// Open an existing file-backed waker. Validates magic +
@@ -373,16 +414,12 @@ impl CrossProcessWaker {
     ) -> Result<Self, WakerError> {
         let total = waker_region_size(expected_capacity);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(WakerError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let raw_ptr = mmap.as_mut_ptr();
         let hdr = unsafe { &*(raw_ptr as *const WakerHeader) };
-        if hdr.magic != WAKER_MAGIC || hdr.capacity as usize != expected_capacity {
-            return Err(WakerError::LayoutMismatch);
-        }
-        Ok(Self::with_backing(WakerBacking::File(file, mmap), raw_ptr, expected_capacity))
+        header_matches(hdr, expected_capacity)?;
+        Ok(Self::with_backing(WakerBacking::File(crate::region_file::MappedFile::kept(file), mmap), raw_ptr, expected_capacity))
     }
 
     /// Build a fresh waker on top of a named-shm region. Cross-
@@ -394,9 +431,7 @@ impl CrossProcessWaker {
     ) -> Result<Self, WakerError> {
         assert!(capacity >= 1, "capacity must be >= 1");
         let total = waker_region_size(capacity);
-        if shm.len() < total {
-            return Err(WakerError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         unsafe { init_waker_layout_raw(raw_ptr, capacity); }
         Ok(Self::with_backing(WakerBacking::Shm(shm), raw_ptr, capacity))
@@ -409,14 +444,10 @@ impl CrossProcessWaker {
         expected_capacity: usize,
     ) -> Result<Self, WakerError> {
         let total = waker_region_size(expected_capacity);
-        if shm.len() < total {
-            return Err(WakerError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         let hdr = unsafe { &*(raw_ptr as *const WakerHeader) };
-        if hdr.magic != WAKER_MAGIC || hdr.capacity as usize != expected_capacity {
-            return Err(WakerError::LayoutMismatch);
-        }
+        header_matches(hdr, expected_capacity)?;
         Ok(Self::with_backing(WakerBacking::Shm(shm), raw_ptr, expected_capacity))
     }
 
@@ -427,6 +458,30 @@ impl CrossProcessWaker {
     fn slot(&self, idx: usize) -> &WakerSlot {
         let base = unsafe { self.raw_ptr.add(std::mem::size_of::<WakerHeader>()) };
         unsafe { &*(base.add(idx * std::mem::size_of::<WakerSlot>()) as *const WakerSlot) }
+    }
+
+    /// Waits begun on this handle: each is counted as it starts, before it
+    /// can return.
+    #[cfg(test)]
+    pub(crate) fn waits_begun(&self) -> usize {
+        self.waits_begun.load(Ordering::Acquire)
+    }
+
+    /// Return once a wait has begun on this handle, for a test that must act
+    /// only after a waiter has parked: a blocking call begins its wait only
+    /// after its last look, so from then only a wake or its timeout ends it.
+    /// `returned` is set by the waiting thread when its call comes back; a
+    /// call that returns before any wait began fails the test.
+    #[cfg(test)]
+    pub(crate) fn until_a_wait_begins(&self, returned: &std::sync::atomic::AtomicBool) {
+        loop {
+            let gone = returned.load(Ordering::Acquire);
+            if self.waits_begun() > 0 {
+                return;
+            }
+            assert!(!gone, "the call returned before it began a wait");
+            std::thread::yield_now();
+        }
     }
 
     /// Reserve a slot and park at `target_seq`. The caller will
@@ -532,9 +587,12 @@ impl CrossProcessWaker {
     /// before the wait call entered the kernel, the wait returns
     /// immediately (no kernel sleep).
     ///
-    /// On Windows a wait on a file or shm backing that outlasts the
-    /// monitor budget sleeps on the slot's park event, and a failure
-    /// of that sleep returns [`WakerError::IoError`].
+    /// On Windows a wait on a file or shm backing, or a timed wait on an
+    /// anonymous one, that outlasts the monitor budget sleeps on the
+    /// slot's park event, a timed one beside a high-resolution timer so
+    /// it ends at its timeout rather than at the system timer's next
+    /// tick, and a failure of that sleep returns
+    /// [`WakerError::IoError`].
     pub fn wait(
         &self,
         token: WakerToken,
@@ -552,6 +610,8 @@ impl CrossProcessWaker {
         timeout: Option<Duration>,
         plan: &crate::wait_plan::Plan,
     ) -> Result<(), WakerError> {
+        #[cfg(test)]
+        self.waits_begun.fetch_add(1, Ordering::Release);
         let idx = token.slot as usize;
         let slot = self.slot(idx);
         let deadline = timeout.map(|d| Instant::now() + d);
@@ -564,9 +624,41 @@ impl CrossProcessWaker {
             Some(result) => result,
             None => self.wait_on_state(slot, deadline, monitor),
         };
-        slot.state.store(STATE_FREE, Ordering::Release);
-        self.mask_clear(idx);
+        let result = match result {
+            Err(WakerError::Timeout) => Self::timed_out(slot),
+            other => other,
+        };
+        self.free_slot(idx);
         result
+    }
+
+    /// The answer for a wait that ran to its deadline: `Timeout`, unless a
+    /// wake's exchange landed after the last check, which makes the wake
+    /// this slot's. Leaving with it as a timeout would strand the item it
+    /// announces from every other parked waiter, so the caller gets `Ok`
+    /// and tries again. Taking the slot back from `STATE_PARKED` proves no
+    /// wake landed.
+    fn timed_out(slot: &WakerSlot) -> Result<(), WakerError> {
+        if slot
+            .state
+            .compare_exchange(STATE_PARKED, STATE_RESERVED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Err(WakerError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Give slot `idx` back. Its mask bit is cleared while the slot is
+    /// still this waiter's and only then is the slot freed: a parker that
+    /// takes the freed slot sets the bit again, and a clear after that
+    /// would erase it and hide that parker from every wake scan.
+    fn free_slot(&self, idx: usize) {
+        self.mask_clear(idx);
+        #[cfg(test)]
+        tests::between_clear_and_free();
+        self.slot(idx).state.store(STATE_FREE, Ordering::Release);
     }
 
     /// How this waker's waiters park: [`ParkKind::CrossProcess`] on a file
@@ -588,10 +680,11 @@ impl CrossProcessWaker {
         crate::wait_active::active_plan(self.park_kind()).spin_rounds
     }
 
-    /// The Windows kernel park of a waiter on a file or shm backing:
-    /// the monitor tier once, then the slot's park event. `None` when
-    /// this waker has no park events or the slot's event cannot be
-    /// created, which leaves the wait to
+    /// The Windows kernel park of a waiter on a file or shm backing, or of
+    /// a timed waiter on an anonymous one: the monitor tier once, then the
+    /// slot's park event. `None` for an untimed waiter on an anonymous
+    /// backing, which sleeps on the state word, or when the slot's event
+    /// cannot be created; either leaves the wait to
     /// [`wait_on_state`](Self::wait_on_state).
     #[cfg(windows)]
     fn wait_on_park_event(
@@ -600,14 +693,16 @@ impl CrossProcessWaker {
         deadline: Option<Instant>,
         monitor: Option<&crate::wait_plan::MonitorPhase>,
     ) -> Option<Result<(), WakerError>> {
-        let park = self.park.as_ref()?;
+        if deadline.is_none() && !self.is_cross_process() {
+            return None;
+        }
         let slot = self.slot(idx);
         if slot.state.load(Ordering::Acquire) != STATE_PARKED
             || platform_wait::monitor_tier(&slot.state, STATE_PARKED, monitor)
         {
             return Some(Ok(()));
         }
-        park.park(idx, &slot.state, STATE_PARKED, &slot.park_event, deadline)
+        self.park.park(idx, &slot.state, STATE_PARKED, &slot.park_event, deadline)
     }
 
     /// Wait on the slot's state word itself: the monitor tier, then the
@@ -667,9 +762,7 @@ impl CrossProcessWaker {
     /// that succeeds, it calls release to give the slot back
     /// without entering the kernel.
     pub fn release(&self, token: WakerToken) {
-        let slot = self.slot(token.slot as usize);
-        slot.state.store(STATE_FREE, Ordering::Release);
-        self.mask_clear(token.slot as usize);
+        self.free_slot(token.slot as usize);
     }
 
     /// Producer's post-publish wake call. Scans the candidate slots
@@ -777,10 +870,10 @@ impl CrossProcessWaker {
     fn wake_slot(&self, idx: usize) {
         let slot = self.slot(idx);
         #[cfg(windows)]
-        if let Some(park) = &self.park {
+        {
             let id = slot.park_event.load(Ordering::SeqCst);
             if id != 0 {
-                park.signal(idx, id);
+                self.park.signal(idx, id);
             }
         }
         platform_wait::wake_one(&slot.state, self.is_cross_process());
@@ -844,15 +937,17 @@ impl Iterator for WakeCandidates {
 //   give one key value" - _umtx_op(2)), so waiters across
 //   processes sharing an MMF page join one queue.
 // - Windows: WaitOnAddress is intra-process only per the docs,
-//   so it serves anon-backed wakers. A file / shm-backed waiter
-//   parks on its named event (crate::park_event) and reaches this
-//   module only when that event cannot be created; it then stays
-//   on the monitor tier (the cross_process flag below).
+//   so it serves untimed waiters on anon-backed wakers. A file /
+//   shm-backed waiter parks on its named event (crate::park_event),
+//   and a timed anon-backed one on an unnamed event; each reaches
+//   this module only when its event cannot be created, and a file /
+//   shm-backed one then stays on the monitor tier (the cross_process
+//   flag below).
 // - macOS / others: polling fallback; correct but wastes CPU
 //   under heavy idle.
 // ============================================================================
 
-mod platform_wait {
+pub(crate) mod platform_wait {
     use std::sync::atomic::AtomicU32;
     use std::time::Duration;
 
@@ -1086,7 +1181,7 @@ mod platform_wait {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let ts = libc::timespec {
-                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_sec: timeout.as_secs() as _,
                 tv_nsec: timeout.subsec_nanos() as libc::c_long,
             };
             unsafe {
@@ -1134,7 +1229,7 @@ mod platform_wait {
         {
             use windows_sys::Win32::System::Threading::WaitOnAddress;
             let expected_local = expected;
-            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let ms = crate::park_event::whole_ms(timeout);
             let rc = unsafe {
                 WaitOnAddress(
                     atomic.as_ptr() as *const std::ffi::c_void,
@@ -1266,9 +1361,63 @@ mod platform_wait {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
+
+    thread_local! {
+        /// Run once by `free_slot` on this thread, between clearing the
+        /// slot's mask bit and freeing the slot.
+        static BETWEEN_CLEAR_AND_FREE: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn between_clear_and_free() {
+        if let Some(hook) = BETWEEN_CLEAR_AND_FREE.take() {
+            hook();
+        }
+    }
+
+    /// A parker that arrives while a leaving waiter is between clearing
+    /// its slot's mask bit and freeing the slot takes a slot of its own,
+    /// and the next wake scan finds it.
+    #[test]
+    fn a_parker_arriving_while_a_slot_is_given_back_is_found_by_the_next_wake() {
+        let waker = Arc::new(CrossProcessWaker::create_anon(2).expect("create"));
+        let leaving = waker.try_park(1).expect("the leaving waiter parks");
+        let arrived = Arc::new(AtomicU32::new(u32::MAX));
+        let hook = {
+            let waker = Arc::clone(&waker);
+            let arrived = Arc::clone(&arrived);
+            move || {
+                let token = waker.try_park(1).expect("the arriving parker finds a slot");
+                arrived.store(token.slot, Ordering::Release);
+            }
+        };
+        BETWEEN_CLEAR_AND_FREE.set(Some(Box::new(hook)));
+        waker.release(leaving);
+        let slot = arrived.load(Ordering::Acquire);
+        assert_ne!(slot, u32::MAX, "the hook ran between the clear and the free");
+        assert_eq!(waker.wake_up_to(1), 1, "the arriving parker, on slot {slot}, is found by the next wake");
+        assert_ne!(slot, leaving.slot, "the slot being given back was not yet free");
+    }
+
+    /// A wait that ran to its deadline returns `Timeout` when no wake
+    /// landed, and `Ok` when a wake's exchange landed after its last check.
+    #[test]
+    fn a_wake_landing_after_the_deadline_check_makes_the_wait_succeed() {
+        let waker = CrossProcessWaker::create_anon(1).expect("create");
+        let token = waker.try_park(1).expect("park");
+        let slot = waker.slot(token.slot as usize);
+        assert!(matches!(CrossProcessWaker::timed_out(slot), Err(WakerError::Timeout)));
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_RESERVED, "the timeout took the slot back");
+        slot.state.store(STATE_PARKED, Ordering::Release);
+        assert_eq!(waker.wake_up_to(1), 1, "a wake lands after the deadline check");
+        assert!(CrossProcessWaker::timed_out(slot).is_ok(), "the landed wake makes the wait succeed");
+        waker.release(token);
+        assert_eq!(slot.state.load(Ordering::Acquire), STATE_FREE);
+        assert_eq!(waker.header().parked_mask.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn anon_round_trip() {
@@ -1302,8 +1451,24 @@ mod tests {
         let token = waker.try_park(100).expect("park");
         let t0 = Instant::now();
         let err = waker.wait(token, Some(Duration::from_millis(80)));
-        assert_eq!(err, Err(WakerError::Timeout));
+        assert!(matches!(err, Err(WakerError::Timeout)));
         assert!(t0.elapsed() >= Duration::from_millis(70));
+    }
+
+    /// A platform wait asked for less than a millisecond blocks rather than
+    /// returning at once. Windows may end the first early, at a timer tick,
+    /// so a run of them is held to the timeouts of all but one.
+    #[test]
+    fn platform_waits_under_a_millisecond_block() {
+        const WAITS: u32 = 8;
+        let timeout = Duration::from_micros(500);
+        let word = AtomicU32::new(0);
+        let started = Instant::now();
+        for _ in 0..WAITS {
+            platform_wait::wait_with_timeout(&word, 0, timeout, false, None);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= timeout * (WAITS - 1), "{WAITS} waits of {timeout:?} took {elapsed:?}");
     }
 
     #[test]
@@ -1311,7 +1476,7 @@ mod tests {
         let waker = CrossProcessWaker::create_anon(2).expect("create");
         let _a = waker.try_park(1).expect("park 0");
         let _b = waker.try_park(2).expect("park 1");
-        assert_eq!(waker.try_park(3), Err(WakerError::Full));
+        assert!(matches!(waker.try_park(3), Err(WakerError::Full)));
     }
 
     #[test]
@@ -1444,11 +1609,7 @@ mod tests {
     /// that runs to its timeout.
     fn exchange_in_process(waiter: CrossProcessWaker, waker: &CrossProcessWaker) {
         #[cfg(windows)]
-        waiter
-            .park
-            .as_ref()
-            .expect("a cross-process backing has park events")
-            .turn_heal_off();
+        waiter.park.turn_heal_off();
         let parked = thread::spawn(move || park_rounds(&waiter, INPROC_ROUNDS));
         let seed = random_seed();
         println!("seed {seed}");
@@ -1468,6 +1629,17 @@ mod tests {
         let waiter = CrossProcessWaker::create(&path, 1).expect("create");
         let waker = CrossProcessWaker::open(&path, 1).expect("open");
         exchange_in_process(waiter, &waker);
+    }
+
+    #[test]
+    fn an_open_at_another_capacity_names_both() {
+        let path = tmp("capacity");
+        let waker = CrossProcessWaker::create(&path, 4).expect("create");
+        assert!(matches!(
+            CrossProcessWaker::open(&path, 2),
+            Err(WakerError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 4, wanted: 2 }))
+        ));
+        drop(waker);
     }
 
     #[test]
@@ -1491,11 +1663,7 @@ mod tests {
         };
         let waiter = CrossProcessWaker::open(&path, 1).expect("the peer opens the waker");
         #[cfg(windows)]
-        waiter
-            .park
-            .as_ref()
-            .expect("a file-backed waker has park events")
-            .turn_heal_off();
+        waiter.park.turn_heal_off();
         let problems = park_rounds(&waiter, XPROC_ROUNDS);
         for problem in &problems {
             eprintln!("waker peer: {problem}");
@@ -1561,21 +1729,21 @@ mod tests {
         let path = tmp("timeout");
         let waker = CrossProcessWaker::create(&path, 1).expect("create");
         #[cfg(windows)]
-        let park = waker.park.as_ref().expect("a file-backed waker has park events");
+        let park = &waker.park;
         #[cfg(windows)]
         {
             // A park on a slot that is not parked makes the slot's event
             // and returns at once.
             let slot = waker.slot(0);
-            assert_eq!(
+            assert!(matches!(
                 park.park(0, &slot.state, STATE_PARKED, &slot.park_event, None),
                 Some(Ok(()))
-            );
+            ));
             park.signal(0, park.own_id(0).expect("the park made the event"));
         }
         let token = waker.try_park(1).expect("park");
         let start = Instant::now();
-        assert_eq!(waker.wait(token, Some(PARK_TIMEOUT)), Err(WakerError::Timeout));
+        assert!(matches!(waker.wait(token, Some(PARK_TIMEOUT)), Err(WakerError::Timeout)));
         let took = start.elapsed();
         assert!(took >= PARK_TIMEOUT, "the wait returned {took:?} into its {PARK_TIMEOUT:?}");
         assert!(
@@ -1620,5 +1788,77 @@ mod tests {
         let (result, took) = parked.join().expect("the waiting thread");
         result.expect("the heal ends the wait as woken");
         assert!(took < LOST_WAKE, "the wait ran to its timeout instead of healing: {took:?}");
+    }
+
+    /// A timed wait on an anonymous waker sleeps on its slot's event once
+    /// it outlasts the monitor budget, and a wake sets that event. The
+    /// unnamed event has no heal, so a lost set shows as a timeout.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_anon_wait_sleeps_on_its_event_and_a_wake_ends_it() {
+        let waiter = Arc::new(CrossProcessWaker::create_anon(1).expect("create"));
+        let token = waiter.try_park(1).expect("park");
+        let parked = {
+            let waiter = Arc::clone(&waiter);
+            thread::spawn(move || {
+                let start = Instant::now();
+                let result = waiter.wait(token, Some(LOST_WAKE));
+                (result, start.elapsed())
+            })
+        };
+        let slot = waiter.slot(0);
+        let since = Instant::now();
+        while slot.park_event.load(Ordering::SeqCst) == 0 {
+            assert!(since.elapsed() < LOST_WAKE, "the waiter never reached its park event");
+            std::hint::spin_loop();
+        }
+        assert_eq!(waiter.wake_up_to(1), 1, "the wake found its waiter");
+        let (result, took) = parked.join().expect("the waiting thread");
+        result.expect("the wake ends the wait");
+        assert!(took < LOST_WAKE, "the set was lost and the wait ran to its timeout: {took:?}");
+    }
+
+    /// An untimed wait on an anonymous waker stays on the state word and
+    /// makes no event.
+    #[cfg(windows)]
+    #[test]
+    fn an_untimed_anon_wait_makes_no_event() {
+        let waiter = Arc::new(CrossProcessWaker::create_anon(1).expect("create"));
+        let token = waiter.try_park(1).expect("park");
+        let parked = {
+            let waiter = Arc::clone(&waiter);
+            thread::spawn(move || waiter.wait(token, None))
+        };
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(waiter.slot(0).park_event.load(Ordering::SeqCst), 0);
+        assert_eq!(waiter.wake_up_to(1), 1, "the wake found its waiter");
+        parked.join().expect("the waiting thread").expect("the wake ends the wait");
+        assert!(waiter.park.own_id(0).is_none(), "the untimed wait made no event");
+    }
+
+    /// A timed wait on an anonymous waker that runs to its deadline ends on
+    /// the thread's high-resolution timer, and without one on the event's
+    /// own timeout, and either way not before the deadline.
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_anon_wait_times_out_on_the_timer_or_without_one() {
+        let waker = CrossProcessWaker::create_anon(1).expect("create");
+        let timeout = Duration::from_millis(10);
+        let timed_out = || {
+            let token = waker.try_park(1).expect("park");
+            let start = Instant::now();
+            let result = waker.wait(token, Some(timeout));
+            (result, start.elapsed())
+        };
+        let ends = crate::park_event::timer_ends();
+        let (result, took) = timed_out();
+        assert!(matches!(result, Err(WakerError::Timeout)), "{result:?}");
+        assert!(took >= timeout, "the wait returned {took:?} into its {timeout:?}");
+        assert!(crate::park_event::timer_ends() > ends, "the timer ended the sleep");
+        let ends = crate::park_event::timer_ends();
+        let (result, took) = crate::park_event::without_timer(timed_out);
+        assert!(matches!(result, Err(WakerError::Timeout)), "{result:?}");
+        assert!(took >= timeout, "the wait returned {took:?} into its {timeout:?}");
+        assert_eq!(crate::park_event::timer_ends(), ends, "no timer ended a sleep");
     }
 }

@@ -1,10 +1,11 @@
 //! The plan every blocking wait in this process takes its lengths from.
 //!
-//! [`active_plan`] answers, for a park kind, the plan in force now: the
+//! [`active_plan`] returns, for a park kind, the plan in force now: the
 //! calibrated plan for the calling thread's core class and the current load
 //! band once [`wait_calibration`](crate::wait_calibration) has published it,
-//! and 0.5.1's fixed ladder ([`fallback`]) until then. The environment's
-//! settings are read once per process:
+//! and 0.5.1's fixed ladder ([`fallback`]) until then. [`plan_in_force`]
+//! returns the same plan without starting the calibration, with where it
+//! came from. The environment's settings are read once per process:
 //! - `SUBETHA_WAIT_CALIBRATION=off`: no calibration; every wait keeps the
 //!   fixed ladder. `on`, the default, calibrates.
 //! - `SUBETHA_NO_MONITOR_WAIT=1`: no monitor phase.
@@ -19,7 +20,9 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use crate::monitor_wait::{monitor_wait_budget_cycles, monitor_wait_kind, MonitorWaitKind};
+use crate::monitor_wait::{
+    monitor_wait_budget_cycles, monitor_wait_kind, tpause_holds, umwait_holds, MonitorWaitKind,
+};
 use crate::wait_instr::{MwaitxHint, UserWait};
 use crate::wait_plan::{fallback, MonitorFamily, Overrides, ParkKind, Plan};
 
@@ -109,19 +112,65 @@ pub fn ignored_settings() -> &'static [(&'static str, String)] {
 }
 
 /// The monitor family this host has, as the fallback plan runs it: C1 for
-/// `MWAITX`, C0.1 for `UMWAIT`. `None` when the host has none or the
-/// environment switched it off.
+/// `MWAITX`, C0.1 for `UMWAIT`, or C0.1 `TPAUSE` slices where `UMWAIT`
+/// does not hold and `TPAUSE` does. `None` when the host has none, when
+/// neither WAITPKG wait holds, or when the environment switched it off.
 fn detected_family() -> Option<MonitorFamily> {
-    monitor_wait_kind().map(|kind| match kind {
-        MonitorWaitKind::Mwaitx => MonitorFamily::Mwaitx(MwaitxHint::C1),
-        MonitorWaitKind::Waitpkg => MonitorFamily::Waitpkg(UserWait::C01),
-        MonitorWaitKind::ArmWfe => MonitorFamily::ArmWfe,
+    monitor_wait_kind().and_then(|kind| match kind {
+        MonitorWaitKind::Mwaitx => Some(MonitorFamily::Mwaitx(MwaitxHint::C1)),
+        MonitorWaitKind::Waitpkg if umwait_holds() => Some(MonitorFamily::Waitpkg(UserWait::C01)),
+        MonitorWaitKind::Waitpkg if tpause_holds() => Some(MonitorFamily::Tpause(UserWait::C01)),
+        MonitorWaitKind::Waitpkg => None,
+        MonitorWaitKind::ArmWfe => Some(MonitorFamily::ArmWfe),
     })
+}
+
+/// Set by [`turn_off_wait_calibration`].
+static CALIBRATION_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn wait calibration off for this process, as
+/// `SUBETHA_WAIT_CALIBRATION=off` does, without touching the environment:
+/// every wait keeps the fixed ladder and no calibration thread starts.
+/// Call it before the first wait; a calibration already started runs on.
+/// Other processes keep their own setting.
+pub fn turn_off_wait_calibration() {
+    CALIBRATION_OFF.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether this process calibrates its waits.
 pub(crate) fn calibration_enabled() -> bool {
-    settings().calibration
+    settings().calibration && !CALIBRATION_OFF.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Where a plan in force came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanSource {
+    /// Calibration published it for the calling thread's core class in the
+    /// current load band.
+    Calibrated,
+    /// 0.5.1's fixed ladder ([`fallback`]), since calibration has published
+    /// no plan for this class and band, has not started, or is off.
+    Fallback,
+}
+
+/// A plan a wait would use now, with where it came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanInForce {
+    pub plan: Plan,
+    pub source: PlanSource,
+}
+
+/// The plan a wait of `park` kind would use now on the calling thread, and
+/// whether calibration made it. Never starts the calibration, so it is safe
+/// where starting a thread is not, such as a thread-local destructor.
+pub fn plan_in_force(park: ParkKind) -> PlanInForce {
+    match crate::wait_calibration::plan_for(park) {
+        Some(plan) => PlanInForce { plan, source: PlanSource::Calibrated },
+        None => PlanInForce {
+            plan: fallback(detected_family(), monitor_wait_budget_cycles(), &overrides()),
+            source: PlanSource::Fallback,
+        },
+    }
 }
 
 /// The plan a wait of `park` kind uses now: the calibrated plan for the
@@ -131,8 +180,7 @@ pub(crate) fn calibration_enabled() -> bool {
 pub fn active_plan(park: ParkKind) -> Plan {
     #[cfg(not(test))]
     crate::wait_calibration::start();
-    crate::wait_calibration::plan_for(park)
-        .unwrap_or_else(|| fallback(detected_family(), monitor_wait_budget_cycles(), &overrides()))
+    plan_in_force(park).plan
 }
 
 #[cfg(test)]
@@ -156,6 +204,18 @@ mod tests {
                 (None, None) => {}
                 (phase, family) => panic!("plan monitor {phase:?} against detected {family:?}"),
             }
+        }
+    }
+
+    /// Until calibration publishes, the plan in force is the fixed ladder,
+    /// says so, and is the plan `active_plan` returns.
+    #[test]
+    fn the_plan_in_force_names_the_fixed_ladder_until_calibration_publishes() {
+        for park in [ParkKind::Local, ParkKind::CrossProcess] {
+            let in_force = plan_in_force(park);
+            assert_eq!(in_force.source, PlanSource::Fallback);
+            assert_eq!(in_force.plan, fallback(detected_family(), monitor_wait_budget_cycles(), &overrides()));
+            assert_eq!(in_force.plan, active_plan(park));
         }
     }
 

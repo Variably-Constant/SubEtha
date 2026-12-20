@@ -14,12 +14,11 @@
 //!    producer tail counter, amortizing the producer-counter cost
 //!    across the whole batch.
 //! 3. **Chase-Lev's owner-private tail counter** - the producer's
-//!    tail-counter update is a Release-store (not a `LOCK XADD`),
+//!    tail-counter update is a Release-store (not a compare-and-swap),
 //!    because the contract is "single owner process pushes." The
 //!    Release ordering on the per-slot sequence number is what
 //!    publishes the slot bytes; the tail counter only signals "this
-//!    many slots reserved." Saves ~15 cycles per batch vs an atomic
-//!    fetch_add.
+//!    many slots reserved."
 //!
 //! Why this hybrid is SubEtha-only: the upstream LCRQ-on-LIFO ring
 //! has 56 bytes of dispatch-coupled payload per slot (closure id +
@@ -35,13 +34,13 @@
 //! | Primitive | Producer atomics | Thief CAS attempts |
 //! |---|---:|---:|
 //! | `SharedDeque<u64>` (Chase-Lev per-item) | 64 Release-stores + 64 fences | 64 |
-//! | `SharedDequeKhpd::publish_batch` | 22 slot Release-stores + 1 `fetch_add(LOCK XADD)` | 22 |
-//! | `SharedDequeLoh::publish_batch` | 64 slot Release-stores + 1 `fetch_add(LOCK XADD)` | 64 |
+//! | `SharedDequeKhpd::publish_batch` | 22 slot Release-stores + 1 compare-and-swap on `tail` | 22 |
+//! | `SharedDequeLoh::publish_batch` | 64 slot Release-stores + 1 compare-and-swap on `tail` | 64 |
 //! | **`SharedDequeKhl::publish_batch`** | **22 slot Release-stores + 1 Release-store on tail** | **22** |
 //!
 //! KHL matches KHPD's per-slot count, matches LOH's per-batch
-//! counter amortization, and adds Chase-Lev's owner-private counter
-//! to save the `LOCK XADD` on top of that.
+//! counter amortization, and adds Chase-Lev's owner-private counter:
+//! a plain Release-store where those two compare-and-swap `tail`.
 //!
 //! ## Layout
 //!
@@ -68,8 +67,8 @@
 //!
 //! - `SharedDeque` (Chase-Lev): per-item dispatch, no batching.
 //!   Lowest constant per push but pays one Release-store per item.
-//! - `SharedDequeKhpd`: small batches (K up to ~64 on Zen+ R7 2700).
-//!   Pays one `fetch_add` per batch.
+//! - `SharedDequeKhpd`: small batches. Pays one compare-and-swap on
+//!   `tail` per batch.
 //! - `SharedDequeLoh`: very large batches where the per-slot
 //!   amortization dominates the per-line one.
 //! - `SharedDequeUrd`: multi-thief workloads where the per-thief
@@ -81,7 +80,6 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
@@ -277,6 +275,16 @@ pub enum PushError {
     Full,
 }
 
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "the ring is full; the consumers have not caught up"),
+        }
+    }
+}
+
+impl std::error::Error for PushError {}
+
 /// Outcome of [`SharedDequeKhl::steal_slot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steal {
@@ -300,7 +308,7 @@ pub struct StealResult {
 
 /// MMF-backed K-axis Hierarchical LCRQ deque. Single owner, N thieves.
 pub struct SharedDequeKhl {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     capacity_mask: i64,
@@ -371,7 +379,7 @@ impl SharedDequeKhl {
 
         mmap.flush()?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,
@@ -384,10 +392,12 @@ impl SharedDequeKhl {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<KhlHeader>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "khl file too small to contain header",
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                std::mem::size_of::<KhlHeader>() as u64,
+            )
+            .into());
         }
 
         // SAFETY: Same protocol-only-access justification as create.
@@ -398,10 +408,7 @@ impl SharedDequeKhl {
         let (magic, capacity) =
             unsafe { ((*header_ptr).magic, (*header_ptr).capacity as usize) };
         if magic != KHL_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("khl magic mismatch: got {magic:#x}, want {KHL_MAGIC:#x}"),
-            ));
+            return Err(crate::layout::Mismatch::new("magic", magic, KHL_MAGIC).into());
         }
         if !capacity.is_power_of_two() || capacity < 2 {
             return Err(io::Error::new(
@@ -410,16 +417,15 @@ impl SharedDequeKhl {
             ));
         }
         if size < khl_file_size(capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "khl file size {size} below expected {}",
-                    khl_file_size(capacity)
-                ),
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                khl_file_size(capacity) as u64,
+            )
+            .into());
         }
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,

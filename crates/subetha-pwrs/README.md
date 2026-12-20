@@ -20,11 +20,10 @@ $ring.SendMany($producer, @('one', 'two', 'three'))
 Get-Content .\lines.txt | Send-SubEthaItem -To $ring -Producer $producer
 Receive-SubEthaItem -From $ring -Consumer $consumer
 
-# A lock held across processes, given back when the hold is released,
-# disposed or collected.
-$lock = New-SubEthaRWLock -Path C:\ipc\lock
-$hold = $lock.Write()
-try { ... } finally { $hold.Release() }
+# A role one process holds at a time. A claim answers at once, and a
+# holder that stops beating loses the role to the next process to claim it.
+$election = New-SubEthaLeaderElection -Path C:\ipc\role
+if ($election.TryClaim()) { ... }
 ```
 
 Every cmdlet also answers to a shorter name with the `SE` prefix:
@@ -63,8 +62,8 @@ around them:
   `SendMany`, `RecvMany`, `InsertMany`, `GetMany`, `Drain` and their kin
   are all this shape.
 - A packed buffer carries many items in one `byte[]` with no object per
-  item. `PushPacked`, `SendPacked` and `PopPacked` on the rings, and
-  `ReadRange` and `WriteRange` on the vector and the slab.
+  item. `PushPacked`, `SendPacked`, `PopPacked` and `RecvPacked` on the
+  rings, and `ReadRange` and `WriteRange` on the vector and the slab.
 - The pipeline is for a script that reads as a pipeline; per record it
   costs about what a method call does in PowerShell 7 and several times
   that in Windows PowerShell.
@@ -146,15 +145,15 @@ take and return `ulong`.
   its sender made it in; `OrderedReceiver` delivers by those marks, and
   `ReorderWindow` is the same window over items from anywhere else.
 - Shared state: `Atomic`, `Cell`, `Vec`, `Slab`, `HashMap`, `BTreeMap`,
-  `LinkedList`, `Deque`, `Stack`, `Arena`, `Region` and `FrameRegion`.
+  `LinkedList`, `Deque`, `Stack`, `LruCache`, `Arena`, `Region` and
+  `FrameRegion`.
 - State with a history: `VersionChain`, `VersionedSlab` with `SlabPin`,
   `VersionedMap` with `MapPin`, `LanedMap` with `LaneClaim` and
   `LanedPin`, and `Epochs`, the table they share.
-- Coordination: `RWLock` and `Semaphore`, whose holds are objects
-  rather than tokens; `Condvar`, whose condition is a script block run
-  from inside the wait by `Wait-SubEthaCondition`; and `LazyValue`,
-  `OwnerLease`, `Heartbeat`, `EpochBarrier`, `LeaderElection`,
-  `HolderTable`, `FenceClock`, `SharedArc` and `NotifierSet`.
+- Coordination: `Condvar`, whose condition is a script block run from
+  inside the wait by `Wait-SubEthaCondition`; and `LazyValue`,
+  `Heartbeat`, `EpochBarrier`, `LeaderElection`, `HolderTable`,
+  `FenceClock`, `SharedArc` and `NotifierSet`.
 - Probabilistic: `BloomFilter`, `BlockedBloomFilter`, `CountMinSketch`,
   `HyperLogLog`, `Histogram`, `RateLimiter`, `BitVec` and `Reservoir`,
   with `Measure-SubEthaBloomSize` and `Measure-SubEthaSketchSize` to
@@ -170,6 +169,14 @@ take and return `ulong`.
   `Periodicity`, `Capacity`, `Forecast` and `PathChanges`.
 - Values that ride beside a pointer: `TinyBloom`, `FineBloom`, `Clock`
   and `CausalClock`.
+- The sidecar: `Observe()` on twenty-eight structures registers them with
+  the process's sidecar and returns a registration reading its stats and
+  the object's tag, with an optional ScriptBlock as its policy;
+  `New-SubEthaAdaptive` makes an object of the caller's own that records
+  its operations and runs at the tag its policy answers; and
+  `Get-SubEthaSidecar`, `Set-SubEthaSidecar` and
+  `Invoke-SubEthaSidecarScan` read the instance count, move the cap and
+  scan now.
 
 ## Building it
 
@@ -188,7 +195,7 @@ and, on Windows, in Windows PowerShell as well. A folder built here
 needs the PowerShell 7 that built it, or a later one.
 
 `Get-Help` carries a synopsis, a description, help on every parameter
-and one example for each of the 135 cmdlets, all generated from the
+and one example for each of the 144 cmdlets, all generated from the
 Rust doc comments.
 
 The suites cover every cmdlet, class, enum and method the module
@@ -197,18 +204,19 @@ name is exercised nowhere, when a cmdlet has no `SE` alias resolving to
 it, or when a synopsis is not a whole sentence. Beside the per-family
 suites, one attaches to a structure a second time through every `Open-`
 and reset form, one drives a second process of the same host over a
-shared counter, ring, channel, lock, semaphore, lease and pubsub, and
+shared counter, ring, channel, leader election, set and pubsub, and
 one runs several runspaces at once against a single object and against
 handles of their own.
 
 ## Platforms
 
-The published module carries natives for Windows x64, Linux x64, macOS
-arm64 and FreeBSD x64, and runs on PowerShell 7.4 and later and on
-Windows PowerShell 5.1. All 183 Pester tests pass on each platform:
-Windows x64 in pwsh 7.6.6 and Windows PowerShell 5.1, Linux x64 in pwsh
-7.6.5, 7.5.11 and 7.4.20, macOS arm64 in pwsh 7.6.5, and FreeBSD x64 in
-pwsh 7.5.5 on .NET 9.
+The published module carries natives for Windows x64, Linux x64 and
+macOS arm64, and runs on PowerShell 7.4 and later and on Windows
+PowerShell 5.1. It carries no FreeBSD native, so FreeBSD's PowerShell
+users stay on 0.6.1. All 317 Pester tests pass on Windows x64 in pwsh
+7.7.1. Windows PowerShell 5.1, Linux x64 in pwsh 7.6.6 and macOS arm64
+in pwsh 7.6.11 pass 314 and skip the 3 that check the generated
+reference pages, which run only in pwsh on Windows.
 
 Each native is built on its own platform and folded into one folder with
 `cargo pwrs merge`. The

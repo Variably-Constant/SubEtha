@@ -170,7 +170,7 @@ receiver, every loss level, every item delivered.
 
 On a link faster than the wireless wire above - loopback, multi-gigabit -
 a single stream is bound by one core's data path, not the link. One
-Sens-O-Matic stream moves 1.24 Gbit/s on Linux loopback (batched
+Sens-O-Matic stream moves 1.26 Gbit/s on Linux loopback (batched
 `recvmmsg` receive). Sharding distributes the whole data path
 (encode + send out, recv + decode + deliver in) across N independent
 streams on N threads, item `i` riding shard `i % N`, reassembled
@@ -207,8 +207,9 @@ from its configured maximum toward the bandwidth-delay product whenever a
 self-induced queue forms, holding the queue near a small target delay and
 restoring the window as the queue drains. It only ever clamps below the
 un-paced window, so it costs nothing on a queue-free link and prevents
-bufferbloat on a buffered one. It is on by default; the harness's
-`--no-pace` disables it for the un-paced A/B baseline.
+bufferbloat on a buffered one. It is on by default;
+[`bridge_lan`](../crates/subetha-cxc/examples/bridge_lan.rs)'s `--no-pace`
+disables it for the un-paced A/B baseline.
 
 Pacing keeps the only loss the link's own, and forward error correction
 recovers that inside the parity budget with no round-trip. This is why the
@@ -247,7 +248,7 @@ fast it resumes when feedback returns.
   metered through the same BtlBw rate the bufferbloat pacer uses, so the
   recovery resend fills the pipe without tripping the pacer it cooperates
   with, and a short grace window holds the pacer from clamping the window
-  it just refilled. The harness's `--no-proactive` disables this for the
+  it just refilled. `bridge_lan`'s `--no-proactive` disables this for the
   reactive-NAK A/B baseline.
 
 ## Hold-time: bounded recovery, then skip the gap

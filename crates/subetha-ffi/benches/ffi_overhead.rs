@@ -24,8 +24,6 @@ use subetha_cxc::shared_epochs::SharedEpochs;
 use subetha_cxc::cross_process_waker::CrossProcessWaker;
 use subetha_cxc::shared_fence_clock::SharedFenceClock;
 use subetha_cxc::shared_once_cell::SharedOnceCellDyn;
-use subetha_cxc::shared_rw_lock::SharedRWLock;
-use subetha_cxc::shared_semaphore::SharedSemaphore;
 use subetha_cxc::raw_hash_map::RawHashMap;
 use subetha_cxc::raw_linked_list::RawLinkedList;
 use subetha_cxc::raw_region::RawRegion;
@@ -45,7 +43,7 @@ use subetha_ffi::{
     subetha_list_unlink, subetha_region_allocate, subetha_region_create, subetha_region_free,
     subetha_region_unlink, subetha_slab_create, subetha_slab_get, subetha_slab_set, subetha_slab_unlink,
     subetha_vec_clear, subetha_vec_create, subetha_vec_get, subetha_vec_push_back, subetha_vec_unlink,
-    SUBETHA_E_RING_FULL,
+    SUBETHA_E_RING_FULL, SUBETHA_E_RING_EMPTY, SUBETHA_E_MAP_KEY_ABSENT,
     subetha_broadcast_create_anon, subetha_broadcast_register_consumer, subetha_broadcast_try_push,
     subetha_broadcast_try_recv, subetha_capacity_create_anon, subetha_capacity_register_consumer,
     subetha_deque_create, subetha_deque_try_pop, subetha_deque_try_push, subetha_deque_try_steal, subetha_deque_unlink,
@@ -79,10 +77,7 @@ use subetha_ffi::{
     subetha_heartbeat_create, subetha_heartbeat_register, subetha_heartbeat_unlink,
     subetha_frame_region_alloc, subetha_frame_region_create, subetha_frame_region_free,
     subetha_frame_region_read, subetha_frame_region_unlink, subetha_frame_region_write,
-    subetha_borrow_registry_len, subetha_rwlock_create, subetha_rwlock_try_write, subetha_rwlock_unlink,
-    subetha_rwlock_unlock,
-    subetha_semaphore_create, subetha_semaphore_release, subetha_semaphore_try_acquire,
-    subetha_semaphore_unlink,
+    subetha_borrow_registry_len,
     subetha_atomic_u64_load_explicit, SUBETHA_ORDER_RELAXED, SUBETHA_ORDER_SEQ_CST,
 };
 #[cfg(feature = "test-hooks")]
@@ -134,6 +129,13 @@ fn ring_through_the_abi(c: &mut Criterion) {
             let rc = unsafe { subetha_ring_try_pop(handle, cid, black_box(out.as_mut_ptr()), out.len(), &mut len) };
             assert_eq!(rc, SUBETHA_OK);
             black_box(len);
+        })
+    });
+    // The polling path's refusal: the code and the detail it writes.
+    c.bench_function("ring try_pop on an empty ring, through the C ABI", |b| {
+        b.iter(|| {
+            let rc = unsafe { subetha_ring_try_pop(handle, cid, black_box(out.as_mut_ptr()), out.len(), &mut len) };
+            assert_eq!(rc, SUBETHA_E_RING_EMPTY);
         })
     });
     c.bench_function("ring send_frame+recv_frame inline, through the C ABI", |b| {
@@ -675,6 +677,14 @@ fn hashmap_through_the_abi(c: &mut Criterion) {
             black_box(len);
         })
     });
+    // A lookup's refusal: the code and the detail it writes.
+    let absent = 1_000_000u64.to_ne_bytes();
+    c.bench_function("hashmap get of an absent key, through the C ABI", |b| {
+        b.iter(|| {
+            let rc = unsafe { subetha_hashmap_get(handle, black_box(absent.as_ptr()), absent.len(), out.as_mut_ptr(), out.len(), &mut len) };
+            assert_eq!(rc, SUBETHA_E_MAP_KEY_ABSENT);
+        })
+    });
     assert_eq!(subetha_handle_destroy(handle), SUBETHA_OK);
     let mut report = subetha_unlink_report::default();
     assert_eq!(unsafe { subetha_hashmap_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
@@ -743,7 +753,7 @@ fn arena_through_the_abi(c: &mut Criterion) {
 /// rounds.
 fn vec_direct(c: &mut Criterion) {
     let path = bench_file("vec-direct");
-    let vec = RawVec::create(&path, CAPACITY, ELEMENT).expect("a file-backed vec");
+    let vec = RawVec::create(&path, CAPACITY, 1, ELEMENT).expect("a file-backed vec");
     let mut out = [0u8; 16];
     c.bench_function("vec push+get, direct Rust", |b| {
         b.iter(|| {
@@ -768,7 +778,7 @@ fn vec_through_the_abi(c: &mut Criterion) {
     let path = bench_file("vec-abi");
     let c_path = c_path(&path);
     let mut handle: subetha_handle = 0;
-    let rc = unsafe { subetha_vec_create(c_path.as_ptr(), CAPACITY as u32, &C_ELEMENT, SUBETHA_MODE_STRICT, &mut handle) };
+    let rc = unsafe { subetha_vec_create(c_path.as_ptr(), CAPACITY as u32, 1, &C_ELEMENT, SUBETHA_MODE_STRICT, &mut handle) };
     assert_eq!(rc, SUBETHA_OK);
     let mut out = [0u8; 16];
     let mut len = 0usize;
@@ -925,7 +935,7 @@ fn list_through_the_abi(c: &mut Criterion) {
     assert_eq!(rc, SUBETHA_OK);
     let mut out = [0u8; 16];
     let mut len = 0usize;
-    let mut index = 0u32;
+    let mut index = 0u64;
     c.bench_function("list push_back+pop_front, through the C ABI", |b| {
         b.iter(|| {
             let rc = unsafe { subetha_list_push_back(handle, black_box(PAYLOAD.as_ptr()), PAYLOAD.len(), &mut index) };
@@ -1111,87 +1121,6 @@ fn region_through_the_abi(c: &mut Criterion) {
     let mut report = subetha_unlink_report::default();
     assert_eq!(unsafe { subetha_region_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
     assert_eq!(report.removed, 1, "the region file");
-    assert_eq!(subetha_shutdown(), SUBETHA_OK);
-}
-
-/// A hold, a permit and a pin are each a handle of their own, so taking
-/// one issues a handle and releasing it destroys one. A destroy is not
-/// free: it closes the slot, bumps the guard's global epoch and runs a
-/// process-wide barrier before it lets the object go, so the question
-/// these three pairs answer is whether that lands on every acquire and
-/// release rather than only on the destroy of the object itself.
-fn rwlock_direct(c: &mut Criterion) {
-    let path = bench_file("rwlock-direct");
-    let lock = SharedRWLock::create(&path).expect("a file-backed lock");
-    c.bench_function("rwlock write acquire+release, direct Rust", |b| {
-        b.iter(|| {
-            let guard = lock.try_write_lock().expect("an unheld lock");
-            black_box(&guard);
-        })
-    });
-    drop(lock);
-    std::fs::remove_file(&path).expect("the bench's lock file is removed");
-}
-
-fn rwlock_through_the_abi(c: &mut Criterion) {
-    assert_eq!(subetha_init(SUBETHA_MODE_STRICT), SUBETHA_OK);
-    let path = bench_file("rwlock-abi");
-    let c_path = c_path(&path);
-    let mut handle: subetha_handle = 0;
-    let rc = unsafe { subetha_rwlock_create(c_path.as_ptr(), SUBETHA_MODE_STRICT, &mut handle) };
-    assert_eq!(rc, SUBETHA_OK);
-    let mut hold = 0u64;
-    c.bench_function("rwlock write acquire+release, through the C ABI", |b| {
-        b.iter(|| {
-            let rc = unsafe { subetha_rwlock_try_write(handle, &mut hold) };
-            assert_eq!(rc, SUBETHA_OK);
-            assert_eq!(subetha_rwlock_unlock(handle, black_box(hold)), SUBETHA_OK);
-        })
-    });
-    assert_eq!(subetha_handle_destroy(handle), SUBETHA_OK);
-    let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_rwlock_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the lock's file");
-    assert_eq!(subetha_shutdown(), SUBETHA_OK);
-}
-
-fn semaphore_direct(c: &mut Criterion) {
-    let path = bench_file("sem-direct");
-    let sem = SharedSemaphore::create(&path, 1, 1).expect("a file-backed semaphore");
-    c.bench_function("semaphore acquire+release, direct Rust", |b| {
-        b.iter(|| {
-            let permit = sem.try_acquire().expect("the only permit");
-            black_box(&permit);
-        })
-    });
-    drop(sem);
-    for suffix in ["count", "wakeup", "waiters"] {
-        let mut file = path.clone();
-        let stem = path.file_name().expect("a file name").to_string_lossy().to_string();
-        file.set_file_name(format!("{stem}.{suffix}.bin"));
-        std::fs::remove_file(&file).expect("the bench's semaphore file is removed");
-    }
-}
-
-fn semaphore_through_the_abi(c: &mut Criterion) {
-    assert_eq!(subetha_init(SUBETHA_MODE_STRICT), SUBETHA_OK);
-    let path = bench_file("sem-abi");
-    let c_path = c_path(&path);
-    let mut handle: subetha_handle = 0;
-    let rc = unsafe { subetha_semaphore_create(c_path.as_ptr(), 1, 1, SUBETHA_MODE_STRICT, &mut handle) };
-    assert_eq!(rc, SUBETHA_OK);
-    let mut permit = 0u64;
-    c.bench_function("semaphore acquire+release, through the C ABI", |b| {
-        b.iter(|| {
-            let rc = unsafe { subetha_semaphore_try_acquire(handle, &mut permit) };
-            assert_eq!(rc, SUBETHA_OK);
-            assert_eq!(subetha_semaphore_release(handle, black_box(permit)), SUBETHA_OK);
-        })
-    });
-    assert_eq!(subetha_handle_destroy(handle), SUBETHA_OK);
-    let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_semaphore_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 3, "the semaphore's three files");
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
 }
 
@@ -1415,33 +1344,27 @@ fn epochs_through_the_abi(c: &mut Criterion) {
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
 }
 
-/// The uncontended rows above bound one half of a close and say nothing
-/// about the other, which is why this arm exists.
+/// A call through a handle borrows it, and the borrow guard keeps one word
+/// per thread that has been inside a call at the same time, in a registry
+/// that never shrinks. A single-threaded row has one word, so it cannot
+/// show what a larger registry costs a call.
 ///
-/// A close bumps a global epoch and runs a process-wide barrier, paid
-/// once however many threads exist; then it walks the borrow guard's
-/// registry, which holds one word per thread that has ever been inside a
-/// call and never shrinks. A single-threaded row walks one word, so it
-/// cannot show a registry cost even if that cost is large.
-///
-/// Here seven threads run calls on a different object while the measured
-/// thread acquires and releases, so nothing is ever waited for - what the
-/// row adds is the barrier's price with threads running, plus the walk.
-/// It does not separate those two on its own: `rwlock_after_contention`
-/// below is what does that, by running this same call again once these
-/// threads have left and their words remain.
-fn rwlock_contended_through_the_abi(c: &mut Criterion) {
+/// Here seven threads run calls on a second object while the measured
+/// thread works on its own, so nothing is waited for: what this row adds
+/// over `atomic_through_the_abi` is the price of the other threads being
+/// inside calls. `atomic_after_contention_through_the_abi` below runs the
+/// same calls once those threads have left and their words remain.
+fn atomic_contended_through_the_abi(c: &mut Criterion) {
     assert_eq!(subetha_init(SUBETHA_MODE_STRICT), SUBETHA_OK);
-    let path = bench_file("rwlock-contended");
-    let c_lock = c_path(&path);
+    let path = bench_file("atomic-contended");
+    let c_measured = c_path(&path);
     let mut handle: subetha_handle = 0;
-    let rc = unsafe { subetha_rwlock_create(c_lock.as_ptr(), SUBETHA_MODE_STRICT, &mut handle) };
+    let rc = unsafe { subetha_atomic_u64_create(c_measured.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut handle) };
     assert_eq!(rc, SUBETHA_OK);
 
     // A second object for the other threads to be inside, so they hold
-    // registry words without ever contending for the lock being measured:
-    // what this row adds is the walk, not lock contention.
-    let other_path = bench_file("rwlock-contended-other");
+    // registry words without touching the value being measured.
+    let other_path = bench_file("atomic-contended-other");
     let c_other = c_path(&other_path);
     let mut other: subetha_handle = 0;
     let rc = unsafe { subetha_atomic_u64_create(c_other.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut other) };
@@ -1461,13 +1384,15 @@ fn rwlock_contended_through_the_abi(c: &mut Criterion) {
         }));
     }
 
-    let mut hold = 0u64;
-    eprintln!("registry at rwlock contended: {}", subetha_borrow_registry_len());
-    c.bench_function("rwlock write acquire+release, through the C ABI, seven threads inside calls", |b| {
+    let (mut prev, mut now) = (0u64, 0u64);
+    eprintln!("registry at atomic contended: {}", subetha_borrow_registry_len());
+    c.bench_function("atomic fetch_add+load, through the C ABI, seven threads inside calls", |b| {
         b.iter(|| {
-            let rc = unsafe { subetha_rwlock_try_write(handle, &mut hold) };
+            let rc = unsafe { subetha_atomic_u64_fetch_add(handle, black_box(1), &mut prev) };
             assert_eq!(rc, SUBETHA_OK);
-            assert_eq!(subetha_rwlock_unlock(handle, black_box(hold)), SUBETHA_OK);
+            let rc = unsafe { subetha_atomic_u64_load(handle, &mut now) };
+            assert_eq!(rc, SUBETHA_OK);
+            black_box((prev, now));
         })
     });
 
@@ -1478,8 +1403,8 @@ fn rwlock_contended_through_the_abi(c: &mut Criterion) {
     assert_eq!(subetha_handle_destroy(other), SUBETHA_OK);
     assert_eq!(subetha_handle_destroy(handle), SUBETHA_OK);
     let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_rwlock_unlink(c_lock.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the lock's file");
+    assert_eq!(unsafe { subetha_atomic_unlink(c_measured.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert_eq!(report.removed, 1, "the measured counter's file");
     assert_eq!(unsafe { subetha_atomic_unlink(c_other.as_ptr(), &mut report) }, SUBETHA_OK);
     assert_eq!(report.removed, 1, "the second object's file");
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
@@ -1495,11 +1420,10 @@ fn rwlock_contended_through_the_abi(c: &mut Criterion) {
 /// made on it does not matter, only that it borrows.
 ///
 /// This exists because a row's cost otherwise depends on which other
-/// rows ran, and criterion's filter decides that. The same call measures
-/// about 322 ns with two words and about 563 ns with eight, so a filter
-/// narrow enough to exclude the thread-spawning row moves an unrelated
-/// row's number by three quarters. A row that warms its own registry
-/// means the same thing whatever it is run alongside.
+/// rows ran, and criterion's filter decides that: a filter narrow enough
+/// to exclude the thread-spawning row changes the registry an unrelated
+/// row runs against. A row that warms its own registry means the same
+/// thing whatever it is run alongside.
 fn warm_registry(handle: subetha_handle, want: usize) {
     // The registry stands at the high-water mark of threads inside a call
     // at one moment - a thread's word goes back when it leaves, for the
@@ -1540,54 +1464,46 @@ fn warm_registry(handle: subetha_handle, want: usize) {
     );
 }
 
-/// The same call as `rwlock_through_the_abi`, run after the contended
-/// arm has left its threads' words in the registry. One primitive, two
-/// registry sizes, nothing else different.
+/// The same calls as `atomic_through_the_abi`, run once the registry holds
+/// eight words and the threads that left them are gone. One primitive,
+/// two registry sizes, nothing else different, so the gap between the two
+/// rows is the registry's alone.
 ///
-/// This row exists because the obvious reading of the earlier numbers was
-/// not sound. The semaphore and epoch rows came out near 590 ns against
-/// the lock's 331, and the tempting conclusion was that the extra 260 ns
-/// was the registry walk, since those rows happen to run after the
-/// contended arm. But they also measure different primitives, whose
-/// direct arms differ by nearly a factor of two - so that comparison has
-/// two differences in it and one number, and cannot attribute the gap to
-/// either. Holding the primitive fixed and varying only the registry is
-/// what attributes it.
-///
-/// The threads are joined before this runs, so nothing is contending:
-/// what is left of them is their words, which the registry keeps for the
-/// next thread. That is the point. A registry cost is a cost paid forever
-/// after a burst of threads, not only while they are running.
-fn rwlock_after_contention_through_the_abi(c: &mut Criterion) {
+/// Nothing is contending while this runs: what is left of the threads is
+/// their words, which the registry keeps for the next thread. A registry
+/// cost is paid forever after a burst of threads, not only while they run.
+fn atomic_after_contention_through_the_abi(c: &mut Criterion) {
     assert_eq!(subetha_init(SUBETHA_MODE_STRICT), SUBETHA_OK);
-    let path = bench_file("rwlock-after-contention");
-    let c_lock = c_path(&path);
+    let path = bench_file("atomic-after-contention");
+    let c_measured = c_path(&path);
     let mut handle: subetha_handle = 0;
-    let rc = unsafe { subetha_rwlock_create(c_lock.as_ptr(), SUBETHA_MODE_STRICT, &mut handle) };
+    let rc = unsafe { subetha_atomic_u64_create(c_measured.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut handle) };
     assert_eq!(rc, SUBETHA_OK);
 
-    let other_path = bench_file("rwlock-after-contention-warm");
+    let other_path = bench_file("atomic-after-contention-warm");
     let c_other = c_path(&other_path);
     let mut other: subetha_handle = 0;
     let rc = unsafe { subetha_atomic_u64_create(c_other.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut other) };
     assert_eq!(rc, SUBETHA_OK);
     warm_registry(other, 8);
 
-    let mut hold = 0u64;
-    eprintln!("registry at rwlock after contention: {}", subetha_borrow_registry_len());
-    c.bench_function("rwlock write acquire+release, through the C ABI, after the contended arm", |b| {
+    let (mut prev, mut now) = (0u64, 0u64);
+    eprintln!("registry at atomic after contention: {}", subetha_borrow_registry_len());
+    c.bench_function("atomic fetch_add+load, through the C ABI, after eight threads left their words", |b| {
         b.iter(|| {
-            let rc = unsafe { subetha_rwlock_try_write(handle, &mut hold) };
+            let rc = unsafe { subetha_atomic_u64_fetch_add(handle, black_box(1), &mut prev) };
             assert_eq!(rc, SUBETHA_OK);
-            assert_eq!(subetha_rwlock_unlock(handle, black_box(hold)), SUBETHA_OK);
+            let rc = unsafe { subetha_atomic_u64_load(handle, &mut now) };
+            assert_eq!(rc, SUBETHA_OK);
+            black_box((prev, now));
         })
     });
 
     assert_eq!(subetha_handle_destroy(other), SUBETHA_OK);
     assert_eq!(subetha_handle_destroy(handle), SUBETHA_OK);
     let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_rwlock_unlink(c_lock.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the lock's file");
+    assert_eq!(unsafe { subetha_atomic_unlink(c_measured.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert_eq!(report.removed, 1, "the measured counter's file");
     assert_eq!(unsafe { subetha_atomic_unlink(c_other.as_ptr(), &mut report) }, SUBETHA_OK);
     assert_eq!(report.removed, 1, "the warming object's file");
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
@@ -1705,7 +1621,7 @@ fn frame_region_direct(c: &mut Criterion) {
     c.bench_function("frame region alloc+write+read+free, direct Rust", |b| {
         b.iter(|| {
             let block = region.alloc().expect("a block in an empty region");
-            region.write_block(black_box(block), black_box(&PAYLOAD));
+            black_box(region.write_block(black_box(block), black_box(&PAYLOAD)));
             region.read_block(black_box(block), PAYLOAD.len(), &mut out);
             region.free(block);
             black_box(&out);
@@ -1748,12 +1664,8 @@ fn frame_region_through_the_abi(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    rwlock_direct,
-    rwlock_through_the_abi,
-    rwlock_contended_through_the_abi,
-    rwlock_after_contention_through_the_abi,
-    semaphore_direct,
-    semaphore_through_the_abi,
+    atomic_contended_through_the_abi,
+    atomic_after_contention_through_the_abi,
     boundary_layers,
     epochs_direct,
     epochs_through_the_abi,

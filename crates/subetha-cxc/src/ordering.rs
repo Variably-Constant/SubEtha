@@ -1,6 +1,6 @@
 //! Ordering substrate for [`AdaptiveRing`](crate::AdaptiveRing):
-//! push stamps, the cross-process ordering header, per-producer
-//! watermarks, and the single-drainer lease.
+//! push stamps, the cross-process ordering header and per-producer
+//! watermarks.
 //!
 //! The composed MPSC / MPMC shapes give per-producer FIFO only.
 //! This module is what turns global FIFO into a consumer-side
@@ -50,9 +50,7 @@
 //! |         2=Monotonic)                           |
 //! |   inversions: AtomicU64                        |
 //! |   shared_stamp: AtomicU64 (counter mode)       |
-//! |   drainer_token: AtomicU64                     |
-//! |   drainer_heartbeat: AtomicU64                 |
-//! |   drainer_epoch: AtomicU64                     |
+//! |   reserved: [u64; 3]                           |
 //! +------------------------------------------------+
 //! | ProducerLine[0]: issued + watermark (64B)      |
 //! | ProducerLine[1]: ...                           |
@@ -79,25 +77,20 @@
 //! producers refresh their watermark (a heartbeat) so the gate does
 //! not couple consumer latency to producer silence forever.
 //!
-//! # Drainer lease
+//! # Merge claims
 //!
-//! With M concurrent consumers, "global FIFO delivery" is
-//! meaningless downstream - two concurrent pops race regardless of
-//! pop order - so merge mode implies a single active drainer. The lease
-//! lives in the header (`drainer_token` + heartbeat + epoch) and
-//! follows the [`OwnerLease`](crate::OwnerLease) claim protocol
-//! (CAS-claim when free, heartbeat-grace takeover when the holder
-//! goes silent), embedded here so every locale - including Anon and
-//! ShmFs, which `OwnerLease`'s file backing cannot serve - gets the
-//! same mechanism from the same region.
+//! Every consumer may merge-pop: a pop takes the lowest-stamped head it
+//! finds and claims it with one compare-and-swap on that ring's tail, and
+//! a claim another consumer won first sends the pop to look again. No
+//! consumer waits on another. Stamp order holds within each pop; two
+//! consumers' pops still race downstream, whatever order they claimed in.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomOrd};
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::shared_ring::RingError;
+use crate::shared_ring::{long_enough, RingError};
 
 /// Magic number identifying an ordering region. ASCII "ORDR" + version.
 pub const ORDERING_MAGIC: u64 = 0x4F52_4452_0000_0001;
@@ -133,7 +126,7 @@ pub enum OrderingMode {
     Unordered = 0,
     /// K-way min-stamp merge over the ring heads. Global FIFO
     /// within the stamp source's skew window (freshness-guarded for
-    /// time-based stamps). Single active drainer.
+    /// time-based stamps). Any consumer may pop.
     MergeByStamp = 1,
     /// As `MergeByStamp`, plus the per-producer watermark gate:
     /// a candidate releases only once no empty in-use ring can
@@ -376,30 +369,16 @@ pub struct OrderingHeader {
     pub inversions: AtomicU64,
     /// Stamp counter for [`StampKind::SharedCounter`].
     pub shared_stamp: AtomicU64,
-    /// Drainer lease: `(pid << 32) | consumer_id`, 0 = unleased.
-    pub drainer_token: AtomicU64,
-    /// Drainer heartbeat: last `drainer_epoch` value the holder
-    /// confirmed liveness at.
-    pub drainer_heartbeat: AtomicU64,
-    /// Global epoch for heartbeat-grace takeover. Ticked by the
-    /// sidecar (or any caller); mirrors `OwnerLease::tick_epoch`.
-    pub drainer_epoch: AtomicU64,
+    /// Unused, zero; the header keeps its size and its fields' offsets.
+    _reserved: [u64; 3],
     _pad: [u8; 8],
 }
 
-/// Second header line: the drainer-lease generation, alone on its
-/// own cache line. Bumped only on lease claim / takeover / release
-/// and on epoch ticks - all rare events - so a merge drainer's
-/// per-pop lease verification is one load of a line that stays
-/// unwritten in steady state (an L1 hit with zero coherence traffic),
-/// instead of loads on the first header line that every
-/// SharedCounter push fetch_adds. Measured on the Zen3 KVM guest:
-/// per-pop loads of that stamp-hot line cost a cache-to-cache
-/// transfer each (~130 ns) and tripled the merge rungs.
+/// The region's second cache line, unused and zero: the producer lines
+/// start after it.
 #[repr(C, align(64))]
-pub struct LeaseGenLine {
-    pub lease_generation: AtomicU64,
-    _pad: [u8; 56],
+struct ReservedLine {
+    _reserved: [u8; 64],
 }
 
 /// Per-producer ordering state. One cache line per producer slot so
@@ -420,7 +399,7 @@ pub struct ProducerLine {
 /// Total region size for `max_producers` producer slots.
 pub const fn ordering_region_size(max_producers: usize) -> usize {
     std::mem::size_of::<OrderingHeader>()
-        + std::mem::size_of::<LeaseGenLine>()
+        + std::mem::size_of::<ReservedLine>()
         + max_producers * std::mem::size_of::<ProducerLine>()
 }
 
@@ -431,7 +410,7 @@ enum OrderingBacking {
     /// In-process anonymous page.
     Anon(MmapMut),
     /// File-backed (cross-process via page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named RAM-resident shared memory.
     Shm(crate::shm_file::ShmFile),
 }
@@ -457,24 +436,19 @@ unsafe fn init_ordering_layout(ptr: *mut u8, max_producers: usize, kind: StampKi
             stamp_kind: kind as u32,
             inversions: AtomicU64::new(0),
             shared_stamp: AtomicU64::new(0),
-            drainer_token: AtomicU64::new(0),
-            drainer_heartbeat: AtomicU64::new(0),
-            drainer_epoch: AtomicU64::new(0),
+            _reserved: [0; 3],
             _pad: [0; 8],
         });
     }
-    let gen_ptr = unsafe {
-        ptr.add(std::mem::size_of::<OrderingHeader>()) as *mut LeaseGenLine
+    let reserved_ptr = unsafe {
+        ptr.add(std::mem::size_of::<OrderingHeader>()) as *mut ReservedLine
     };
     unsafe {
-        std::ptr::write(gen_ptr, LeaseGenLine {
-            lease_generation: AtomicU64::new(0),
-            _pad: [0; 56],
-        });
+        std::ptr::write(reserved_ptr, ReservedLine { _reserved: [0; 64] });
     }
     let lines_base = unsafe {
         ptr.add(std::mem::size_of::<OrderingHeader>()
-            + std::mem::size_of::<LeaseGenLine>())
+            + std::mem::size_of::<ReservedLine>())
     };
     for i in 0..max_producers {
         let line_ptr = unsafe {
@@ -518,7 +492,7 @@ impl OrderingRegion {
         unsafe { init_ordering_layout(mmap.as_mut_ptr(), max_producers, kind) };
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: OrderingBacking::File(file, mmap),
+            _backing: OrderingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr,
             max_producers,
             kind,
@@ -535,19 +509,13 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let header = unsafe { &*(mmap.as_ptr() as *const OrderingHeader) };
-        if header.magic != ORDERING_MAGIC {
-            return Err(RingError::LayoutMismatch);
-        }
-        let kind = StampKind::from_u32(header.stamp_kind)
-            .ok_or(RingError::LayoutMismatch)?;
+        let kind = Self::adopted_kind(header)?;
         let raw_ptr = mmap.as_ptr() as *mut u8;
         Ok(Self {
-            _backing: OrderingBacking::File(file, mmap),
+            _backing: OrderingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr,
             max_producers,
             kind,
@@ -563,9 +531,7 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let mut shm = shm;
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         unsafe { init_ordering_layout(raw_ptr, max_producers, kind) };
         Ok(Self {
@@ -586,22 +552,30 @@ impl OrderingRegion {
     ) -> Result<Self, RingError> {
         let total = ordering_region_size(max_producers);
         let mut shm = shm;
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         let header = unsafe { &*(raw_ptr as *const OrderingHeader) };
-        if header.magic != ORDERING_MAGIC {
-            return Err(RingError::LayoutMismatch);
-        }
-        let kind = StampKind::from_u32(header.stamp_kind)
-            .ok_or(RingError::LayoutMismatch)?;
+        let kind = Self::adopted_kind(header)?;
         Ok(Self {
             _backing: OrderingBacking::Shm(shm),
             raw_ptr,
             max_producers,
             kind,
         })
+    }
+
+    /// The creator's stamp kind, read from a header whose magic is this
+    /// layout's; a header that is not one, or names a kind this build
+    /// does not read, is refused.
+    fn adopted_kind(header: &OrderingHeader) -> Result<StampKind, RingError> {
+        if header.magic != ORDERING_MAGIC {
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                header.magic,
+                ORDERING_MAGIC,
+            )));
+        }
+        StampKind::from_u32(header.stamp_kind).ok_or(RingError::UnknownStampKind(header.stamp_kind))
     }
 
     /// Stamp kind this region was created with.
@@ -619,34 +593,12 @@ impl OrderingRegion {
                 "producer_id {producer_id} out of range (max {})", self.max_producers);
         let lines_base = unsafe {
             self.raw_ptr.add(std::mem::size_of::<OrderingHeader>()
-                + std::mem::size_of::<LeaseGenLine>())
+                + std::mem::size_of::<ReservedLine>())
         };
         unsafe {
             &*(lines_base.add(producer_id * std::mem::size_of::<ProducerLine>())
                 as *const ProducerLine)
         }
-    }
-
-    fn lease_gen_line(&self) -> &LeaseGenLine {
-        unsafe {
-            &*(self.raw_ptr.add(std::mem::size_of::<OrderingHeader>())
-                as *const LeaseGenLine)
-        }
-    }
-
-    /// The drainer-lease generation: bumped on every lease claim /
-    /// takeover / release and on every epoch tick, and left untouched
-    /// otherwise. A merge drainer verifies its lease per pop with one
-    /// load of this quiet line (compared against a consumer-local
-    /// cache) and runs the full lease handshake only on change - the
-    /// per-pop path never touches the stamp-hot first header line.
-    #[inline]
-    pub fn lease_generation(&self) -> u64 {
-        self.lease_gen_line().lease_generation.load(AtomOrd::Acquire)
-    }
-
-    fn bump_lease_generation(&self) {
-        self.lease_gen_line().lease_generation.fetch_add(1, AtomOrd::AcqRel);
     }
 
     /// Current ordering mode. One Acquire load.
@@ -803,101 +755,6 @@ impl OrderingRegion {
         }
         self.set_mode(other.mode());
     }
-
-    // ---------------------------------------------------------------
-    // Drainer lease (OwnerLease claim protocol embedded in the
-    // header so all three locales share one mechanism).
-    // ---------------------------------------------------------------
-
-    /// Try to become (or confirm being) the active merge drainer.
-    /// Token layout: `(pid << 32) | consumer_id`, never 0.
-    ///
-    /// Succeeds when (a) unleased, (b) the caller already holds the
-    /// lease (heartbeat refreshed), or (c) the current holder's
-    /// heartbeat is more than `grace_epochs` behind the global
-    /// epoch (dead-drainer takeover).
-    pub fn try_acquire_drainer(&self, token: u64, grace_epochs: u64) -> bool {
-        assert!(token != 0, "drainer token 0 is reserved for unleased");
-        let header = self.header();
-        loop {
-            let cur = header.drainer_token.load(AtomOrd::Acquire);
-            if cur == token {
-                // Holder fast path must be write-free in steady state:
-                // the heartbeat shares a cache line with the shared
-                // stamp counter producers fetch_add on every push, so
-                // an unconditional store here forces that line
-                // exclusive per pop and collapses producer throughput.
-                // The epoch only advances on sidecar scans; refresh
-                // the heartbeat only when it actually moved.
-                let global = header.drainer_epoch.load(AtomOrd::Acquire);
-                if header.drainer_heartbeat.load(AtomOrd::Relaxed) != global {
-                    header.drainer_heartbeat.store(global, AtomOrd::Release);
-                }
-                return true;
-            }
-            let can_claim = if cur == 0 {
-                true
-            } else {
-                let beat = header.drainer_heartbeat.load(AtomOrd::Acquire);
-                let global = header.drainer_epoch.load(AtomOrd::Acquire);
-                global.saturating_sub(beat) > grace_epochs
-            };
-            if !can_claim {
-                return false;
-            }
-            if header.drainer_token.compare_exchange(
-                cur, token, AtomOrd::AcqRel, AtomOrd::Acquire,
-            ).is_ok() {
-                let global = header.drainer_epoch.load(AtomOrd::Acquire);
-                header.drainer_heartbeat.store(global, AtomOrd::Release);
-                // Ownership changed: invalidate every consumer's
-                // cached per-pop lease verification.
-                self.bump_lease_generation();
-                return true;
-            }
-            std::hint::spin_loop();
-        }
-    }
-
-    /// Voluntarily release the drainer lease. Returns `false` when
-    /// the caller did not hold it.
-    pub fn release_drainer(&self, token: u64) -> bool {
-        let released = self.header().drainer_token
-            .compare_exchange(token, 0, AtomOrd::AcqRel, AtomOrd::Acquire)
-            .is_ok();
-        if released {
-            self.bump_lease_generation();
-        }
-        released
-    }
-
-    /// Current drainer token (0 = unleased).
-    pub fn current_drainer(&self) -> u64 {
-        self.header().drainer_token.load(AtomOrd::Acquire)
-    }
-
-    /// Refresh the drainer heartbeat. Returns `false` when the
-    /// caller no longer holds the lease.
-    pub fn drainer_beat(&self, token: u64) -> bool {
-        let header = self.header();
-        if header.drainer_token.load(AtomOrd::Acquire) != token {
-            return false;
-        }
-        let global = header.drainer_epoch.load(AtomOrd::Acquire);
-        header.drainer_heartbeat.store(global, AtomOrd::Release);
-        true
-    }
-
-    /// Advance the global drainer epoch (caller-driven, typically
-    /// the sidecar's scan tick). A holder whose heartbeat falls more
-    /// than `grace_epochs` behind becomes preemptible. Also bumps the
-    /// lease generation so the holder's next pop re-runs the full
-    /// handshake and refreshes its heartbeat (the liveness proof).
-    pub fn tick_drainer_epoch(&self) -> u64 {
-        let epoch = self.header().drainer_epoch.fetch_add(1, AtomOrd::AcqRel) + 1;
-        self.bump_lease_generation();
-        epoch
-    }
 }
 
 #[cfg(test)]
@@ -907,28 +764,10 @@ mod tests {
     #[test]
     fn header_is_one_cache_line_and_lines_are_padded() {
         assert_eq!(std::mem::size_of::<OrderingHeader>(), 64);
-        assert_eq!(std::mem::size_of::<LeaseGenLine>(), 64);
+        assert_eq!(std::mem::size_of::<ReservedLine>(), 64);
         assert_eq!(std::mem::size_of::<ProducerLine>(), 64);
-        // Header line + lease-generation line + producer lines.
+        // Header line + reserved line + producer lines.
         assert_eq!(ordering_region_size(4), 64 + 64 + 4 * 64);
-    }
-
-    #[test]
-    fn lease_generation_bumps_on_claim_release_and_tick_only() {
-        let region = OrderingRegion::create_anon(2, StampKind::SharedCounter).unwrap();
-        let g0 = region.lease_generation();
-        assert!(region.try_acquire_drainer(7, 3));
-        let g1 = region.lease_generation();
-        assert!(g1 > g0, "claim must bump the generation");
-        // Holder fast path: no bump (the whole point - per-pop
-        // verification stays on the quiet line).
-        assert!(region.try_acquire_drainer(7, 3));
-        assert_eq!(region.lease_generation(), g1);
-        region.tick_drainer_epoch();
-        let g2 = region.lease_generation();
-        assert!(g2 > g1, "epoch tick must bump so the holder re-beats");
-        assert!(region.release_drainer(7));
-        assert!(region.lease_generation() > g2, "release must bump");
     }
 
     #[test]
@@ -1051,36 +890,28 @@ mod tests {
         std::fs::write(&p, vec![0u8; ordering_region_size(2)]).unwrap();
         assert!(matches!(
             OrderingRegion::open(&p, 2),
-            Err(RingError::LayoutMismatch)
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch {
+                field: "magic",
+                found: 0,
+                wanted: ORDERING_MAGIC,
+            }))
         ));
         std::fs::remove_file(&p).ok();
     }
 
     #[test]
-    fn drainer_lease_claim_refresh_release_takeover() {
-        let region = OrderingRegion::create_anon(1, StampKind::Monotonic).unwrap();
-        // Drainer ids are (pid << 32) | tid; tid 0 on both here.
-        let a = 100u64 << 32;
-        let b = 200u64 << 32;
-
-        // Free -> A claims.
-        assert!(region.try_acquire_drainer(a, 3));
-        assert_eq!(region.current_drainer(), a);
-        // A re-acquires (idempotent + heartbeat refresh).
-        assert!(region.try_acquire_drainer(a, 3));
-        // B cannot claim while A beats.
-        assert!(!region.try_acquire_drainer(b, 3));
-        // A releases; B claims.
-        assert!(region.release_drainer(a));
-        assert!(region.try_acquire_drainer(b, 3));
-        // Stale-heartbeat takeover: tick past grace without B beating.
-        for _ in 0..5 { region.tick_drainer_epoch(); }
-        assert!(region.try_acquire_drainer(a, 3),
-                "stale drainer must be preemptible after grace epochs");
-        assert_eq!(region.current_drainer(), a);
-        // Beat from the deposed holder fails.
-        assert!(!region.drainer_beat(b));
-        assert!(region.drainer_beat(a));
+    fn open_refuses_a_stamp_kind_it_does_not_read() {
+        let p = std::env::temp_dir().join(format!(
+            "subetha-ordering-kind-{}.bin", std::process::id(),
+        ));
+        let mut bytes = vec![0u8; ordering_region_size(2)];
+        let magic_at = std::mem::offset_of!(OrderingHeader, magic);
+        bytes[magic_at..magic_at + 8].copy_from_slice(&ORDERING_MAGIC.to_ne_bytes());
+        let kind_at = std::mem::offset_of!(OrderingHeader, stamp_kind);
+        bytes[kind_at..kind_at + 4].copy_from_slice(&9u32.to_ne_bytes());
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(matches!(OrderingRegion::open(&p, 2), Err(RingError::UnknownStampKind(9))));
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]

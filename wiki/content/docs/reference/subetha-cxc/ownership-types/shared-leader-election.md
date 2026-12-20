@@ -119,11 +119,17 @@ graph TB
 ```rust
 loop {
     let cur_pid = load(current_leader_pid);
-    let can_claim =
-        cur_pid == NO_LEADER ||
-        my_pid < cur_pid ||
-        (cur_pid != my_pid && (global_epoch - leader_heartbeat) > grace_epochs);
-    if cur_pid == my_pid { return true; }   // idempotent success
+    let beat = load(leader_heartbeat);
+    let stale = (global_epoch - beat) > grace_epochs;
+    if cur_pid == my_pid {
+        // The leader's own id finding its heartbeat stale is a handover.
+        if stale && cas(leader_heartbeat, beat, global_epoch).is_ok() {
+            election_term.fetch_add(1);
+        }
+        if load(current_leader_pid) == my_pid { return true; }
+        continue;
+    }
+    let can_claim = cur_pid == NO_LEADER || my_pid < cur_pid || stale;
     if !can_claim { return false; }
     if cas(current_leader_pid, cur_pid, my_pid).is_ok() {
         election_term.fetch_add(1);
@@ -139,6 +145,11 @@ Three claim conditions:
 2. **Lower PID preempts** - the lowest-PID-wins rule.
 3. **Heartbeat stale** - the current leader has not beat within
    `grace_epochs` of the global epoch.
+
+A claim by the leader's own id succeeds at once. When the leader's
+heartbeat is stale it is a handover too: the term steps once and the
+heartbeat is fresh again, so a process that drew a dead leader's pid,
+or a leader that lapsed past the grace, shows as a new term.
 
 ---
 

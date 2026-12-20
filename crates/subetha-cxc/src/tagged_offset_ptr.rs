@@ -52,6 +52,17 @@ pub enum TaggedPtrError {
     IndexOutOfRange,
 }
 
+impl std::fmt::Display for TaggedPtrError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TagOutOfRange => write!(f, "the tag does not fit in the tag bits"),
+            Self::IndexOutOfRange => write!(f, "the index does not fit in the index bits"),
+        }
+    }
+}
+
+impl std::error::Error for TaggedPtrError {}
+
 /// A 32-bit position-independent pointer with `TAG_BITS` high bits
 /// reserved for a caller-defined tag. Packs `(tag, index)` into one
 /// `u32`. Cross-process safe: same raw bits resolve to the same

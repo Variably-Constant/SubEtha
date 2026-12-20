@@ -7,8 +7,9 @@ weight: 10
 
 `SubEtha` is on the PowerShell Gallery. One module folder carries both
 hosts and every platform, so the same install serves PowerShell 7.4 and
-later and Windows PowerShell 5.1, on Windows x64, Linux x64, macOS arm64
-and FreeBSD x64.
+later and Windows PowerShell 5.1, on Windows x64, Linux x64 and macOS
+arm64. FreeBSD x64 is not in this version; FreeBSD's PowerShell users
+stay on 0.6.1, the last version with a FreeBSD native.
 
 ## From the gallery
 
@@ -41,8 +42,8 @@ and installs nothing, which suits a repository that carries its
 dependencies or a machine with no route to the gallery:
 
 ```powershell
-Save-PSResource -Name SubEtha -Version 0.6.0 -Path .\lib -TrustRepository
-Import-Module .\lib\SubEtha\0.6.0\SubEtha.psd1
+Save-PSResource -Name SubEtha -Version 0.7.0 -Path .\lib -TrustRepository
+Import-Module .\lib\SubEtha\0.7.0\SubEtha.psd1
 ```
 
 Copy that folder to an offline machine and `Import-Module` against the
@@ -77,12 +78,11 @@ SubEtha/
   runtimes/win-x64/native/      subetha_pwrs.dll
   runtimes/linux-x64/native/    libsubetha_pwrs.so
   runtimes/osx-arm64/native/    libsubetha_pwrs.dylib
-  runtimes/freebsd-x64/native/  libsubetha_pwrs.so
 ```
 
 The `.psm1` picks the shell matching the host it is imported into and
 loads the native beside it, so nothing has to be selected by hand. All
-four natives ship whichever platform you installed from; the three you
+three natives ship whichever platform you installed from; the two you
 do not use cost disk and nothing else.
 
 Each shell folder holds the module's own assembly, named with a stamp
@@ -93,15 +93,15 @@ carries. `net10.0` is the folder's name, not the .NET it needs.
 
 ```powershell
 Import-Module SubEtha
-(Get-Command -Module SubEtha -CommandType Cmdlet).Count      # 135
-(Get-Command -Module SubEtha -CommandType Alias).Count       # 135
+(Get-Command -Module SubEtha -CommandType Cmdlet).Count      # 144
+(Get-Command -Module SubEtha -CommandType Alias).Count       # 144
 
 $a = New-SubEthaAtomic -Path (Join-Path $env:TEMP 'subetha-check')
 $a.Store(40); $null = $a.FetchAdd(2); $a.Load()              # 42
 $a.Dispose()
 ```
 
-135 cmdlets and 135 aliases means the managed shell loaded and bound
+144 cmdlets and 144 aliases means the managed shell loaded and bound
 its names. The counter is the part worth running anyway: it is the
 first thing that calls into the native, so it proves the half that the
 command count cannot.
@@ -111,15 +111,15 @@ command count cannot.
 | | |
 |---|---|
 | hosts | PowerShell 7.4 or later, Windows PowerShell 5.1 |
-| platforms | Windows x64, Linux x64, macOS arm64, FreeBSD x64 |
+| platforms | Windows x64, Linux x64, macOS arm64 |
 | needed to use | nothing else |
-| needed to build | Rust, and `cargo pwrs` from the `cargo-pwrs` crate at 0.2.1 |
+| needed to build | Rust, and `cargo pwrs` from the `cargo-pwrs` crate at 1.2.0 |
 
 The module is a binary module bound directly to Rust, so it runs where
-its native runs. A platform outside those four, Windows or Linux on
+its native runs. A platform outside those three, Windows or Linux on
 Arm among them, needs a `cargo pwrs build` on that platform followed by
 a `merge`. Why PowerShell 7 starts at 7.4 is in
-[how the binding works](../../../explanation/powershell-binding/#one-folder-two-hosts-four-platforms).
+[how the binding works](../../../explanation/powershell-binding/#one-folder-two-hosts-three-platforms).
 
 ## Where to go next
 

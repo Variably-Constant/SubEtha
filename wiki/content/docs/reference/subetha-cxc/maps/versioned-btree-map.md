@@ -130,8 +130,8 @@ a default.
 | `map.sweep() -> Result<usize, VersionedError>` | Drop every entry superseded below the horizon. |
 | `map.epochs()` / `map.len()` / `map.capacity()` / `map.flush()` | The epoch table; entries held; nodes; msync. |
 
-`VersionedError` is `RebornUnderPin` / `Full` / `LayoutMismatch` /
-`Epochs(EpochError)` / `IoError`.
+`VersionedError` is `RebornUnderPin` / `Full` / `LayoutMismatch(Mismatch)` /
+`InvalidConfig` / `Epochs(EpochError)` / `IoError`.
 
 `Versioned<V>` carries `born`, `died` (`DIED_LIVE` when current) and
 `value`, with `is_live()` and `visible_at(epoch)`.

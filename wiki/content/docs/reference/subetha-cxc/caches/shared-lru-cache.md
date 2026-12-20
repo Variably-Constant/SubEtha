@@ -34,9 +34,9 @@ O(1) move-to-front and O(1) eviction.
 - **`K + V: Copy + 'static`**: fixed-size payload.
 - **Lock-free reads**: `get`, `contains_key`, `len`, snapshot
   ops. Multi-reader safe.
-- **Single-writer writes**: `touch`, `get_and_touch`, `put`,
-  `remove`, `evict_oldest` require external serialization
-  (e.g., a SharedSemaphore(1)).
+- **Lock-free writes**: `touch`, `get_and_touch`, `put`, `remove`
+  and `evict_oldest` run in any number of processes at once, and
+  none waits on another, live or dead.
 - **Map sized to 8x cache capacity**: absorbs tombstone
   accumulation from eviction. After ~7x capacity insert-then-
   evict cycles, tombstones fill the map.
@@ -196,10 +196,6 @@ its components.
 ---
 
 ## Common pitfalls
-
-- **Concurrent writers.** Multiple writers calling `put` race
-  on the underlying SharedHashMap + SharedLinkedList; wrap in
-  a SharedSemaphore(1) or app-level mutex.
 
 - **Treating `get` as cheap for hit-rate analysis.** It's
   lock-free but does not promote MRU; for strict LRU use

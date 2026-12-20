@@ -75,6 +75,9 @@ unsafe extern "C" {
     /// Attach to the stack at `path` and pop `expect` indexed elements,
     /// each an index below `expect` and none twice.
     pub fn subetha_ctest_peer_stack(path: *const c_char, expect: u32) -> i32;
+    /// Open the channel at `path` and receive `expect` items in order,
+    /// each its index as a decimal string at exactly that string's length.
+    pub fn subetha_ctest_peer_channel(path: *const c_char, expect: u32) -> i32;
     /// Open the deque at `path` as a thief and steal `expect` indexed
     /// elements in order.
     pub fn subetha_ctest_peer_deque(path: *const c_char, expect: u32) -> i32;
@@ -91,6 +94,10 @@ unsafe extern "C" {
     /// Open the vec at `path`, check the `expect` indexed elements the
     /// creator pushed and push `expect` more at the indexes above them.
     pub fn subetha_ctest_peer_vec(path: *const c_char, expect: u32) -> i32;
+    /// Open the forkable arena at `path`, check the `expect` indexed
+    /// elements of the snapshot in root slot 0, and publish in root slot 1
+    /// a thaw of it with `expect` more pushed.
+    pub fn subetha_ctest_peer_fork_arena(path: *const c_char, expect: u32) -> i32;
     /// Open the slab at `path`, check the indexed records in the first
     /// `expect` slots and write the next `expect` slots with theirs.
     pub fn subetha_ctest_peer_slab(path: *const c_char, expect: u32) -> i32;
@@ -121,30 +128,21 @@ unsafe extern "C" {
     /// ticket, so the creator can watch each one hold its own reclaim
     /// horizon and published epoch from the other side of the boundary.
     pub fn subetha_ctest_peer_epochs(path: *const c_char, expect: u32) -> i32;
-    /// Open the lock at `path` and take the write hold `expect` times,
-    /// incrementing the counter at `<path>.count` under each, so the
-    /// creator can check that no increment from either side was lost.
-    pub fn subetha_ctest_peer_rwlock(path: *const c_char, expect: u32) -> i32;
-    /// Open the two-permit semaphore at `path` and take a permit `expect`
-    /// times, counting itself in and out of `<path>.live` and raising
-    /// `<path>.peak`, so the creator can check the bound was never passed
-    /// and that the two really did overlap.
-    pub fn subetha_ctest_peer_semaphore(path: *const c_char, expect: u32) -> i32;
     /// Open the condition variable at `path` and play the responder half
     /// of a ping-pong against `<path>.turn` for `expect` rounds, reading
     /// the generation before the counter each time so a notify that
     /// lands in between is not lost.
     pub fn subetha_ctest_peer_condvar(path: *const c_char, expect: u32) -> i32;
-    /// Open the lease at `path`, take it under this process's own pid,
-    /// write `expect` into every payload byte, and exit still holding
-    /// it, so the creator can watch the grace window displace a holder
-    /// that is genuinely gone.
-    pub fn subetha_ctest_peer_owner_lease(path: *const c_char, expect: u32) -> i32;
     /// Register in the heartbeat table at `<path>.hb`, take leadership
     /// of the election at `<path>.elect`, mark `expect` work units in
     /// flight, beat once, and exit holding all of it, so the creator can
     /// do the recovery a supervisor has to do.
     pub fn subetha_ctest_peer_fleet(path: *const c_char, expect: u32) -> i32;
+    /// Open the versioned index at `path` over the epoch table at
+    /// `<path>.epochs`, write keys 0 to `expect` - 1 under one ticket, and
+    /// end the process with the ticket open, so the creator can find the
+    /// dead epoch and take it back. Returns only on a failure.
+    pub fn subetha_ctest_peer_versioned_index(path: *const c_char, expect: u32) -> i32;
     /// Wait up to `timeout_ms` on a notifier's native object as an event
     /// loop would: 1 when signaled, 0 on a timeout, -1 on an error.
     pub fn subetha_ctest_wait_native(native: u64, timeout_ms: i32) -> i32;
@@ -298,11 +296,11 @@ unsafe extern "C" {
         count: u32,
         out: *mut subetha_workload_stats,
     ) -> i32;
-    /// Lay a content index's lease and generation counter out.
+    /// Lay a content index's generation numbers and published counter out.
     pub fn subetha_workload_index_create(base: *const c_char, mode: u32) -> i32;
-    /// Mark the index finished and report the last generation number used.
+    /// Mark the index finished and report how many generation numbers were taken.
     pub fn subetha_workload_index_finish(base: *const c_char, mode: u32, out_last_generation: *mut u32) -> i32;
-    /// Build `generations` generations of `entries` records under the lease.
+    /// Build and publish `generations` generations of `entries` records.
     pub fn subetha_workload_index_writer(
         base: *const c_char,
         mode: u32,
@@ -313,19 +311,19 @@ unsafe extern "C" {
     /// Check every published generation until the index is finished.
     pub fn subetha_workload_index_reader(base: *const c_char, mode: u32, entries: u32, out: *mut subetha_workload_stats)
         -> i32;
-    /// Lay a versioned map and its epoch table out.
-    pub fn subetha_workload_mvcc_create(base: *const c_char, mode: u32, writers: u32, keys: u32) -> i32;
-    /// `rounds` rounds of updates, removes and re-inserts over one writer's keys.
+    /// Lay a versioned index and its epoch table out.
+    pub fn subetha_workload_mvcc_create(base: *const c_char, mode: u32) -> i32;
+    /// `rounds` rounds of updates, removes and re-inserts over one writer's
+    /// keys, each a statement of its own.
     pub fn subetha_workload_mvcc_writer(
         base: *const c_char,
         mode: u32,
         writer: u32,
-        writers: u32,
         keys: u32,
         rounds: u32,
         out: *mut subetha_workload_stats,
     ) -> i32;
-    /// `scans` pinned scans over the whole map.
+    /// `scans` pinned scans over the whole index.
     pub fn subetha_workload_mvcc_reader(
         base: *const c_char,
         mode: u32,
@@ -367,7 +365,7 @@ unsafe extern "C" {
     ) -> i32;
     /// Lay a memory store out for `capacity` records.
     pub fn subetha_workload_memory_create(base: *const c_char, mode: u32, capacity: u64) -> i32;
-    /// Add `records` records under the write hold.
+    /// Add `records` records, each record before its id.
     pub fn subetha_workload_memory_writer(
         base: *const c_char,
         mode: u32,
@@ -376,7 +374,7 @@ unsafe extern "C" {
         records: u32,
         out: *mut subetha_workload_stats,
     ) -> i32;
-    /// `lookups` lookups under the read hold.
+    /// `lookups` lookups while the writers add.
     pub fn subetha_workload_memory_reader(
         base: *const c_char,
         mode: u32,

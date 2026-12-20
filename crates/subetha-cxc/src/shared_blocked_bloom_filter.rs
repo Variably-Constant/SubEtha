@@ -42,16 +42,37 @@ const _: () = {
     assert!(size_of::<BlockedBloomHeader>() == 64);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BlockedBloomError {
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     InvalidConfig,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for BlockedBloomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "a filter of another shape: {m}"),
+            Self::InvalidConfig => write!(f, "the filter needs at least one bit and one hash"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BlockedBloomError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::InvalidConfig => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for BlockedBloomError {
     fn from(e: std::io::Error) -> Self {
-        Self::IoError(e.kind())
+        Self::IoError(e)
     }
 }
 
@@ -85,7 +106,7 @@ pub fn blocked_bloom_file_size(n_blocks: usize) -> usize {
 }
 
 pub struct SharedBlockedBloomFilter {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     raw_ptr: *mut u8,
     n_blocks: u64,
@@ -139,7 +160,8 @@ impl SharedBlockedBloomFilter {
             path.as_ref(),
             blocked_bloom_file_size(n_blocks),
             |ptr| unsafe { Self::init_region(ptr, n_blocks, n_hashes) },
-            |ptr| unsafe { (*(ptr as *const BlockedBloomHeader)).magic == BLOCKED_BLOOM_MAGIC },
+            |ptr| unsafe { (*(ptr as *const BlockedBloomHeader)).magic },
+            BLOCKED_BLOOM_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, BlockedBloomError::LayoutMismatch))?;
         Self::from_region(file, mmap, n_blocks, n_hashes)
@@ -188,15 +210,15 @@ impl SharedBlockedBloomFilter {
         n_hashes: u32,
     ) -> Result<Self, BlockedBloomError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const BlockedBloomHeader) };
-        if hdr.magic != BLOCKED_BLOOM_MAGIC
-            || hdr.n_blocks != n_blocks as u64
-            || hdr.n_hashes != n_hashes
-        {
-            return Err(BlockedBloomError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, BLOCKED_BLOOM_MAGIC),
+            ("block count", hdr.n_blocks, n_blocks as u64),
+            ("hash count", u64::from(hdr.n_hashes), u64::from(n_hashes)),
+        ])
+        .map_err(BlockedBloomError::LayoutMismatch)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _file: file, mmap, raw_ptr,
+            _file: crate::region_file::MappedFile::kept(file), mmap, raw_ptr,
             n_blocks: n_blocks as u64, n_hashes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -209,8 +231,13 @@ impl SharedBlockedBloomFilter {
         let n_blocks = n_bits.div_ceil(BLOCK_BITS).max(1);
         let total = blocked_bloom_file_size(n_blocks);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(BlockedBloomError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(BlockedBloomError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, n_blocks, n_hashes)
@@ -325,7 +352,11 @@ mod tests {
         assert!(bf2.contains(b"member"), "attach lost a member");
         assert!(matches!(
             SharedBlockedBloomFilter::create(&p, 4096, 7),
-            Err(BlockedBloomError::LayoutMismatch),
+            Err(BlockedBloomError::LayoutMismatch(crate::layout::Mismatch {
+                field: "hash count",
+                found: 4,
+                wanted: 7,
+            })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes

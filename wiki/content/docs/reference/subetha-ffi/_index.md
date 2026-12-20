@@ -123,11 +123,58 @@ OS refused.
   morphs and prewarm, the locale ring with migration between backings,
   and the capacity-adaptive broadcast and pub/sub rings; a second process
   attaches to a capacity or locale ring with `open`.
+- `subetha_channel_`: the front door's channel, the queue Python's
+  `Channel` and PowerShell's `New-SubEthaChannel` make, so a channel any
+  of the three made at a path is one channel to all of them. An item is up
+  to `SUBETHA_CHANNEL_ITEM_MAX` bytes and keeps its length, and a capacity
+  rounds up to a power of two as the other surfaces round it. Its batch
+  forms take a length for each item sent, in an array beside the items,
+  and write one for each item received. Its wakers
+  are the Rust channel's own, at `<path>.cw` and `<path>.pw`, so it has no
+  `read_stats` or `wake_all`; a wait checks for a destroy once per heal
+  tick of the channel's blocking call, a millisecond.
+- `subetha_work_queue_`: the front door's work queue, Python's
+  `WorkQueue` and PowerShell's `New-SubEthaWorkQueue`. The owner pushes
+  and pops the newest item at its own end; a handle from
+  `subetha_work_queue_steal_from` steals the oldest, and its push and pop
+  return `SUBETHA_E_DEQUE_NOT_OWNER`. Creating the queue makes its file
+  afresh, so one process makes it and the rest steal from it.
+- `subetha_adaptive_queue_`: the front door's adaptive queue, which moves
+  between a ring and a work-stealing deque as its traffic says. Its
+  ordering is `SUBETHA_QOS_PER_PRODUCER` or `SUBETHA_QOS_GLOBAL_FIFO`, and
+  `auto_order` is `SUBETHA_AUTO_ORDER_NEVER` or the cross-sender inversions
+  per second past which it may turn global ordering on by itself. A batch
+  send stops at a full queue and reports how many went, and is what tells
+  the queue its traffic comes in batches. In strict mode the queue changes
+  shape when `subetha_adaptive_queue_maybe_change_shape` asks; in managed
+  mode a scanner asks every `SUBETHA_SCAN_INTERVAL_DEFAULT_US`
+  microseconds. Its files go when its handle is destroyed, and
+  `subetha_adaptive_queue_unlink` removes what a process that ended
+  without destroying one left.
+- `subetha_reorder_window_`: the exact-order receiver's window on its own,
+  in this process's memory. Items go in with their stamps and come out
+  smallest stamp first once more than `window` are held; `flush` drains
+  the rest at the end of a stream. The window widens itself when an item
+  turns up further out of order than it covered, and `corrections` in its
+  stats counts each widening.
 - `subetha_stack_`, `subetha_deque_`: the shared Treiber stack and the
   work-stealing deque, at an element size the caller declares in
   `subetha_element_layout` together with the element's alignment and a
   tag naming its type; the region stores the layout and refuses an attach
   that states another one.
+- `subetha_kv_map_`: the front door's map of 64-bit keys to 64-bit
+  values, Python's `KvMap` and PowerShell's `New-SubEthaKvMap`, with the
+  shape picked from the readers and writers named. Creating it obtains
+  the map: an existing one is attached with its keys in place. A key is
+  written over and never taken out.
+- `subetha_handle_table_`: values of up to `SUBETHA_HANDLE_TABLE_VALUE_MAX`
+  (44) bytes reached by a `uint64_t` table handle rather than by a place,
+  the table Python's `HandleTable` and PowerShell's
+  `New-SubEthaHandleTable` make. A handle carries the times its slot has
+  been reused, so one whose value was removed stays dead after the slot is
+  reused: it answers `SUBETHA_E_MAP_KEY_ABSENT`, and a full table
+  `SUBETHA_E_MAP_FULL`. A remove refused for a short buffer leaves the
+  value in the table.
 - `subetha_hashmap_`, `subetha_arena_`: the shared hash map at key and
   value sizes the caller declares, keys hashed and compared as bytes, and
   the string arena, where an intern returns a 64-bit reference packing
@@ -177,62 +224,35 @@ OS refused.
   has taken, and a role. A slot nobody holds reads as empty rather than
   as an error, so a supervisor walks every index to find who has gone
   quiet and what work they left behind.
-- `subetha_owner_lease_`: one process at a time holds a resource, and a
-  holder that dies loses it. A lower process id preempts outright, and a
-  heartbeat that has fallen past the grace window marks a holder gone.
-  Nothing advances the epoch on its own, so whatever calls
-  `subetha_owner_lease_tick_epoch` sets how quickly a stale holder is
-  detected, and a holder keeps its claim by beating faster than that.
-  A payload of up to 48 bytes travels with the lease, readable and
-  writable only by the holder.
 - `subetha_condvar_`: park until another process says something changed.
   The predicate stays with the caller, as it does in C. Read
   `subetha_condvar_generation` first, check your own predicate, and hand
   that generation to `subetha_condvar_wait`; the wait returns at once if
   a notify has already moved past it, which is what stops a notify
   landing between the check and the wait from being lost.
-- `subetha_semaphore_`: a bounded number of permits any number of
-  processes take and give back, for limiting how many of them work on
-  something at once. A permit is a `uint64_t` token, and
-  `subetha_semaphore_release(sem, token)` returns it. The waiting acquire
-  takes a `timeout_ms` and counts itself among the waiters while it
-  waits, so a release from any process advances the wakeup generation.
-  Three files carry the state, and `subetha_semaphore_unlink` removes all
-  three.
-- `subetha_rwlock_`: many readers or one writer across processes, with
-  writer priority. A hold is a `uint64_t` token, and
-  `subetha_rwlock_unlock(lock, token)` gives it back. The waiting
-  acquires take a `timeout_ms` and poll while they wait, since a release
-  here signals nobody, and a waiting writer registers for the length of
-  its wait so readers arriving after it are refused. Destroying the
-  lock's handle releases every caller waiting on it.
+- `subetha_epochs_`, with `subetha_pin_` and `subetha_ticket_`: a counter
+  and the pins held against it, so a scan reads one fixed view of a store
+  while writers keep running. The pins live in the mapping, so a
+  reclaimer in one process sees a scan running in another and does not
+  free what it is reading.
 
-  A hold, a permit, a pin and a ticket are tokens rather than handles.
-  Everything else in the ABI is named by a handle, but these four are
-  taken and given back in a loop, and issuing a handle allocates on the
-  heap and takes two mutexes while closing one runs a process-wide
+  A pin and a ticket are tokens rather than handles. Everything else in
+  the ABI is named by a handle, but these two are taken and given back
+  in a loop, and issuing a handle allocates on the heap and serializes on
+  the handle table's issue claim while closing one runs a process-wide
   barrier. A token costs a compare-exchange each way.
 
   What a token keeps from a handle is the refusal. Each slot carries a
   generation that steps on every release, so a token given back twice is
-  refused, and so is one from a hold that ended whose slot has since been
+  refused, and so is one from a pin that ended whose slot has since been
   taken - which a bare index could not tell apart. An all-zeroes token,
   which is what an uninitialized variable holds, names nothing.
 
   Two consequences a caller has to know. A token belongs to the handle
-  that issued it: two handles on one lock share the lock, but a token
+  that issued it: two handles on one table share the table, but a token
   taken through one is refused by the other. And destroying a handle
-  gives back every hold outstanding on it, because the object holding
-  them goes at the same time - otherwise the lock file would say held
-  with nothing able to release it.
-- `subetha_epochs_`, with `subetha_pin_` and `subetha_ticket_`: a counter
-  and the pins held against it, so a scan reads one fixed view of a store
-  while writers keep running. A pin and a ticket are handles of their
-  own. Destroying a pin releases it; destroying a ticket publishes the
-  write it stamped, which is also what `subetha_ticket_publish` does.
-  Both keep the table alive, so a caller may destroy the table's handle
-  first. The pins live in the mapping, so a reclaimer in one process sees
-  a scan running in another and does not free what it is reading.
+  releases every pin and publishes every ticket outstanding on it,
+  because the object holding them goes at the same time.
 
 The `_many` forms of push and pop carry a run of operations under one
 handle lookup and one panic guard, over an array the caller already has:
@@ -290,14 +310,13 @@ rather than as packed pairs.
   whatever serves the value rather than one each. `claim` gives the
   right to produce it to a single caller and refuses the rest; the
   winner produces it however it likes and calls `publish`; the others
-  `wait`.
+  read it with `subetha_lazy_try_get`, which never blocks and returns
+  `SUBETHA_E_LAZY_NOT_CLAIMED` until the value is published.
 
   A claim stands across the caller's own code, so a claimant can die
-  holding one. The claim carries the process that took it, so `wait`
-  answers `SUBETHA_E_LAZY_CLAIMANT_GONE` once that process is gone
-  rather than waiting out its deadline for a publish that will never
-  come, and `subetha_lazy_reclaim` frees it for the next caller. A claim
-  held by a live process is left alone however slow it is being.
+  holding one. The claim carries the process that took it, and the next
+  `claim` takes over a claim whose process is gone. A claim held by a
+  live process is left alone however slow it is being.
   `publish` takes the claiming process id, so a caller that lost the
   claim cannot overwrite the winner's value.
 
@@ -398,6 +417,35 @@ Tier 5, the probabilistic and specialist structures:
   entry points pack and unpack it, so none can fail on a handle, none
   takes a mode, and `subetha_init` is not required. Reading a value as
   the wrong type answers false and leaves the output untouched.
+- `subetha_tiny_bloom_`, `subetha_fine_bloom_`: the in-process Bloom
+  filters as values the caller holds. A TinyBloom is one `uint64_t`, about
+  eight keys; a FineBloom four words in a `subetha_fine_bloom`, about
+  thirty-two. As with the NaN-boxed values there is no handle and nothing
+  shared, and `subetha_init` is not required. A key is hashed as its
+  bytes, as Python's `TinyBloom` and `FineBloom` hash it.
+- `subetha_link_loss_kind_`, `subetha_link_loss_bursts_`,
+  `subetha_link_timing_`, `subetha_link_round_trip_shape_`,
+  `subetha_link_periodicity_`, `subetha_link_capacity_`,
+  `subetha_link_forecast_`, `subetha_link_path_changes_`: the eight link
+  estimators, each a handle in this process's memory fed measurements a
+  transport already has, as Python's `LossKind`, `LossBursts`, `Timing`,
+  `RoundTripShape`, `Periodicity`, `Capacity`, `Forecast` and
+  `PathChanges` are. Each reads in one call into a reading struct filled
+  under the sensor's claim, so its values come from one moment. A value
+  that needs enough data first carries a `has_` flag and reads 0.0 while
+  the flag is false, where Python answers None. A microsecond measurement
+  that is negative or not finite is refused, and a timing receive time
+  earlier than the previous one is refused as the clock stepping back.
+  Capacity is in bits a second and the forecast in bytes a second.
+- `subetha_hlc_`, `subetha_causal_clock_`: the two clocks as values the
+  caller holds. A hybrid logical clock is the `subetha_hlc` a fence clock
+  answers with, so a fence clock's reading is advanced, merged and
+  compared directly. A causal clock is `SUBETHA_CAUSAL_CLOCK_NODES` (16)
+  counts in a `subetha_causal_clock`, ticked and merged in place, and its
+  comparison answers `SUBETHA_CAUSAL_BEFORE`, `SUBETHA_CAUSAL_EQUAL`,
+  `SUBETHA_CAUSAL_AFTER` or `SUBETHA_CAUSAL_CONCURRENT`. A step from a
+  count already at `UINT64_MAX` answers `SUBETHA_E_INVALID_ARGUMENT` and
+  changes nothing.
 - `subetha_lru_`: an LRU cache at key and value sizes the caller
   declares. `get` leaves recency alone and `get_and_touch` promotes; a
   miss leaves the value buffer exactly as it was.
@@ -434,6 +482,47 @@ from another Windows session needs, and `shm_container_sid`, the SID of the
 AppContainer whose named-object directory a `SUBETHA_SHM_APPCONTAINER`
 object is made in, which a process inside that container reaches with
 `SUBETHA_SHM_SESSION`.
+
+## Observing an object
+
+An object whose Rust type records observations is registered with the
+process's sidecar through its own handle, the sidecar Rust's `SidecarBox`
+and the bindings' `observe()` reach. `subetha_observe` starts the
+registration, `subetha_observation_stats` fills a
+`subetha_instance_stats` field for field as Rust's `InstanceStats` from the
+last scan that drained it, and `subetha_unobserve`, or destroying the
+handle, ends it before the object goes. `subetha_sidecar_scan_now` drains
+every registration in the process and returns once that is done;
+`subetha_sidecar_instance_count`, `subetha_sidecar_max_instances`,
+`subetha_sidecar_set_max_instances` and `subetha_sidecar_node_count` read
+how many objects it observes, read and set how many it takes before
+refusing another, and report its scan threads, one per NUMA node.
+
+`subetha_observe_with_policy` registers under a policy written in C
+instead of the one the object's type makes: `decide` is called on the
+sidecar's scan thread with the object's statistics and its current tag,
+one call at a time, and answers `SUBETHA_POLICY_STAY`, or
+`SUBETHA_POLICY_MOVE` with the new tag in `out_tag`; any other answer is
+counted, as `subetha_observation_policy_errors` reads, and leaves the tag
+alone. `subetha_unobserve` and destroying the handle return only once no
+scan is inside `decide`, and an optional `release` is called once with the
+context after the last `decide`. `subetha_adaptive_` is an object of the
+caller's own for such a policy, Python's `Adaptive`: a tag the caller's
+code reads to choose how it works, and a ring it records operations into.
+
+These families record observations: `subetha_hashmap_`, `subetha_bloom_`,
+`subetha_blocked_bloom_`, `subetha_bit_vec_`, `subetha_broadcast_`,
+`subetha_epoch_barrier_`, `subetha_heartbeat_`, `subetha_hll_`,
+`subetha_cms_`, `subetha_histogram_`, `subetha_rate_limiter_`,
+`subetha_topology_`, `subetha_arena_`, `subetha_leader_`,
+`subetha_fence_clock_`, the three `subetha_atomic_` types, `subetha_reservoir_`, `subetha_versioned_chain_`,
+`subetha_handle_table_`, `subetha_adaptive_`, `subetha_vyukov_` and
+`subetha_ring_`. An adaptive ring records one
+observation for each pop whose stamp undercuts the same consumer's previous
+pop, so only a stamped ring has any, and an ordered receiver's pops land
+there: a receiver is observed through its ring's handle. Any other handle
+answers `SUBETHA_E_NOT_SUPPORTED`, and a registration takes the policy the
+object's Rust type makes.
 
 ## Installing for C consumers
 

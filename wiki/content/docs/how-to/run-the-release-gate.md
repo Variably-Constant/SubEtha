@@ -28,13 +28,18 @@ The crates that declare features are `subetha`, `subetha-cxc`,
 feature of `subetha-ffi-tests` runs the C suite against a library that
 carries every transport.
 
+The Guide's examples run in these passes: the workspace's
+`cargo test` runs every Rust and C program the Guide shows through
+`subetha-wiki-tests`, and the Python package's suite runs its Python
+programs.
+
 ## The PowerShell module
 
 The task builds and tests `subetha-pwrs` as a crate in the workspace
 pass. Its Pester suites, which exercise the built module, run from its
-own build tool, so a release also runs them. With cargo-pwrs 0.3.2,
+own build tool, so a release also runs them. With cargo-pwrs 1.2.0,
 the version `subetha-pwrs` pins its framework at, installed
-(`cargo install cargo-pwrs --version 0.3.2 --locked`):
+(`cargo install cargo-pwrs --version 1.2.0 --locked`):
 
 ```sh
 cd crates/subetha-pwrs
@@ -42,7 +47,8 @@ cargo pwrs test --release
 ```
 
 That runs the crate's tests, builds the module, and runs every suite in
-`tests/` in PowerShell 7 and, on Windows, in Windows PowerShell 5.1.
+`tests/` in PowerShell 7 and, on Windows, in Windows PowerShell 5.1,
+the one running the Guide's PowerShell programs among them.
 
 ## What it leaves off
 

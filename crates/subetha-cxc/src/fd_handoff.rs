@@ -332,7 +332,11 @@ mod tests_unix {
         assert_eq!(&buf2, b"shared-via-scm-rights!");
 
         unsafe { libc::close(dup) };
-        std::fs::remove_file(&path).ok();
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("could not clear {}: {e}", path.display()),
+        }
     }
 
     /// `recv_fd` on a stream that carried no ancillary data is an error,

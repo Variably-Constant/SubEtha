@@ -32,12 +32,37 @@ use std::sync::Arc;
 use crate::shared_cell::{SharedCell, SharedCellError, PAYLOAD_BYTES as CELL_PAYLOAD};
 use crate::shared_ring::{RingError, SharedRing, PAYLOAD_BYTES as RING_PAYLOAD};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum EventLogError {
     Cell(SharedCellError),
     Ring(RingError),
     EventTooLarge,
     StateTooLarge,
+}
+
+impl std::fmt::Display for EventLogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cell(e) => write!(f, "state cell: {e}"),
+            Self::Ring(e) => write!(f, "event ring: {e}"),
+            Self::EventTooLarge => {
+                write!(f, "the event type is larger than a ring slot's payload")
+            }
+            Self::StateTooLarge => {
+                write!(f, "the state type is larger than the state cell's payload")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EventLogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cell(e) => Some(e),
+            Self::Ring(e) => Some(e),
+            Self::EventTooLarge | Self::StateTooLarge => None,
+        }
+    }
 }
 
 impl From<SharedCellError> for EventLogError {
@@ -188,7 +213,8 @@ impl<Event: Copy + 'static, State: Copy + 'static> EventStateLog<Event, State> {
         count
     }
 
-    /// Read the current materialized state. O(1) - one SeqLock cell read.
+    /// Read the current materialized state: one read of the state cell,
+    /// which never waits on a writer.
     pub fn read_current(&self) -> State {
         let s = self.state.get();
         self.ring_sidecar

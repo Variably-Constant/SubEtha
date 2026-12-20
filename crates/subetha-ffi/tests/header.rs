@@ -139,12 +139,8 @@ fn tier_rows(document: &str) -> Vec<(u32, String)> {
 
 /// `subetha_abi_version`'s minor is the highest shipped tier plus one,
 /// so a consumer reads it to learn which families it is linked against.
-///
-/// The version fell four tiers behind before this test existed: it was
-/// set at tier 0 and never moved while tiers 1, 2 and 3 shipped, so the
-/// query answered the same number for a library with the ring alone and
-/// one with every family. Nothing else in the suite notices that, because
-/// nothing else reads the two together.
+/// This is the one test that reads the version and the tiers document
+/// together.
 #[test]
 fn abi_version_matches_the_tiers_document() {
     let path = crate_dir().join("..").join("..").join("C_ABI_TIERS.md");

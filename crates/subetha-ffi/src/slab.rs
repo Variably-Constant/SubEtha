@@ -1,6 +1,7 @@
 //! The shared slab through the C ABI: a fixed-capacity array of records
-//! in a file, each slot its own SeqLock cell, addressed by an index the
-//! caller chooses, at a record layout the caller declares in
+//! in a file, each slot a pair of buffers with a head naming the current
+//! one, addressed by an index the caller chooses, at a record layout the
+//! caller declares in
 //! `subetha_element_layout`, stored in the region and checked at every
 //! attach. There is no length, allocator or free list: a slot nothing has
 //! written reads as zeros, and a released index never addresses another
@@ -123,7 +124,7 @@ fn place(slab: Result<RawSlab, SlabError>, mode: u32, out: *mut subetha_handle) 
 /// Obtain the slab at `path` for `capacity` records of `layout`: an empty
 /// one is initialized when the file does not exist, an existing one is
 /// attached with its records in place. A file built with another capacity
-/// or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// or layout is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -146,7 +147,7 @@ pub unsafe extern "C" fn subetha_slab_create(
 }
 
 /// Attach to the slab another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -218,8 +219,10 @@ pub unsafe extern "C" fn subetha_slab_reset(
 
 /// Copy the record at `index` into `out`, at least `element_size` bytes,
 /// its length into `out_len`; a slot nothing has written reads as zeros.
-/// The copy is taken under the slot's SeqLock, so it is never torn.
-/// `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the capacity.
+/// The copy is checked against the slot's head and retried only when a
+/// write landed during it, so it is never torn and never waits on a
+/// writer. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the
+/// capacity.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -245,10 +248,10 @@ pub unsafe extern "C" fn subetha_slab_get(handle: subetha_handle, index: u64, ou
     })
 }
 
-/// Write `data`, exactly `element_size` bytes, at `index` under the slot's
-/// SeqLock. One writer per slot: two writers on the same slot race, and
-/// serializing them is the caller's contract. `SUBETHA_E_OUT_OF_BOUNDS`
-/// when `index` is at or past the capacity.
+/// Write `data`, exactly `element_size` bytes, at `index`: into the slot's
+/// idle buffer, made current with one compare-and-swap of its head.
+/// Writers of one slot take its claim in turn and each lands whole.
+/// `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the capacity.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes.
@@ -276,8 +279,8 @@ pub unsafe extern "C" fn subetha_slab_set(handle: subetha_handle, index: u64, da
     })
 }
 
-/// The version word of slot `index` into `out`: twice the writes the slot
-/// has taken, odd while a writer holds it.
+/// The version of slot `index` into `out`: twice the writes the slot has
+/// taken, odd while a writer holds it.
 ///
 /// # Safety
 /// `out` is a valid pointer.
@@ -381,7 +384,7 @@ mod tests {
         assert_eq!(stats.element_size, 100);
         assert_eq!(stats.alignment, 8);
         assert_eq!(stats.tag, 3);
-        assert_eq!(stats.slot_stride, 128);
+        assert_eq!(stats.slot_stride, 256);
         assert!(stats.writable);
         object.slab.set(7, &[9u8; 100]).unwrap();
         assert_eq!(object.slab.slot_version(7).unwrap(), 2);

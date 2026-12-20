@@ -38,8 +38,8 @@ that retains all historical versions for time-travel reads.
 - **`VersionedPointer::replace` panics on non-monotonic version.**
   MVCC requires strictly increasing versions; calling
   `replace(new_target, v)` where `v <= self.version` panics with
-  a "monotonic" message. Use `try_replace` patterns externally
-  if non-monotonic transitions need recovery.
+  a "monotonic" message. Compare against `version()` first if
+  non-monotonic transitions need recovery.
 - **`VersionedChain::push` panics on non-monotonic version.**
   Same contract as `replace` but for the chain head.
 - **Wall-clock dependency in `HybridLogicalClock::now()`.** Uses
@@ -162,8 +162,8 @@ flowchart TD
 
 | Workload | Pick | Why |
 |---|---|---|
-| Single-process MVCC, current-only reads | `VersionedPointer<T>` | Smallest, zero overhead vs raw u64 |
-| Single-process MVCC + time-travel reads | `VersionedChain<T>` | Persists historical lineage; Arc-clone forks |
+| Single-process MVCC, current-only reads | `VersionedPointer<T>` | Smallest; a visibility check costs 1.30x a raw `u64` compare |
+| Single-process MVCC + time-travel reads | `VersionedChain<T>` | Persists historical lineage; `fork()` shares it |
 | Distributed system, ordered events with potential tick collisions | `HlcVersionedPointer<T>` | Logical counter resolves same-microsecond ties |
 | Distributed system, must detect concurrent updates | `VectorClockPointer<T, N>` | `causal_cmp` returns `None` on concurrent |
 
@@ -204,8 +204,8 @@ compile time.
 `(physical_a, logical_a)` vs `(physical_b, logical_b)`,
 `a <= b` holds when `physical_a < physical_b`, or when both
 physical values are equal and `logical_a <= logical_b`. When
-physical timestamps differ, only the physical compare runs
-(~1 ns). When they collide, the logical counter
+physical timestamps differ, only the physical compare runs.
+When they collide, the logical counter
 disambiguates. The architectural value: high-frequency event
 streams produce many events per microsecond tick; the logical
 counter prevents tied physical timestamps from being
@@ -217,19 +217,28 @@ collapsed into a single point.
 flowchart TD
     A([advance new_physical]) --> B{new_physical &gt;<br/>self.physical?}
     B -->|yes| C[Self physical = new_physical<br/>logical = 0]
-    B -->|no| D[Self physical = self.physical<br/>logical = self.logical + 1]
+    B -->|no| E{self.logical ==<br/>u64::MAX?}
+    E -->|no| D[Self physical = self.physical<br/>logical = self.logical + 1]
+    E -->|yes| F[panic<br/>checked_advance returns None]
 
     classDef startend fill:#0e7490,stroke:#0e7490,color:#ffffff
     classDef decision fill:#fbbf24,stroke:#92400e,color:#1f2937
     classDef action fill:#1e40af,stroke:#1e3a8a,color:#ffffff
+    classDef refusal fill:#b91c1c,stroke:#7f1d1d,color:#ffffff
     class A startend
-    class B decision
+    class B,E decision
     class C,D action
+    class F refusal
 ```
 
-`merge(received, local_physical)` takes the max physical and
-bumps logical when physical ties; this is the canonical HLC
-receiver-side update used by CockroachDB and YugabyteDB.
+`merge(received, local_physical)` takes the max of the three
+physical values and steps the logical counter of the clock holding
+that max, the larger of the two when both do; a `local_physical`
+ahead of both restarts logical at 0. This is the canonical HLC
+receiver-side update used by CockroachDB and YugabyteDB. No reading
+orders after a logical counter at `u64::MAX`, so a step from there
+panics in `advance` and `merge`, in every build, and
+`checked_advance` and `checked_merge` return `None`.
 
 ## Vector clocks and concurrent detection
 
@@ -269,7 +278,7 @@ flowchart LR
 a node with `version <= snapshot_version`. O(depth-from-head)
 linear walk. The architectural value is not speed (BTreeMap
 beats this by ~22-50x at depths 50-100; see bench) but **persistent historical
-lineage**: cloning an `Arc<VersionNode>` retains the entire
+lineage**: `fork()` clones one `Arc` and retains the entire
 chain at that point, allowing snapshot forks that BTreeMap
 cannot express without a full copy.
 
@@ -281,7 +290,7 @@ cannot express without a full copy.
 | Method | Signature | Notes |
 |---|---|---|
 | `new(target, version)` | `const fn(Arc<T>, u64) -> Self` | Constructor |
-| `version()` | `const fn(&self) -> u64` | Borrow the version |
+| `version()` | `const fn(&self) -> u64` | The version |
 | `target()` | `fn(&self) -> &Arc<T>` | Borrow the target |
 | `visible_at(snap)` | `const fn(&self, u64) -> bool` | `version <= snap` |
 | `read_at(snap)` | `fn(&self, u64) -> Option<&T>` | Target when visible |
@@ -296,8 +305,10 @@ cannot express without a full copy.
 |---|---|---|
 | `new(physical, logical)` | `const fn(u64, u64) -> Self` | Manual constructor |
 | `now()` | `fn() -> Self` | Wall-clock physical, logical=0 |
-| `advance(new_physical)` | `fn(&self, u64) -> Self` | Increment logical or jump physical |
-| `merge(received, local_physical)` | `fn(&self, &Self, u64) -> Self` | Receiver-side HLC update |
+| `advance(new_physical)` | `fn(&self, u64) -> Self` | Increment logical or jump physical; panics when logical is at `u64::MAX` and physical does not move |
+| `checked_advance(new_physical)` | `fn(&self, u64) -> Option<Self>` | `advance`, or `None` where it panics |
+| `merge(received, local_physical)` | `fn(&self, &Self, u64) -> Self` | Receiver-side HLC update; panics when the logical counter it steps is at `u64::MAX` |
+| `checked_merge(received, local_physical)` | `fn(&self, &Self, u64) -> Option<Self>` | `merge`, or `None` where it panics |
 | `Ord` / `PartialOrd` | manual impl | Lexicographic compare (physical, then logical) |
 
 </details>
@@ -308,7 +319,7 @@ cannot express without a full copy.
 | Method | Signature | Notes |
 |---|---|---|
 | `new(target, clock)` | `const fn(Arc<T>, HybridLogicalClock) -> Self` | Constructor |
-| `clock()` | `const fn(&self) -> HybridLogicalClock` | Borrow the clock |
+| `clock()` | `const fn(&self) -> HybridLogicalClock` | Copy the clock |
 | `target()` | `fn(&self) -> &Arc<T>` | Borrow the target |
 | `visible_at(snap)` | `fn(&self, HybridLogicalClock) -> bool` | Lexicographic compare |
 | `read_at(snap)` | `fn(&self, HybridLogicalClock) -> Option<&T>` | Target when visible |
@@ -321,7 +332,8 @@ cannot express without a full copy.
 | Method | Signature | Notes |
 |---|---|---|
 | `zero()` | `const fn() -> Self` | All-zero clock |
-| `increment(node_idx)` | `fn(&mut self, usize)` | Bump one node's counter |
+| `increment(node_idx)` | `fn(&mut self, usize)` | Bump one node's counter; panics when it is at `u64::MAX` |
+| `checked_increment(node_idx)` | `fn(&self, usize) -> Option<Self>` | The clock with one node bumped, or `None` when that counter is at `u64::MAX` |
 | `causal_cmp(other)` | `fn(&self, &Self) -> Option<Ordering>` | `None` = concurrent |
 | `merge(other)` | `fn(&self, &Self) -> Self` | Pointwise max |
 
@@ -345,6 +357,7 @@ cannot express without a full copy.
 | Method | Signature | Notes |
 |---|---|---|
 | `new()` / `default()` | constructors | Empty chain |
+| `fork()` | `fn(&self) -> Self` | A second chain sharing this one's history, one `Arc` clone |
 | `push(value, new_version)` | `fn(&self, T, u64)` | Panics if non-monotonic |
 | `read_at(snap)` | `fn(&self, u64) -> Option<T>` | O(depth) walk; clones value |
 | `current()` | `fn(&self) -> Option<(u64, T)>` | Latest pair |
@@ -413,10 +426,9 @@ workloads scan 1024 entries unless noted.
 | `versioned.visibility_scan/versioned_pointer` | 592 ns | 0.58 ns | 1.30x slower |
 
 On this host the visibility check through `VersionedPointer` costs
-about 0.13 ns more per entry than the raw `u64` compare. The
-architectural value is type-level safety (callers cannot
-accidentally compare versions from different MVCC instances) and
-lifetime management.
+about 0.13 ns more per entry than the raw `u64` compare. What that
+buys is the version and the target's `Arc` travelling together, with
+`replace` refusing a version that does not grow.
 
 ### Chain time-travel: BTreeMap wins below the head, chain wins at the head and on lineage
 
@@ -433,35 +445,34 @@ each hop is about 3.6 ns. `BTreeMap::range(..=snap).next_back()` is
 an O(log n) range-tree descent.
 
 **The architectural value of VersionedChain isn't read cost** -
-it is **persistent lineage retention**. Cloning the chain at
-any point keeps the entire history alive through the Arc graph,
-which a BTreeMap cannot do without a full copy. Workloads
+it is **persistent lineage retention**. `fork()` at any point
+keeps the entire history alive through the Arc graph, which a
+BTreeMap cannot do without a full copy. Workloads
 that fork snapshots, take consistent backups across versions,
 or implement CoW history (Git tree-style) use the chain; pure
 "latest visible at snapshot" workloads use BTreeMap.
 
 ### HLC tie-breaking: cascade resolves same-tick events correctly
 
-1024 events spread across 16 physical ticks (~64 events per
+1024 events spread across 16 physical ticks (64 events per
 tick). Snapshot HLC(8, 32) lands mid-tick.
 
 | Workload | Time | Per-entry | Visible count |
 |---|---:|---:|---:|
-| `hlc.tie_breaking_scan/native_tuple_compare` | 651 ns | 0.64 ns | correct (~544) |
-| `hlc.tie_breaking_scan/hlc_pointer` | 563 ns | 0.55 ns | correct (~544) |
-| `hlc.tie_breaking_scan/single_u64_lossy` | 405 ns | 0.40 ns | **wrong** (576 - overcounts by 32) |
+| `hlc.tie_breaking_scan/native_tuple_compare` | 651 ns | 0.64 ns | correct (545) |
+| `hlc.tie_breaking_scan/hlc_pointer` | 563 ns | 0.55 ns | correct (545) |
+| `hlc.tie_breaking_scan/single_u64_lossy` | 405 ns | 0.40 ns | **wrong** (576 - overcounts by 31) |
 
-`hlc_pointer` is **1.16x faster than the tuple baseline** (same
-data, different layout - HLC's compile-time-known field layout
-gives the compiler more inlining opportunity).
+`hlc_pointer` ran **1.16x faster than the tuple baseline** over the
+same data; the bench does not isolate why.
 
 The `single_u64_lossy` row is the **correctness diagnostic**:
-it uses only the physical timestamps and misclassifies all 32
-events at the snapshot's tick as "visible." Speed is 1.39x
+it uses only the physical timestamps and misclassifies the 31
+events past the snapshot in its tick as "visible." Speed is 1.39x
 faster than HLC but the answer is wrong. The architectural
 value of HLC is the logical counter that breaks tied physical
-timestamps; collapsing to a single u64 saves ~28% cost and loses
-30+ events per query at tied ticks.
+timestamps; collapsing to a single u64 saves ~28% cost and miscounts
+31 events on this query.
 
 ### Vector clock causal classification: pays cost to detect concurrent
 
@@ -534,8 +545,8 @@ explicitly, not hidden behind a lossy total order.
 
 A version-controlled document store retains all historical
 versions via `VersionedChain<DocSnapshot>`. Forking a branch
-clones the chain's head Arc; both branches share history up
-to the fork point, then diverge via per-branch chain pushes.
+is `chain.fork()`; both branches share history up to the fork
+point, then diverge via per-branch chain pushes.
 The Arc graph keeps shared history alive; only the diverged
 suffixes consume new memory.
 
@@ -547,9 +558,9 @@ suffixes consume new memory.
    data structure is heap-allocated and not portable across
    processes.
 
-2. **`replace` panics on non-monotonic version.** The bench-
-   verified test `versioned_pointer_replace_rejects_non_monotonic`
-   confirms the panic message includes both versions.
+2. **`replace` panics on non-monotonic version.** The test
+   `versioned_pointer_replace_rejects_non_monotonic` confirms the
+   panic; its message names both versions.
 
 3. **`VersionedChain::push` panics on non-monotonic version.**
    Same contract as `replace`; verified by
@@ -575,7 +586,8 @@ suffixes consume new memory.
 7. **`VersionedChain` is unbounded.** No compaction or GC;
    every push is retained until the chain is dropped. Memory
    grows linearly with version count. Read cost at depth D is
-   ~3.6 ns * D (linear walk).
+   ~3.6 ns * D (linear walk). Dropping a chain frees its nodes in
+   a loop, on a fixed stack at any length.
 
 8. **`VersionedChain::read_at` is O(depth-from-head).** BTreeMap
    beats it by ~22-50x on read perf at depth 50-100. Choose
@@ -661,7 +673,7 @@ high update rate, either:
 
 The bench shows BTreeMap is ~22-50x faster than VersionedChain
 for time-travel reads below the head. If your workload doesn't need
-**persistent lineage** (the ability to fork an entire chain
+**persistent lineage** (the ability to `fork()` an entire chain
 by cloning one Arc), use BTreeMap instead.
 
 The chain's architectural value is exactly the persistent

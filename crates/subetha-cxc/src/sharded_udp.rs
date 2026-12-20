@@ -157,7 +157,9 @@ pub struct ShardedReceiver {
 impl ShardedReceiver {
     /// Bind `shards` receivers; shard `s` binds `bind_ip:(base_port + s)`
     /// and delivers its slice of `total_items`. `loss` (>0) injects
-    /// per-shard diagnostic loss with a per-shard seed.
+    /// per-shard diagnostic loss with a per-shard seed. Every shard's port
+    /// is bound before any shard's thread starts, so a port that refuses
+    /// leaves nothing bound or running.
     pub fn bind(
         bind_ip: IpAddr,
         base_port: u16,
@@ -167,20 +169,21 @@ impl ShardedReceiver {
         seed: u64,
     ) -> io::Result<Self> {
         let shards = shards.max(1);
+        let mut receivers = Vec::with_capacity(shards);
+        for s in 0..shards {
+            let addr = SocketAddr::new(bind_ip, base_port + s as u16);
+            let receiver = ReliableUdpReceiver::bind(addr)?;
+            receivers.push(if loss > 0 { receiver.with_debug_loss(loss, seed.wrapping_add(s as u64 + 1)) } else { receiver });
+        }
         let mut rxs = Vec::with_capacity(shards);
         let mut handles = Vec::with_capacity(shards);
-        for s in 0..shards {
+        for (s, mut receiver) in receivers.into_iter().enumerate() {
             let (tx, rx) = sync_channel::<Vec<u8>>(HANDOFF_CAP);
             // Item `i` rides shard `i % shards`, so shard `s` receives
             // `floor(total/shards)` plus one if `s` is below the
             // remainder.
             let expected =
                 total_items / shards as u64 + u64::from((s as u64) < total_items % shards as u64);
-            let addr = SocketAddr::new(bind_ip, base_port + s as u16);
-            let mut receiver = ReliableUdpReceiver::bind(addr)?;
-            if loss > 0 {
-                receiver = receiver.with_debug_loss(loss, seed.wrapping_add(s as u64 + 1));
-            }
             let handle = thread::spawn(move || {
                 let started = Instant::now();
                 let mut delivered = 0u64;
@@ -259,15 +262,28 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    /// A receiver over `shards` consecutive loopback ports no other socket
+    /// holds, and its base port: the first base from 21000 up, in steps of
+    /// 64, whose ports all bind. FreeBSD hands out ports from 10000 up to
+    /// any socket bound to port 0, so a fixed base can be taken.
+    fn bind_free_receiver(shards: usize, total: u64) -> (ShardedReceiver, u16) {
+        for i in 0..512u16 {
+            let base = 21000 + i * 64;
+            match ShardedReceiver::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), base, shards, total, 0, 1) {
+                Ok(recv) => return (recv, base),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                Err(e) => panic!("bind receiver at {base}: {e}"),
+            }
+        }
+        panic!("no base from 21000 up has {shards} free consecutive ports");
+    }
+
     /// End-to-end loopback across 4 shards: striped out, reassembled in
     /// global order, exact count + order + sum.
     #[test]
     fn sharded_loopback_in_order_exact() {
         let (shards, total) = (4usize, 4000u64);
-        let base = 21000u16;
-        let mut recv =
-            ShardedReceiver::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), base, shards, total, 0, 1)
-                .expect("bind receiver");
+        let (mut recv, base) = bind_free_receiver(shards, total);
         let rx = std::thread::spawn(move || -> Vec<u64> {
             let mut got = Vec::with_capacity(total as usize);
             for _ in 0..total {

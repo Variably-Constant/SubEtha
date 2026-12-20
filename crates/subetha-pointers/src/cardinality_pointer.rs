@@ -6,7 +6,7 @@
 //! address (mask: `0x00FF_FFFF_FFFF_FFFF`). 56 bits address 64 PiB
 //! of virtual memory which is well above any current process.
 //!
-//! # The architectural win
+//! # What it saves
 //!
 //! Database query planners, ECS world walkers, and graph databases
 //! all want a quick estimate of "how big is the thing this points
@@ -111,7 +111,8 @@ impl<T> CardinalityPointer<T> {
     /// caller asserts that `(target as u64) & !ADDR_MASK == 0`.
     /// On x86-64 this holds for any user-space pointer, with 4- or
     /// 5-level paging; with hardware MTE/TBI tags in the high byte it
-    /// does not hold and using this constructor is undefined behavior.
+    /// does not hold, and [`Self::as_raw`] gives back the address without
+    /// its tag, which is undefined behavior to dereference.
     pub unsafe fn from_raw_unchecked(target: *const T, cardinality_hint: u64) -> Self {
         let addr = target as u64;
         let log2_card = if cardinality_hint == 0 {
@@ -299,13 +300,12 @@ mod tests {
 
     #[test]
     fn from_raw_unchecked_skips_envelope_check() {
-        // Bypasses the runtime assert. Caller asserts (via the unsafe
-        // contract) that the address envelope is actually valid; the
-        // test demonstrates the absence of the panic for a case where
-        // the high byte happens to be zero.
-        let ok: *const u64 = 0x0000_DEAD_BEEF_CAFE_u64 as *const u64;
-        let p = unsafe { CardinalityPointer::<u64>::from_raw_unchecked(ok, 100) };
-        assert_eq!(p.as_raw(), ok);
+        // A set high byte neither panics nor reaches the cardinality byte:
+        // it is masked off.
+        let tagged = 0x2A00_DEAD_BEEF_CAFE_u64 as *const u64;
+        let p = unsafe { CardinalityPointer::<u64>::from_raw_unchecked(tagged, 100) };
+        assert_eq!(p.as_raw() as u64, 0x0000_DEAD_BEEF_CAFE);
+        assert_eq!(p.log2_cardinality(), 7);
     }
 
     #[test]

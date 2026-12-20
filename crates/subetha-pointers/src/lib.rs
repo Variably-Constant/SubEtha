@@ -13,16 +13,16 @@
 //!   [`versioned_pointer::HlcVersionedPointer<T>`] for version metadata
 //! - [`cardinality_pointer::CardinalityPointer<T>`] for log2 cardinality
 //! - [`adaptive_cheri_pointer::ReadableCapability<T>`] /
-//!   [`adaptive_cheri_pointer::WritableCapability<T>`] for bounds-checked
-//!   pointers on capability-aware silicon (CHERI / ARM Morello)
-//! - [`adaptive_rasp_batch::RaspBatch<T>`] for SIMD-batched
-//!   bounds + permission checks on x86 (the x86 sibling to CHERI;
-//!   SoA layout + AVX2 / AVX-512F dispatch)
+//!   [`adaptive_cheri_pointer::WritableCapability<T>`] for CHERI-style
+//!   bounds and permissions, checked in software on every target
+//! - [`adaptive_rasp_batch::RaspBatch<T>`] for bounds + permission checks
+//!   over a batch of pointers (SoA layout; AVX-512F or AVX2 where the CPU
+//!   has them, scalar elsewhere)
 //!
 //! ## Stable-Rust portable
 //!
-//! No nightly features. The pointer types are pure-Rust structs
-//! over `*const T` / `*mut T` with content metadata.
+//! No nightly features. The pointer types are pure-Rust structs over
+//! raw pointers, `Arc<T>`s or packed `u64`s, with content metadata.
 
 pub mod adaptive_cheri_pointer;
 pub mod adaptive_rasp_batch;
@@ -33,3 +33,8 @@ pub mod kstep_pointer;
 pub mod self_desc_pointer;
 pub mod umbra_pointer;
 pub mod versioned_pointer;
+
+/// The README, whose Rust examples `cargo test --doc` compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

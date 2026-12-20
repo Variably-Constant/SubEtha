@@ -85,10 +85,9 @@ fn code_for(e: RawTileError) -> i32 {
             "version 0 means no value, so it cannot be published",
         ),
         RawTileError::Full => fail(SUBETHA_E_MAP_FULL, "every lane is taken"),
-        RawTileError::Tile(TileError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "that file is not a tile, or was built with a different payload size",
-        ),
+        RawTileError::Tile(e @ TileError::LayoutMismatch(_)) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
+        }
         RawTileError::Tile(TileError::IoError(k)) => {
             fail(SUBETHA_E_RING_IO, format!("the tile could not be reached: {k:?}"))
         }

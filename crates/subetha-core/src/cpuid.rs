@@ -4,7 +4,7 @@
 //! vendor and signature, the two user-mode monitor-wait families, RDTSCP
 //! and the invariant TSC, the cache and monitor line sizes, the
 //! hypervisor, and whether the processor has cores of more than one kind.
-//! [`has_waitpkg`] and [`has_movdir64b`] answer from the same snapshot.
+//! [`has_waitpkg`] and [`has_movdir64b`] read the same snapshot.
 //!
 //! An instruction's availability is its feature bit and nothing else.
 //! Family and model are for reports: firmware can withdraw `MONITORX`
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn has_waitpkg_and_has_movdir64b_answer_from_the_snapshot() {
+    fn has_waitpkg_and_has_movdir64b_read_the_snapshot() {
         assert_eq!(has_waitpkg(), cpuid().waitpkg);
         assert_eq!(has_movdir64b(), cpuid().movdir64b);
     }

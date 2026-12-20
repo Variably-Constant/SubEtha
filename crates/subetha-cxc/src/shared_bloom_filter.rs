@@ -53,19 +53,42 @@ const _: () = {
     assert!(std::mem::size_of::<BloomHeader>() == 64);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BloomError {
     BitVec(BitVecError),
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     InvalidConfig,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the header file;
+    /// the error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for BloomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BitVec(e) => write!(f, "bit vector: {e}"),
+            Self::LayoutMismatch(m) => write!(f, "a filter of another shape: {m}"),
+            Self::InvalidConfig => write!(f, "the filter needs at least one bit and one hash"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BloomError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BitVec(e) => Some(e),
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::InvalidConfig => None,
+        }
+    }
 }
 
 impl From<BitVecError> for BloomError {
     fn from(e: BitVecError) -> Self { Self::BitVec(e) }
 }
 impl From<std::io::Error> for BloomError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 fn header_path(base: &Path) -> PathBuf {
@@ -82,7 +105,7 @@ fn bits_path(base: &Path) -> PathBuf {
 }
 
 pub struct SharedBloomFilter {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     _mmap: MmapMut,
     bits: SharedBitVec,
     n_bits: u64,
@@ -157,7 +180,8 @@ impl SharedBloomFilter {
             &header_path(base),
             std::mem::size_of::<BloomHeader>(),
             |ptr| unsafe { Self::init_region(ptr, n_bits, n_hashes) },
-            |ptr| unsafe { (*(ptr as *const BloomHeader)).magic == BLOOM_MAGIC },
+            |ptr| unsafe { (*(ptr as *const BloomHeader)).magic },
+            BLOOM_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, BloomError::LayoutMismatch))?;
         Self::check_header(&mmap, n_bits, n_hashes)?;
@@ -199,16 +223,16 @@ impl SharedBloomFilter {
         }
     }
 
-    /// Refuse a header built with a different config.
+    /// Refuse a header built with a different config, naming the first
+    /// field that differs.
     fn check_header(mmap: &MmapMut, n_bits: usize, n_hashes: u32) -> Result<(), BloomError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const BloomHeader) };
-        if hdr.magic != BLOOM_MAGIC
-            || hdr.n_bits != n_bits as u64
-            || hdr.n_hashes != n_hashes
-        {
-            return Err(BloomError::LayoutMismatch);
-        }
-        Ok(())
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, BLOOM_MAGIC),
+            ("bit count", hdr.n_bits, n_bits as u64),
+            ("hash count", u64::from(hdr.n_hashes), u64::from(n_hashes)),
+        ])
+        .map_err(BloomError::LayoutMismatch)
     }
 
     fn assemble(
@@ -219,7 +243,7 @@ impl SharedBloomFilter {
         n_hashes: u32,
     ) -> Self {
         Self {
-            _file: file, _mmap: mmap, bits,
+            _file: crate::region_file::MappedFile::kept(file), _mmap: mmap, bits,
             n_bits: n_bits as u64, n_hashes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -232,8 +256,13 @@ impl SharedBloomFilter {
         let base = base_path.as_ref();
         let hpath = header_path(base);
         let file = crate::region_file::open_existing(&hpath)?;
-        if file.metadata()?.len() < std::mem::size_of::<BloomHeader>() as u64 {
-            return Err(BloomError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < std::mem::size_of::<BloomHeader>() as u64 {
+            return Err(BloomError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                std::mem::size_of::<BloomHeader>() as u64,
+            )));
         }
         let mmap = unsafe {
             MmapOptions::new().len(std::mem::size_of::<BloomHeader>()).map_mut(&file)?
@@ -357,7 +386,11 @@ mod tests {
         assert!(b2.contains(b"member").unwrap(), "attach lost a member");
         assert!(matches!(
             SharedBloomFilter::create(&base, 512, 3),
-            Err(BloomError::LayoutMismatch),
+            Err(BloomError::LayoutMismatch(crate::layout::Mismatch {
+                field: "bit count",
+                found: 1024,
+                wanted: 512,
+            })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -400,14 +433,14 @@ mod tests {
     #[test]
     fn invalid_config_rejected() {
         let base = tmp_base("invalid");
-        assert_eq!(
+        assert!(matches!(
             SharedBloomFilter::create(&base, 0, 3).err(),
             Some(BloomError::InvalidConfig)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             SharedBloomFilter::create(&base, 1024, 0).err(),
             Some(BloomError::InvalidConfig)
-        );
+        ));
         cleanup(&base);
     }
 
@@ -462,11 +495,19 @@ mod tests {
         let _w = SharedBloomFilter::create(&base, 1024, 3).unwrap();
         assert!(matches!(
             SharedBloomFilter::open(&base, 2048, 3),
-            Err(BloomError::LayoutMismatch)
+            Err(BloomError::LayoutMismatch(crate::layout::Mismatch {
+                field: "bit count",
+                found: 1024,
+                wanted: 2048,
+            }))
         ));
         assert!(matches!(
             SharedBloomFilter::open(&base, 1024, 5),
-            Err(BloomError::LayoutMismatch)
+            Err(BloomError::LayoutMismatch(crate::layout::Mismatch {
+                field: "hash count",
+                found: 3,
+                wanted: 5,
+            }))
         ));
         cleanup(&base);
     }

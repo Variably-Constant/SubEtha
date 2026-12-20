@@ -78,8 +78,11 @@ def test_a_managed_capacity_ring_grows_once_it_fills(scratch):
     ring.register_consumer()
     sent = ring.send_many(producer, [b"x"] * 64)
     assert sent >= 55, "the ring is filled past the 85 percent it grows at"
-    assert eventually(lambda: ring.capacity > 64), "the sidecar never grew a full ring"
-    assert ring.sidecar_morphs >= 1
+    # The sidecar counts a morph after the ring has grown, so the count is
+    # waited for along with the capacity.
+    assert eventually(lambda: ring.capacity > 64 and ring.sidecar_morphs >= 1), (
+        "the sidecar never grew a full ring"
+    )
     assert eventually(lambda: ring.sidecar_prewarms >= 1), (
         "a fill ratio held across scans has the sidecar build the next backing early"
     )
@@ -104,8 +107,11 @@ def test_a_managed_locale_ring_moves_where_it_is_asked(scratch):
     assert ring.managed is True
     assert ring.locale == "anon"
     ring.request_locale("file")
-    assert eventually(lambda: ring.locale == "file"), "the sidecar never moved the ring"
-    assert ring.sidecar_migrations >= 1
+    # The sidecar counts a migration after the ring has moved, so the count
+    # is waited for along with the locale.
+    assert eventually(lambda: ring.locale == "file" and ring.sidecar_migrations >= 1), (
+        "the sidecar never moved the ring"
+    )
 
 
 def test_a_strict_locale_ring_has_no_sidecar_to_ask(scratch):
@@ -137,6 +143,8 @@ def observable_objects(path):
         "Adaptive": subetha.Adaptive(),
         "Arena": subetha.Arena(path("arena"), 4096),
         "Atomic": subetha.Atomic(path("atomic")),
+        "AtomicBool": subetha.AtomicBool(path("flag")),
+        "AtomicU32": subetha.AtomicU32(path("atomic32")),
         "BitVec": subetha.BitVec(path("bits"), capacity_bits=64),
         "BlockedBloomFilter": subetha.BlockedBloomFilter(path("blocked"), bits, hashes),
         "BloomFilter": subetha.BloomFilter(path("bloom"), n_bits=1024, n_hashes=3),
@@ -151,16 +159,14 @@ def observable_objects(path):
         "Histogram": subetha.Histogram(path("histogram"), boundaries=[10, 100]),
         "HyperLogLog": subetha.HyperLogLog(path("hll")),
         "LeaderElection": subetha.LeaderElection(path("leader")),
-        "OwnerLease": subetha.OwnerLease(path("lease"), value=b"v"),
-        "RWLock": subetha.RWLock(path("rwlock")),
         "RateLimiter": subetha.RateLimiter(path("rate"), capacity=4, refill_per_second=2),
         "Reservoir": subetha.Reservoir(path("reservoir"), 4),
         "Ring": subetha.Ring(path("ring"), 8),
-        "Semaphore": subetha.Semaphore(path("semaphore"), 1),
         "TimePointTile": subetha.TimePointTile(path("tile")),
         "TopologyMap": subetha.TopologyMap(path("topology"), 4),
         "Universal": subetha.Universal(path("universal"), 8),
         "VersionChain": subetha.VersionChain(path("chain"), 4),
+        "VyukovRing": subetha.VyukovRing(path("vyukov"), 8),
     }
 
 

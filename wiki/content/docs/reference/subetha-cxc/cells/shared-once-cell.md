@@ -8,14 +8,14 @@ weight: 20
 ![Rust](https://img.shields.io/badge/Rust-1.96+-orange?logo=rust)
 ![Edition](https://img.shields.io/badge/Edition-2024-blue)
 ![Layout](https://img.shields.io/badge/Layout-MMF--backed-green)
-![Protocol](https://img.shields.io/badge/state_machine-EMPTY%E2%86%92INIT%E2%86%92DONE-brightgreen)
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
 ![Payload](https://img.shields.io/badge/payload-up_to_56_bytes-informational)
 
-Cross-process write-once cell. State machine: EMPTY -> INITIALIZING
--> INITIALIZED. The first writer to CAS the state from EMPTY to
-INITIALIZING wins and performs the write; other writers spin until
-INITIALIZED is published.
+Cross-process write-once cell. A caller that finds it empty copies its
+own value into a free slot, the header line's inline slot first for a
+value of 32 bytes or less, and publishes it with one swap of the cell's
+winner word; the first swap wins, and from then on every caller reads
+the winner's slot. No caller waits on another's producer.
 
 > **The cross-process `once_cell::sync::OnceCell` primitive.** When
 > multiple processes need to converge on a single agreed-upon value
@@ -26,25 +26,39 @@ INITIALIZED is published.
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
-- **`T: Copy + 'static`** (source line 54). Payload up to 56 bytes.
-- **Three-state machine** (source lines 28-30): EMPTY (0) /
-  INITIALIZING (1) / INITIALIZED (2).
-- **CAS-based winner election** (source lines for `set` and
-  `get_or_init`): first writer to CAS EMPTY -> INITIALIZING wins
-  and performs the memcpy; others spin or wait then read.
-- **`set(value) -> bool`**: returns true if this caller won the
-  init race, false if another caller already initialized.
-- **`get() -> Option<T>`**: non-blocking; returns None if EMPTY or
-  INITIALIZING.
-- **`get_or_init(F)`**: blocks until INITIALIZED; runs F at most
-  once across all processes opening the same file.
+- **`T: Copy + 'static`**. Payload up to 56 bytes, aligned to at
+  most 8.
+- **An inline slot, eight slots and a winner word**: a value of 32
+  bytes or less is copied into the inline slot in the header line
+  while it is free, and any value into one of eight slot lines
+  otherwise; the slot is marked filled, and one swap of the winner
+  word from zero to that slot publishes it. The winner word is
+  written once.
+- **One swap elects the value**: of the callers racing to publish,
+  the first swap wins and the rest read the value that won. A caller
+  waits only while every slot is mid-copy by a live caller.
+- **`set(value) -> bool`**: true when `value` is now the cell's
+  value, false when another value was published first.
+- **`get() -> Option<T>`**: non-blocking; `None` until a value is
+  published.
+- **`get_or_init(F)`**: a caller that finds the cell empty runs F and
+  publishes what it returns; every caller gets the value published
+  first. F can run once per caller that finds the cell empty.
+- **`get_or_fetch(F) -> Fetch<T>`**: runs F only under the cell's one
+  fetch claim, so at most one caller fetches at a time across every
+  process, and returns `Fetch::Pending` at once to any other caller. A
+  claim whose holder is gone is broken by the next caller.
+- **A caller that dies leaves nothing stuck**: a slot whose copier is
+  gone, judged by its pid and process start, is freed by the next
+  caller that needs one, and a filled slot nobody published is
+  published by the next caller that finds every slot taken.
 - **`open` rejects mismatched payload size**: same LayoutMismatch
   rejection as SharedCell.
 - **`create` obtains, `reset` truncates**: `create(path)` initializes
   an empty cell only when the path does not yet exist, and otherwise
-  attaches with an initialized value intact - racing creators all
-  reach the same cell, with exactly one initializing the region, so
-  the once guarantee holds across them. A region built for a
+  attaches with a published value intact - racing creators all
+  reach the same cell, published once for all of them, so the once
+  guarantee holds across them. A region built for a
   different payload type is a `LayoutMismatch`. `reset(path)`
   truncates and reinitializes, for a caller that owns the path; on
   Windows it succeeds only once every process has unmapped the
@@ -68,55 +82,78 @@ INITIALIZED is published.
 
 ## What it is
 
-`SharedOnceCell<T>` is an MMF-backed write-once cell. Layout
-(source lines 32-39):
+`SharedOnceCell<T>` is an MMF-backed write-once cell: a 64-byte
+header line holding the inline slot, then eight 64-byte slots, 576
+bytes in all. A value of 32 bytes or less published in the inline slot
+is read from the header's own line.
 
 ```rust
 #[repr(C, align(64))]
 pub struct OnceHeader {
     pub magic: u32,
+    /// Bytes of the value.
     pub size: u32,
-    pub state: AtomicU8,
-    pub _pad_to_payload: [u8; 7],
-    pub payload: [u8; 56],
+    /// Zero until a value is published, then 1 for the inline slot or
+    /// 2 + i for slot line i. Written once.
+    pub winner: AtomicU64,
+    /// The holder word of the caller running a fetch under the cell's
+    /// fetch claim, or zero.
+    pub fetcher: AtomicU64,
+    /// The inline slot's state, as a slot line's.
+    pub inline_state: AtomicU64,
+    /// The inline slot's value, for a cell of at most
+    /// [`ONCE_INLINE_BYTES`].
+    pub inline_payload: [u8; ONCE_INLINE_BYTES],
+}
+
+#[repr(C, align(64))]
+pub struct OnceSlot {
+    /// Zero while free, the copier's holder word while it copies, and
+    /// [`u64::MAX`] once the value in the slot is whole.
+    pub state: AtomicU64,
+    pub payload: [u8; ONCE_PAYLOAD_BYTES],
 }
 ```
 
-The `state` byte drives the protocol:
+A slot is taken by a copier, filled, then published by the winner
+word; a slot whose copier is gone goes back to free:
 
 ```mermaid
 graph LR
-    E[EMPTY = 0]
-    I[INITIALIZING = 1]
-    D[INITIALIZED = 2]
+    F[slot free]
+    C[slot copying]
+    L[slot filled]
+    W[value published]
 
-    E -- "CAS by winning writer" --> I
-    I -- "winner finishes memcpy + store" --> D
-    D -. "terminal; readers consume" .-> D
+    F -- "copier swaps in its holder word" --> C
+    C -- "copy whole, slot marked filled" --> L
+    C -. "copier gone: the next caller frees it" .-> F
+    L -- "winner word swapped from zero" --> W
 
     classDef empty fill:#1e3a5f,stroke:#5b9bd5,color:#e8f1f5
     classDef init fill:#1f4a3a,stroke:#5cb85c,color:#e8f5e8
     classDef done fill:#5a3a1f,stroke:#d5a05b,color:#f5ede0
 
-    class E empty
-    class I init
-    class D done
+    class F empty
+    class C,L init
+    class W done
 ```
 
 ---
 
 ## State machine
 
-| Op | EMPTY action | INITIALIZING action | INITIALIZED action |
-|---|---|---|---|
-| `set(v)` | CAS to INITIALIZING; memcpy v; store INITIALIZED; return true | spin or return false | return false |
-| `get()` | None | None | Some(value) |
-| `get_or_init(F)` | call F(), set, return | spin until INITIALIZED, return | return value |
-| `is_initialized()` | false | false | true |
+| Op | No value published | Value published |
+|---|---|---|
+| `set(v)` | copy v into a free slot and swap the winner word; true when this swap wins | false |
+| `get()` | `None` | `Some(value)` |
+| `get_or_init(F)` | run F, publish, return the value published first | the value |
+| `get_or_fetch(F)` | holding the fetch claim: run F, publish, `Ready` with the value published first; claim held by a live caller: `Pending` | `Ready(value)` |
+| `is_initialized()` | false | true |
 
-Only the EMPTY -> INITIALIZING transition is racey; the CAS settles it
-atomically. INITIALIZING -> INITIALIZED is a single Release store by
-the winner.
+The only race is on the winner word, and one swap settles it. Copying
+into a slot races nobody: each caller copies into a slot it took with
+its own swap.
 
 ---
 
@@ -178,37 +215,19 @@ match cell.get() {
 ## Bench evidence
 
 Bench harness: `crates/subetha-cxc/benches/shared_once_cell.rs`.
-Captured 2026-06-01 on Windows 11 / Zen+ R7 2700, Criterion with
-`--sample-size=15 --warm-up-time=1 --measurement-time=2`.
+Measured on Linux in a KVM guest on an AMD Ryzen 7 5700G (16 logical
+CPUs), Criterion's default settings, nine runs; each figure is the
+median of the runs' medians.
 
-| Op | `std::sync::OnceLock<u64>` | `SharedOnceCell<u64>` | Delta |
-|---|---:|---:|---:|
-| `get()` on initialized cell | 10.08 ns | 10.04 ns | within noise |
-| `get_or_init` (already set) | 798 ps | 930 ps | +132 ps |
+| Op | `std::sync::OnceLock<u64>` | `SharedOnceCell<u64>` |
+|---|---:|---:|
+| `get()` on a set cell | 5.55 ns | 6.00 ns |
+| `get_or_init` on a set cell | 0.66 ns | 1.19 ns |
 
-The architectural claim validates: SharedOnceCell adds MMF-backed
-cross-process semantics at near-identical per-op cost vs the
-std::sync::OnceLock baseline. The `get` hot path is essentially
-tied; `get_or_init` adds the mmap pointer-deref overhead
-(~130 ps).
-
-### Rule 3b bench audit
-
-- **Fair contender**: `std::sync::OnceLock<u64>` is the
-  std-library baseline for write-once cells.
-- **Both backings pre-initialized**: bench measures the
-  steady-state hot path after init.
-- **Closure never runs**: `get_or_init` is given a panicking
-  closure; if either path runs it the bench crashes.
-
-### What the numbers do not show
-
-- **Race-to-init cost**: bench measures post-init; the EMPTY ->
-  INITIALIZING -> INITIALIZED transition (with N processes
-  racing) is exercised in unit tests but not benched.
-- **Cross-process visibility**: the bench is in-process.
-  Cross-process get-after-init relies on the same MMF + cache
-  coherence path as SharedAtomic.
+The `SharedOnceCell` holds a `u64`, so its value sits in the header
+line's inline slot and a read touches that one line. Both cells are set
+before timing starts, and `get_or_init` is given a closure that panics,
+so a run in which either cell called it would stop.
 
 ---
 
@@ -241,18 +260,18 @@ ensures it runs once across all of them.
 ## Known limitations
 
 - **56-byte payload limit**: larger values use SHARED_CELL (52
-  bytes) or SHARED_VEC. The payload is exclusive of header magic
-  + size + state.
-- **A handle never re-initializes**: once INITIALIZED, the cell
-  stays INITIALIZED for the region's lifetime; `create` attaches to
-  it. `reset(path)` is the re-initialization path, and on Windows it
+  bytes) or SHARED_VEC. A slot is a 64-byte line: its state word,
+  then the 56-byte payload. The inline slot in the header line holds
+  up to 32 bytes.
+- **A handle never re-initializes**: once a value is published, it
+  stays for the region's lifetime; `create` attaches to it. `reset(path)` is the re-initialization path, and on Windows it
   requires every process to have unmapped the region first.
 - **`set` returns false on lost race; no payload returned**:
   callers needing the winning value call `get` after `set`.
-- **Spin in `get_or_init` is unbounded**: if the initializing
-  writer is killed before completing, other waiters spin
-  forever. Production deployment should monitor and recover via
-  external supervision.
+- **`get_or_init` can run its producer more than once**: every
+  caller that finds the cell empty runs it, and one value is
+  published. A producer that must run at most once at a time goes
+  through `get_or_fetch`.
 - **Cross-process backed by MMF.**
 
 ---
@@ -262,14 +281,15 @@ ensures it runs once across all of them.
 - **Calling `set` without checking the return value.** The
   caller may have lost the race; their value is discarded.
 
-- **Treating `get_or_init` as low-latency.** When the cell is
-  EMPTY and the closure is expensive, the first caller pays the
-  whole cost; subsequent callers either read (fast) or spin
-  (waiting for the first caller).
+- **Giving `get_or_init` a producer with side effects.** Each caller
+  that finds the cell empty runs it, so a producer that calls a
+  service or writes a file does so once per such caller. Use
+  `get_or_fetch`, which runs it under one claim and returns
+  `Fetch::Pending` to the rest.
 
-- **Crashing during INITIALIZING.** The state machine is stuck;
-  no recovery in the shipped primitive. Wrap the init closure in
-  a timeout or external watchdog.
+- **Treating `Fetch::Pending` as a failure.** It means another caller
+  is fetching right now; ask again later, and the value is there once
+  that caller publishes.
 
 - **Treating the file as immutable.** It is not; `reset` (or
   deleting the file) resets the state machine.
@@ -278,11 +298,8 @@ ensures it runs once across all of them.
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_once_cell.rs` (343 lines, 7
-  unit tests: fresh cell is empty, first set wins / subsequent
-  lose, cross-handle init visibility, get_or_init runs closure at
-  most once, disk persistence survives reopen, payload too large
-  at create, open rejects wrong payload size).
+- Source: `crates/subetha-cxc/src/shared_once_cell.rs`, with its unit
+  tests.
 - Sibling primitive: [Shared Cell](shared-cell/) - the
   multi-write SeqLock cell. SharedCell allows updates;
   SharedOnceCell is write-once.

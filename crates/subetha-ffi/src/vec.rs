@@ -2,10 +2,14 @@
 //! sequence in a file any number of processes push to, read by index and
 //! pop from, at an element layout the caller declares in
 //! `subetha_element_layout`, stored in the region and checked at every
-//! attach. A push reserves a slot, writes it under the slot's SeqLock and
-//! publishes its index once every earlier reservation has; a get reads
-//! under the same lock, so it never sees a torn element. The vec runs no
-//! background work, so strict and managed modes are the same.
+//! attach. Each slot claims and publishes its element with one swap, so no
+//! element is ever visible half placed and no push or pop waits on another
+//! participant; a get never sees a torn element and never waits on a
+//! writer. A slot below the length that holds no element is a hole, which a
+//! get answers as absent and the next pop steps past. The region's writer
+//! table, sized at create, holds one entry per handle writing the vec at
+//! once, so a writer gives back the count of a process that died. The vec
+//! runs no background work, so strict and managed modes are the same.
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -37,7 +41,7 @@ pub struct subetha_vec_stats {
     pub writable: bool,
     /// Elements the vec can hold.
     pub capacity: u64,
-    /// Elements pushed and published.
+    /// Slots holding an element or a hole: the vec's length.
     pub len: u64,
     /// Bytes per element.
     pub element_size: u64,
@@ -47,6 +51,9 @@ pub struct subetha_vec_stats {
     pub tag: u64,
     /// Bytes from one slot to the next in the region.
     pub slot_stride: u64,
+    /// Entries in the writer table, as the vec was created with them: the
+    /// `writers` an open must be given.
+    pub writer_slots: u64,
 }
 
 pub(crate) struct VecObject {
@@ -73,6 +80,7 @@ impl VecObject {
             alignment: layout.alignment as u64,
             tag: layout.tag,
             slot_stride: self.vec.slot_stride() as u64,
+            writer_slots: self.vec.writer_slots() as u64,
         }
     }
 }
@@ -97,6 +105,20 @@ fn index_of(index: u64) -> Result<usize, i32> {
     usize::try_from(index).map_err(|e| fail(SUBETHA_E_OUT_OF_BOUNDS, format!("index {index} does not fit this platform: {e}")))
 }
 
+/// The refusal for `index`, where the vec found no element, naming the
+/// length it holds now.
+fn no_element(v: &VecObject, index: usize) -> i32 {
+    let len = v.vec.len();
+    if index < len {
+        fail(
+            SUBETHA_E_OUT_OF_BOUNDS,
+            format!("no element at index {index}, below the length {len}: a pop took it, or a push has reserved it and not yet written it"),
+        )
+    } else {
+        fail(SUBETHA_E_OUT_OF_BOUNDS, format!("index {index} is at or past the length {len}"))
+    }
+}
+
 /// The arguments every constructor reads, in order, so the first refusal
 /// names the argument at fault.
 ///
@@ -106,10 +128,11 @@ fn index_of(index: u64) -> Result<usize, i32> {
 unsafe fn read_arguments<'a>(
     path: *const c_char,
     capacity: u32,
+    writers: u32,
     layout: *const subetha_element_layout,
     mode: u32,
     out: *mut subetha_handle,
-) -> Result<(&'a Path, usize, ElementLayout, u32), i32> {
+) -> Result<(&'a Path, usize, usize, ElementLayout, u32), i32> {
     require_initialized()?;
     if out.is_null() {
         return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "out is null"));
@@ -118,7 +141,7 @@ unsafe fn read_arguments<'a>(
     let capacity = vec_capacity(capacity)?;
     let layout = unsafe { read_layout(layout) }?;
     let mode = resolve_mode(mode)?;
-    Ok((path, capacity, layout, mode))
+    Ok((path, capacity, writers as usize, layout, mode))
 }
 
 fn place(vec: Result<RawVec, VecError>, mode: u32, out: *mut subetha_handle) -> i32 {
@@ -128,10 +151,17 @@ fn place(vec: Result<RawVec, VecError>, mode: u32, out: *mut subetha_handle) -> 
     }
 }
 
-/// Obtain the vec at `path` for `capacity` elements of `layout`: an empty
-/// one is initialized when the file does not exist, an existing one is
-/// attached with its elements in place. A file built with another
-/// capacity or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// Obtain the vec at `path` for `capacity` elements of `layout` and a
+/// writer table of `writers` entries: an empty one is initialized when the
+/// file does not exist, an existing one is attached with its elements in
+/// place. A file built with another capacity, writer table or layout is a
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
+///
+/// `writers` is how many entries the writer table holds: one per handle
+/// that writes the vec at the same time. A handle past the table's size
+/// writes all the same; if its process dies without destroying it, the vec
+/// keeps working as though that process still wrote, which is correct but
+/// slower, until it is reset.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -140,21 +170,23 @@ fn place(vec: Result<RawVec, VecError>, mode: u32, out: *mut subetha_handle) -> 
 pub unsafe extern "C" fn subetha_vec_create(
     path: *const c_char,
     capacity: u32,
+    writers: u32,
     layout: *const subetha_element_layout,
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
     entry(|| {
-        let (path, capacity, layout, mode) = match unsafe { read_arguments(path, capacity, layout, mode, out) } {
+        let (path, capacity, writers, layout, mode) = match unsafe { read_arguments(path, capacity, writers, layout, mode, out) } {
             Ok(a) => a,
             Err(code) => return code,
         };
-        place(RawVec::create(path, capacity, layout), mode, out)
+        place(RawVec::create(path, capacity, writers, layout), mode, out)
     })
 }
 
-/// Attach to the vec another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// Attach to the vec another process created at `path`, with the capacity,
+/// writer table and layout it was created with; the file must exist.
+/// `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -163,16 +195,17 @@ pub unsafe extern "C" fn subetha_vec_create(
 pub unsafe extern "C" fn subetha_vec_open(
     path: *const c_char,
     capacity: u32,
+    writers: u32,
     layout: *const subetha_element_layout,
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
     entry(|| {
-        let (path, capacity, layout, mode) = match unsafe { read_arguments(path, capacity, layout, mode, out) } {
+        let (path, capacity, writers, layout, mode) = match unsafe { read_arguments(path, capacity, writers, layout, mode, out) } {
             Ok(a) => a,
             Err(code) => return code,
         };
-        place(RawVec::open(path, capacity, layout), mode, out)
+        place(RawVec::open(path, capacity, writers, layout), mode, out)
     })
 }
 
@@ -187,16 +220,17 @@ pub unsafe extern "C" fn subetha_vec_open(
 pub unsafe extern "C" fn subetha_vec_open_read_only(
     path: *const c_char,
     capacity: u32,
+    writers: u32,
     layout: *const subetha_element_layout,
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
     entry(|| {
-        let (path, capacity, layout, mode) = match unsafe { read_arguments(path, capacity, layout, mode, out) } {
+        let (path, capacity, writers, layout, mode) = match unsafe { read_arguments(path, capacity, writers, layout, mode, out) } {
             Ok(a) => a,
             Err(code) => return code,
         };
-        place(RawVec::open_read_only(path, capacity, layout), mode, out)
+        place(RawVec::open_read_only(path, capacity, writers, layout), mode, out)
     })
 }
 
@@ -211,16 +245,17 @@ pub unsafe extern "C" fn subetha_vec_open_read_only(
 pub unsafe extern "C" fn subetha_vec_reset(
     path: *const c_char,
     capacity: u32,
+    writers: u32,
     layout: *const subetha_element_layout,
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
     entry(|| {
-        let (path, capacity, layout, mode) = match unsafe { read_arguments(path, capacity, layout, mode, out) } {
+        let (path, capacity, writers, layout, mode) = match unsafe { read_arguments(path, capacity, writers, layout, mode, out) } {
             Ok(a) => a,
             Err(code) => return code,
         };
-        place(RawVec::reset(path, capacity, layout), mode, out)
+        place(RawVec::reset(path, capacity, writers, layout), mode, out)
     })
 }
 
@@ -336,17 +371,17 @@ pub unsafe extern "C" fn subetha_vec_get_many(
         let read = |i: usize, slot: &mut [u8]| {
             // SAFETY: `i` is below `count`, which the caller guarantees
             // is readable at `indices`.
-            let index = unsafe { *indices.add(i) };
-            match v.vec.get(index as usize, &mut slot[..size]) {
+            let index = match index_of(unsafe { *indices.add(i) }) {
+                Ok(at) => at,
+                Err(code) => return code,
+            };
+            match v.vec.get(index, &mut slot[..size]) {
                 Ok(true) => SUBETHA_OK,
-                // An index past the length stops the run rather than
+                // An index with no element stops the run rather than
                 // leaving a slot the caller cannot tell from an element:
                 // `out_done` is how many it filled, and every one of
                 // those is a real element.
-                Ok(false) => fail(
-                    SUBETHA_E_OUT_OF_BOUNDS,
-                    format!("index {index} is at or past the length {}", v.vec.len()),
-                ),
+                Ok(false) => no_element(v, index),
                 Err(e) => vec_code(e),
             }
         };
@@ -380,8 +415,9 @@ pub unsafe extern "C" fn subetha_vec_pop_back(handle: subetha_handle, out: *mut 
 }
 
 /// Copy the element at `index` into `out`, at least `element_size` bytes,
-/// its length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at
-/// or past the length.
+/// its length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` when `index` holds
+/// no element: at or past the length, or below it at a hole, a slot a pop
+/// took, or at a slot a push has reserved and not yet written.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -402,15 +438,15 @@ pub unsafe extern "C" fn subetha_vec_get(handle: subetha_handle, index: u64, out
                 unsafe { *out_len = v.element_size() };
                 SUBETHA_OK
             }
-            Ok(false) => fail(SUBETHA_E_OUT_OF_BOUNDS, format!("index {index} is at or past the length {}", v.vec.len())),
+            Ok(false) => no_element(v, index),
             Err(e) => vec_code(e),
         }
     })
 }
 
-/// Overwrite the element at `index`, below the length, with `data`,
-/// exactly `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is
-/// at or past the length.
+/// Overwrite the element at `index` with `data`, exactly `element_size`
+/// bytes, by one compare-and-swap on its slot. `SUBETHA_E_OUT_OF_BOUNDS`
+/// when `index` holds no element, as for `subetha_vec_get`.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes.
@@ -427,18 +463,17 @@ pub unsafe extern "C" fn subetha_vec_set(handle: subetha_handle, index: u64, dat
         };
         match v.vec.set(index, data) {
             Ok(()) => SUBETHA_OK,
-            Err(VecError::OutOfBounds) => {
-                fail(SUBETHA_E_OUT_OF_BOUNDS, format!("index {index} is at or past the length {}", v.vec.len()))
-            }
+            Err(VecError::OutOfBounds) => no_element(v, index),
             Err(e) => vec_code(e),
         }
     })
 }
 
-/// Empty the vec for every handle: the length goes to zero and the next
-/// push lands at index zero. Slot bytes stay in place, unreachable by
-/// index. Not safe against a push or a pop running in any process.
-/// `SUBETHA_E_READ_ONLY` on a handle opened read-only.
+/// Empty the vec for every handle by one swap of its top word: the length
+/// goes to zero and the next push lands at index zero. A push or a pop
+/// racing it in any process lands before it, a pushed element then going
+/// with the rest, or after it. Slot bytes stay in place, unreachable by
+/// index. `SUBETHA_E_READ_ONLY` on a handle opened read-only.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_vec_clear(handle: subetha_handle) -> i32 {
     with_vec(handle, |v| match v.vec.clear() {
@@ -520,7 +555,7 @@ mod tests {
     fn the_object_reports_its_shape_and_the_layout_it_opened_with() {
         let scratch = Scratch::new("shape");
         let layout = ElementLayout { slot_size: 24, alignment: 8, tag: 5 };
-        let vec = RawVec::create(&scratch.0, 16, layout).unwrap();
+        let vec = RawVec::create(&scratch.0, 16, 4, layout).unwrap();
         let object = VecObject { vec, mode: SUBETHA_MODE_STRICT };
         let stats = object.stats();
         assert_eq!(stats.capacity, 16);
@@ -528,7 +563,8 @@ mod tests {
         assert_eq!(stats.element_size, 24);
         assert_eq!(stats.alignment, 8);
         assert_eq!(stats.tag, 5);
-        assert_eq!(stats.slot_stride, 64);
+        assert_eq!(stats.slot_stride, 128);
+        assert_eq!(stats.writer_slots, 4);
         assert!(stats.writable);
         assert_eq!(object.vec.push_back(&[1u8; 24]).unwrap(), 0);
         assert_eq!(object.stats().len, 1);

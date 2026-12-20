@@ -64,19 +64,40 @@ pub const fn bit_vec_file_size(capacity_bits: usize) -> usize {
     size_of::<BitVecHeader>() + word_count * size_of::<AtomicU64>()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BitVecError {
     OutOfBounds,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for BitVecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBounds => write!(f, "the bit index is past the vector's capacity"),
+            Self::LayoutMismatch(m) => write!(f, "a bit vector of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BitVecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::OutOfBounds | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for BitVecError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub struct SharedBitVec {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity_bits: usize,
     word_count: usize,
@@ -109,7 +130,8 @@ impl SharedBitVec {
             path.as_ref(),
             bit_vec_file_size(capacity_bits),
             |ptr| unsafe { Self::init_region(ptr, capacity_bits) },
-            |ptr| unsafe { (*(ptr as *const BitVecHeader)).magic == BITVEC_MAGIC },
+            |ptr| unsafe { (*(ptr as *const BitVecHeader)).magic },
+            BITVEC_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, BitVecError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity_bits)
@@ -154,12 +176,14 @@ impl SharedBitVec {
         capacity_bits: usize,
     ) -> Result<Self, BitVecError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const BitVecHeader) };
-        if hdr.magic != BITVEC_MAGIC || hdr.capacity_bits != capacity_bits as u64 {
-            return Err(BitVecError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, BITVEC_MAGIC),
+            ("capacity in bits", hdr.capacity_bits, capacity_bits as u64),
+        ])
+        .map_err(BitVecError::LayoutMismatch)?;
         let word_count = hdr.word_count as usize;
         Ok(Self {
-            _file: file, mmap, capacity_bits, word_count,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity_bits, word_count,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -170,8 +194,13 @@ impl SharedBitVec {
     ) -> Result<Self, BitVecError> {
         let total = bit_vec_file_size(expected_capacity_bits);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(BitVecError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(BitVecError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity_bits)
@@ -404,7 +433,11 @@ mod tests {
         assert!(b2.get(42).unwrap(), "attach cleared a live bit");
         assert!(matches!(
             SharedBitVec::create(&p, 50),
-            Err(BitVecError::LayoutMismatch),
+            Err(BitVecError::LayoutMismatch(crate::layout::Mismatch {
+                field: "capacity in bits",
+                found: 100,
+                wanted: 50,
+            })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -520,10 +553,10 @@ mod tests {
     fn out_of_bounds_rejected() {
         let p = tmp("oob");
         let b = SharedBitVec::create(&p, 8).unwrap();
-        assert_eq!(b.set(8).err(), Some(BitVecError::OutOfBounds));
-        assert_eq!(b.set(999).err(), Some(BitVecError::OutOfBounds));
-        assert_eq!(b.get(8).err(), Some(BitVecError::OutOfBounds));
-        assert_eq!(b.set_range(0, 9).err(), Some(BitVecError::OutOfBounds));
+        assert!(matches!(b.set(8).err(), Some(BitVecError::OutOfBounds)));
+        assert!(matches!(b.set(999).err(), Some(BitVecError::OutOfBounds)));
+        assert!(matches!(b.get(8).err(), Some(BitVecError::OutOfBounds)));
+        assert!(matches!(b.set_range(0, 9).err(), Some(BitVecError::OutOfBounds)));
     }
 
     #[test]

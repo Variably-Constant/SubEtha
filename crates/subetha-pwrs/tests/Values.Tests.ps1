@@ -63,6 +63,16 @@ Describe 'SubEtha.Clock' {
         { New-SubEthaClock -Now -Physical 5 -ErrorAction Stop } | Should -Throw
         $c.Dispose()
     }
+
+    It 'refuses to step its count past the largest a UInt64 holds' {
+        $top = New-SubEthaClock -Physical 5 -Logical ([UInt64]::MaxValue)
+        { $top.Advance(5) } | Should -Throw
+        { (New-SubEthaClock -Physical 5).Merge($top, 0) } | Should -Throw
+        $next = $top.Advance(6)
+        $next.Physical | Should -Be 6
+        $next.Logical | Should -Be 0
+        $top.Dispose()
+    }
 }
 
 Describe 'SubEtha.CausalClock' {
@@ -85,5 +95,14 @@ Describe 'SubEtha.CausalClock' {
         $given = New-SubEthaCausalClock -Counts (@(0) * 16)
         $given.Compare($z) | Should -Be 'equal'
         $a.Dispose()
+    }
+
+    It 'refuses to step a count past the largest a UInt64 holds' {
+        $counts = @(0) * 16
+        $counts[3] = [UInt64]::MaxValue
+        $top = New-SubEthaCausalClock -Counts $counts
+        { $top.Tick(3) } | Should -Throw
+        $top.Tick(0).Count(0) | Should -Be 1
+        $top.Dispose()
     }
 }

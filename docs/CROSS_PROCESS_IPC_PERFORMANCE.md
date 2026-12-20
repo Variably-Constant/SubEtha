@@ -48,7 +48,7 @@ Each SubEtha contender is an `AdaptiveRing` pair (one per direction), backed by 
 The two MPMC rows are different algorithms, not duplicates:
 
 - **MPMC (composed)** is N independent Lamport SPSC rings (one per producer) with consumers statically partitioned across them. Zero CAS anywhere; per-producer FIFO only.
-- **Vyukov MPMC** is the classic Dmitry Vyukov bounded queue (`SharedRing`): one ring, per-slot sequence numbers, producers CAS a shared head and consumers CAS a shared tail. Global FIFO across all producers; any consumer can take any item. On these runs the single-ring Vyukov is the fastest pinned shape on both guests - 50.2 vs 79.1 ns against composed MPMC on the Linux VM, and 58.7 vs 114.8 ns on the Intel Mac - so the per-slot CAS is outweighed by the composed shape's ring-array indexing here; the four rows still sit within a small band and their internal ordering varies run to run, which is why the leaderboard note flags it.
+- **Vyukov MPMC** is the classic Dmitry Vyukov bounded queue (`SharedRing`): one ring, per-slot sequence numbers, producers CAS a shared head and consumers CAS a shared tail. Global FIFO across all producers; any consumer can take any item. On these runs the single-ring Vyukov is the fastest pinned shape on both guests - 50.2 vs 79.1 ns against composed MPMC on the Linux VM, 49.6 vs 71.6 ns on the FreeBSD VM - and beats composed MPMC on the Intel Mac too (58.7 vs 114.8 ns), so the per-slot CAS is outweighed by the composed shape's ring-array indexing here; the four rows still sit within a small band and their internal ordering varies run to run, which is why the leaderboard note flags it.
 
 ## Reading the results
 
@@ -56,7 +56,7 @@ The two MPMC rows are different algorithms, not duplicates:
 - **iceoryx2 258.4-437.4 ns**: also shared-memory zero-copy, with publish/subscribe bookkeeping on top of the slot handoff.
 - **Named pipe 4.6-43.7 µs**: kernel pipe buffer; two syscalls per round-trip; data copy through kernel space. This is what most Rust users reach for when they think "fast local IPC" via the `interprocess` crate.
 - **Stdio pipe 4.9-49.7 µs**: anonymous pipe via `std::process::Command` stdin/stdout, plus text-encoding overhead.
-- **ipc-channel 6.1-56.5 µs**: Mozilla's IPC channel, used in Servo and Firefox. Wraps the kernel pipe and adds bincode serialization.
+- **ipc-channel 6.0-56.5 µs**: Mozilla's IPC channel, used in Servo and Firefox. Wraps the kernel pipe and adds bincode serialization.
 - **UDP / TCP loopback 8.3-63.0 µs**: kernel network stack overhead, irreducible even with `TCP_NODELAY` on the loopback device.
 
 ## Why SubEtha is so much faster
@@ -118,4 +118,4 @@ in a run made to check them rather than to replace the results above.
 
 - [`docs/cross_process_ipc_results.json`](cross_process_ipc_results.json) - the raw numbers
 - [Tier 1-5 stress test](../crates/subetha-cxc/examples/stress_test.rs) - in-process safety + throughput stress
-- [`benches/concurrent_methods.rs`](../crates/subetha-cxc/benches/concurrent_methods.rs) - cross-thread channel comparison: streaming 10k items producer->consumer, this Windows host measures the bare `SharedRing` at 0.90x `std::sync::mpsc` (faster than the stdlib channel) and the full `AdaptiveIpc<u64>` convenience layer - per-item `Marshal` plus adaptive shape dispatch over the same ring - at ~2.9x, the honest cost of cross-process visibility over an in-process-only channel
+- [`benches/concurrent_methods.rs`](../crates/subetha-cxc/benches/concurrent_methods.rs) - cross-thread channel comparison: streaming 10k items producer->consumer, this Windows host measures the bare `SharedRing` at 0.90x `std::sync::mpsc` (faster than the stdlib channel) and the full `AdaptiveIpc<u64>` convenience layer - per-item `Marshal` plus adaptive shape dispatch over the same ring - at ~2.9x, the cost of cross-process visibility over an in-process-only channel

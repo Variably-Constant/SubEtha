@@ -70,17 +70,43 @@ const _: () = {
     assert!(size_of::<HistogramHeader>() == 64);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum HistogramError {
     EmptyBoundaries,
     NonMonotonicBoundaries,
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     OutOfBounds,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for HistogramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyBoundaries => write!(f, "the histogram needs at least one boundary"),
+            Self::NonMonotonicBoundaries => write!(f, "the boundaries must strictly increase"),
+            Self::LayoutMismatch(m) => write!(f, "a histogram of another shape: {m}"),
+            Self::OutOfBounds => write!(f, "the bucket index is past the last bucket"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HistogramError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::EmptyBoundaries
+            | Self::NonMonotonicBoundaries
+            | Self::LayoutMismatch(_)
+            | Self::OutOfBounds => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for HistogramError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub const fn histogram_file_size(n_boundaries: usize) -> usize {
@@ -90,7 +116,7 @@ pub const fn histogram_file_size(n_boundaries: usize) -> usize {
 }
 
 pub struct SharedHistogram {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     n_boundaries: usize,
     boundaries_offset: usize,
@@ -124,7 +150,8 @@ impl SharedHistogram {
             path.as_ref(),
             histogram_file_size(boundaries.len()),
             |ptr| unsafe { Self::init_region(ptr, boundaries) },
-            |ptr| unsafe { (*(ptr as *const HistogramHeader)).magic == HISTOGRAM_MAGIC },
+            |ptr| unsafe { (*(ptr as *const HistogramHeader)).magic },
+            HISTOGRAM_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, HistogramError::LayoutMismatch))?;
         Self::from_region(file, mmap, boundaries)
@@ -168,9 +195,11 @@ impl SharedHistogram {
     ) -> Result<Self, HistogramError> {
         let n_boundaries = boundaries.len();
         let hdr = unsafe { &*(mmap.as_ptr() as *const HistogramHeader) };
-        if hdr.magic != HISTOGRAM_MAGIC || hdr.n_boundaries != n_boundaries as u32 {
-            return Err(HistogramError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, HISTOGRAM_MAGIC),
+            ("boundary count", u64::from(hdr.n_boundaries), n_boundaries as u64),
+        ])
+        .map_err(HistogramError::LayoutMismatch)?;
         let boundaries_offset = size_of::<HistogramHeader>();
         let counters_offset = boundaries_offset + std::mem::size_of_val(boundaries);
         let stored = unsafe {
@@ -179,11 +208,15 @@ impl SharedHistogram {
                 n_boundaries,
             )
         };
-        if stored != boundaries {
-            return Err(HistogramError::LayoutMismatch);
+        if let Some((found, wanted)) = stored.iter().zip(boundaries).find(|(s, b)| s != b) {
+            return Err(HistogramError::LayoutMismatch(crate::layout::Mismatch::new(
+                "boundary",
+                *found,
+                *wanted,
+            )));
         }
         Ok(Self {
-            _file: file, mmap, n_boundaries,
+            _file: crate::region_file::MappedFile::kept(file), mmap, n_boundaries,
             boundaries_offset, counters_offset,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -197,8 +230,13 @@ impl SharedHistogram {
         if n_boundaries == 0 { return Err(HistogramError::EmptyBoundaries); }
         let total = histogram_file_size(n_boundaries);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(HistogramError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(HistogramError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_boundaries)
@@ -363,7 +401,11 @@ mod tests {
         assert_eq!(h2.total_count(), 2, "attach zeroed live counts");
         assert!(matches!(
             SharedHistogram::create(&p, &[10, 999]),
-            Err(HistogramError::LayoutMismatch),
+            Err(HistogramError::LayoutMismatch(crate::layout::Mismatch {
+                field: "boundary",
+                found: 100,
+                wanted: 999,
+            })),
         ));
 
         h2.reset();
@@ -375,23 +417,23 @@ mod tests {
     #[test]
     fn empty_boundaries_rejected() {
         let p = tmp("empty");
-        assert_eq!(
+        assert!(matches!(
             SharedHistogram::create(&p, &[]).err(),
             Some(HistogramError::EmptyBoundaries)
-        );
+        ));
     }
 
     #[test]
     fn non_monotonic_boundaries_rejected() {
         let p = tmp("non-mono");
-        assert_eq!(
+        assert!(matches!(
             SharedHistogram::create(&p, &[10, 5, 20]).err(),
             Some(HistogramError::NonMonotonicBoundaries)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             SharedHistogram::create(&p, &[10, 10]).err(),
             Some(HistogramError::NonMonotonicBoundaries)
-        );
+        ));
     }
 
     #[test]
@@ -505,7 +547,11 @@ mod tests {
         let _w = SharedHistogram::create(&p, &[10, 100]).unwrap();
         assert!(matches!(
             SharedHistogram::open(&p, &[10, 200]),
-            Err(HistogramError::LayoutMismatch)
+            Err(HistogramError::LayoutMismatch(crate::layout::Mismatch {
+                field: "boundary",
+                found: 100,
+                wanted: 200,
+            }))
         ));
     }
 
@@ -592,6 +638,6 @@ mod tests {
         let p = tmp("oob");
         let h = SharedHistogram::create(&p, &[10]).unwrap();
         // 2 buckets total (indices 0 and 1).
-        assert_eq!(h.count(2).err(), Some(HistogramError::OutOfBounds));
+        assert!(matches!(h.count(2).err(), Some(HistogramError::OutOfBounds)));
     }
 }

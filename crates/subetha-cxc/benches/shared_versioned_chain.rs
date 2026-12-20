@@ -16,6 +16,7 @@
 
 use std::hint::black_box;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
@@ -28,30 +29,51 @@ fn tmp(name: &str) -> std::path::PathBuf {
     p
 }
 
+/// Pushes timed per run; each arm empties between runs outside the time.
+const RUN: u64 = 256;
+
+/// Criterion's `iter_custom` body: `iters` calls of `push` with versions
+/// counting from 1 in each run of at most [`RUN`], and `empty` between runs.
+fn timed_runs(iters: u64, mut push: impl FnMut(u64), mut empty: impl FnMut()) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    let mut left = iters;
+    while left > 0 {
+        let run = left.min(RUN);
+        let start = Instant::now();
+        for version in 1..=run {
+            push(version);
+        }
+        elapsed += start.elapsed();
+        empty();
+        left -= run;
+    }
+    elapsed
+}
+
 fn push_hot(c: &mut Criterion) {
     let p = tmp("push");
+    let ch: SharedVersionedChain<u64> = SharedVersionedChain::create(&p, RUN as usize).unwrap();
     c.bench_function("vchain.push/mmf", |b| {
-        b.iter_batched(
-            || {
-                std::fs::remove_file(&p).ok();
-                SharedVersionedChain::<u64>::create(&p, 256).unwrap()
-            },
-            |ch| {
-                ch.push(black_box(1), black_box(42)).expect("push");
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                |version| ch.push(black_box(version), black_box(42)).unwrap(),
+                || ch.clear(),
+            )
+        });
     });
-    std::fs::remove_file(&p).ok();
+    drop(ch);
+    std::fs::remove_file(&p).unwrap();
 
+    let m = Mutex::new(Vec::<(u64, u64)>::with_capacity(RUN as usize));
     c.bench_function("vchain.push/mutex_vec", |b| {
-        b.iter_batched(
-            || Mutex::new(Vec::<(u64, u64)>::with_capacity(256)),
-            |m| {
-                m.lock().unwrap().push((black_box(1), black_box(42)));
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                |version| m.lock().unwrap().push((black_box(version), black_box(42))),
+                || m.lock().unwrap().clear(),
+            )
+        });
     });
 }
 

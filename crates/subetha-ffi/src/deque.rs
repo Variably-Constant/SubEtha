@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use subetha_cxc::adaptive_ring::UnlinkReport;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_deque::BlockingDeque;
 use subetha_cxc::raw_deque::RawDeque;
 use subetha_cxc::shared_deque::DequeError;
 
@@ -31,7 +31,7 @@ use crate::ring::{
 use crate::batch::{run_pop_many, run_push_many};
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
 use crate::stack::{read_layout, subetha_element_layout};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// The handle was created by `subetha_deque_create`: it pushes, pops and
 /// steals.
@@ -70,10 +70,10 @@ pub struct subetha_deque_stats {
 }
 
 pub(crate) struct DequeObject {
-    deque: RawDeque,
+    /// The deque with its two wakers: every push and steal goes through
+    /// it, so a waiter on any surface wakes on any surface's push or steal.
+    blocking: BlockingDeque,
     role: u32,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
     mode: u32,
     waiting: Waiting,
 }
@@ -83,10 +83,8 @@ impl DequeObject {
         let mode = resolve_mode(options.mode)?;
         let (consumer_waker, producer_waker) = wakers_for(&Locale::File(path), options.max_waiters)?;
         Ok(Self {
-            deque,
+            blocking: BlockingDeque::from_parts(deque, consumer_waker, producer_waker),
             role,
-            consumer_waker,
-            producer_waker,
             mode,
             waiting: Waiting::new(),
         })
@@ -96,12 +94,16 @@ impl DequeObject {
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
+    }
+
+    fn deque(&self) -> &RawDeque {
+        self.blocking.deque()
     }
 
     fn element_size(&self) -> usize {
-        self.deque.layout().slot_size
+        self.deque().layout().slot_size
     }
 
     fn require_owner(&self) -> Result<(), i32> {
@@ -120,51 +122,47 @@ impl DequeObject {
                 format!("{} bytes exceed the {}-byte element", payload.len(), self.element_size()),
             ));
         }
-        self.deque.push(payload).map_err(deque_code)?;
-        self.consumer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(())
+        self.blocking.try_push(payload).map_err(deque_code)
     }
 
     fn try_pop(&self, out: &mut [u8]) -> Result<usize, i32> {
         self.require_owner()?;
-        match self.deque.pop(out) {
+        match self.blocking.try_pop(out) {
             Some(n) => Ok(n),
             None => Err(SUBETHA_E_RING_EMPTY),
         }
     }
 
     fn try_steal(&self, out: &mut [u8]) -> Result<usize, i32> {
-        match self.deque.steal(out) {
-            Some(n) => {
-                self.producer_waker.wake_one_up_to(WAKE_ANY);
-                Ok(n)
-            }
+        match self.blocking.try_steal(out) {
+            Some(n) => Ok(n),
             None => Err(SUBETHA_E_RING_EMPTY),
         }
     }
 
     fn push_wait(&self, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
         self.require_owner()?;
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
     }
 
     fn steal_wait(&self, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || self.try_steal(out))
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || self.try_steal(out))
     }
 
     fn stats(&self) -> subetha_deque_stats {
-        let layout = self.deque.layout();
+        let deque = self.deque();
+        let layout = deque.layout();
         subetha_deque_stats {
             mode: self.mode,
             role: self.role,
-            capacity: self.deque.capacity() as u64,
-            slot_bytes: self.deque.slot_bytes() as u64,
+            capacity: deque.capacity() as u64,
+            slot_bytes: deque.slot_bytes() as u64,
             element_size: layout.slot_size as u64,
             alignment: layout.alignment as u64,
             tag: layout.tag,
-            top: self.deque.top(),
-            bottom: self.deque.bottom(),
-            approx_len: self.deque.approx_len() as u64,
+            top: deque.top(),
+            bottom: deque.bottom(),
+            approx_len: deque.approx_len() as u64,
             waker_full: self.waiting.waker_full(),
         }
     }
@@ -230,8 +228,8 @@ pub unsafe extern "C" fn subetha_deque_create(
 
 /// Open the deque another process created at `path` as a thief: the
 /// handle steals, and its push and pop return
-/// `SUBETHA_E_DEQUE_NOT_OWNER`. `SUBETHA_E_RING_IO` names an absent file
-/// and `SUBETHA_E_RING_LAYOUT_MISMATCH` one of another layout.
+/// `SUBETHA_E_DEQUE_NOT_OWNER`. `SUBETHA_E_IO` names an absent file
+/// and `SUBETHA_E_LAYOUT_MISMATCH` one of another layout.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout`, `options` and `out`
@@ -331,7 +329,7 @@ pub unsafe extern "C" fn subetha_deque_try_steal_many(
     with_deque(handle, |d| {
         // SAFETY: the caller guarantees the array and the count word.
         unsafe {
-            run_pop_many(out, stride, d.deque.slot_bytes(), count, out_done, |buf| match d.try_steal(buf) {
+            run_pop_many(out, stride, d.deque().slot_bytes(), count, out_done, |buf| match d.try_steal(buf) {
                 Ok(_) => SUBETHA_OK,
                 Err(code) => code,
             })
@@ -372,7 +370,7 @@ pub unsafe extern "C" fn subetha_deque_push_wait(handle: subetha_handle, data: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_deque_try_pop(handle: subetha_handle, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     with_deque(handle, |d| {
-        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque.slot_bytes()) } {
+        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque().slot_bytes()) } {
             Ok(b) => b,
             Err(code) => return code,
         };
@@ -396,7 +394,7 @@ pub unsafe extern "C" fn subetha_deque_try_pop(handle: subetha_handle, out: *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_deque_try_steal(handle: subetha_handle, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     with_deque(handle, |d| {
-        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque.slot_bytes()) } {
+        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque().slot_bytes()) } {
             Ok(b) => b,
             Err(code) => return code,
         };
@@ -425,7 +423,7 @@ pub unsafe extern "C" fn subetha_deque_steal_wait(
     timeout_ms: i64,
 ) -> i32 {
     with_deque(handle, |d| {
-        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque.slot_bytes()) } {
+        let buf = match unsafe { out_buffer(out, cap, out_len, d.deque().slot_bytes()) } {
             Ok(b) => b,
             Err(code) => return code,
         };
@@ -464,7 +462,7 @@ pub unsafe extern "C" fn subetha_deque_read_stats(handle: subetha_handle, out: *
 /// Write the deque's dirty pages to its file.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_deque_flush(handle: subetha_handle) -> i32 {
-    with_deque(handle, |d| match d.deque.flush() {
+    with_deque(handle, |d| match d.deque().flush() {
         Ok(()) => SUBETHA_OK,
         Err(e) => crate::error::io_code(e),
     })
@@ -475,8 +473,8 @@ pub extern "C" fn subetha_deque_flush(handle: subetha_handle) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_deque_wake_all(handle: subetha_handle) -> i32 {
     with_deque(handle, |d| {
-        d.consumer_waker.wake_all();
-        d.producer_waker.wake_all();
+        d.blocking.consumer_waker().wake_all();
+        d.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -610,5 +608,35 @@ mod tests {
         assert_eq!(owner.stats().approx_len, 0);
         drop(thief);
         drop(owner);
+    }
+
+    /// A C thief parked on the deque wakes on a push made through another
+    /// handle's blocking deque beside the same file, as a Python or
+    /// PowerShell push is.
+    #[test]
+    fn a_waiting_steal_wakes_on_a_push_through_another_handle_on_the_file() {
+        let scratch = Scratch::new("wake");
+        // Every handle names the waiter count the C handles here are made
+        // with; a waker of another count is refused.
+        let other = BlockingDeque::beside_file(
+            RawDeque::create(&scratch.0, 4, layout()).expect("make the deque"),
+            &scratch.0,
+            options().max_waiters as usize,
+        )
+        .expect("another handle's wakers");
+        let thief = Arc::new(thief(&scratch.0));
+        let waiting = Arc::clone(&thief);
+        let waiter = std::thread::spawn(move || {
+            let mut out = [0u8; 16];
+            let began = Instant::now();
+            let taken = waiting.steal_wait(&mut out, Some(Instant::now() + Duration::from_secs(20)));
+            (taken, out, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        other.try_push(b"from python").expect("push through the other handle");
+        let (taken, out, waited) = waiter.join().expect("the waiting thread");
+        assert!(taken.is_ok(), "the steal took the item: {taken:?}");
+        assert_eq!(&out[..11], b"from python");
+        assert!(waited < Duration::from_secs(10), "woken by the push, not by the timeout: {waited:?}");
     }
 }

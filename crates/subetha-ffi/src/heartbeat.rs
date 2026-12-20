@@ -2,8 +2,8 @@
 //! where each process registers itself and says, by beating, that it is
 //! still there.
 //!
-//! `subetha_owner_lease_*` and `subetha_leader_*` each track one holder.
-//! This tracks all of them at once, so a supervisor can ask which
+//! `subetha_leader_*` tracks one holder. This tracks every process at
+//! once, so a supervisor can ask which
 //! processes are alive, which have gone quiet, and what work each was
 //! holding when it went. A slot carries the process id, the epoch it last
 //! beat at, a bitmap of up to `SUBETHA_HEARTBEAT_IN_FLIGHT` work units it
@@ -18,8 +18,10 @@
 //! reassigning.
 //!
 //! Each slot is its own cache line, so processes beating at once never
-//! contend, and a slot is written under a version a reader retries on so
-//! a snapshot is never half of one process and half of another.
+//! contend. A registration is published by one compare-and-swap once its
+//! fields are written, and a read retries only when the slot was given up
+//! while it read, so a snapshot is never half of one process and half of
+//! another and never waits on a registrant that died mid-register.
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,7 @@ pub const SUBETHA_HEARTBEAT_IN_FLIGHT: u32 = 64;
 const _: () = assert!(SUBETHA_HEARTBEAT_EMPTY_PID == EMPTY_PID);
 const _: () = assert!(SUBETHA_HEARTBEAT_IN_FLIGHT as usize == IN_FLIGHT_SLOTS);
 
-/// One slot's state, read under its version.
+/// One slot's state, every field from one registration.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Default)]
@@ -72,6 +74,13 @@ pub struct subetha_heartbeat_stats {
     pub global_epoch: u64,
     /// Bytes the table takes on disk.
     pub file_size: u64,
+}
+
+impl HeartbeatObject {
+    /// The table as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &*self.table
+    }
 }
 
 pub(crate) struct HeartbeatObject {
@@ -161,7 +170,7 @@ fn place(table: Result<HeartbeatTable, HeartbeatError>, mode: u32, out: *mut sub
 /// initialized when the file does not exist, an existing one is attached
 /// with its registered processes in place, so a late joiner does not
 /// unregister anyone. A file built with another capacity is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -177,7 +186,7 @@ pub unsafe extern "C" fn subetha_heartbeat_create(path: *const c_char, capacity:
 }
 
 /// Attach to the table another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -322,11 +331,10 @@ pub extern "C" fn subetha_heartbeat_clear_in_flight(handle: subetha_handle, slot
     })
 }
 
-/// Read the slot at `slot` into `out`, under its version so the answer is
-/// never half of one write and half of another. Writes
-/// `SUBETHA_HEARTBEAT_EMPTY_PID` into `out->pid` for a slot nobody holds,
-/// which is not an error: a watcher walks every slot and reads the empty
-/// ones as empty.
+/// Read the slot at `slot` into `out`, every field from one registration.
+/// Writes `SUBETHA_HEARTBEAT_EMPTY_PID` into `out->pid` for a slot nobody
+/// holds or whose register has not yet published, which is not an error: a
+/// watcher walks every slot and reads the empty ones as empty.
 ///
 /// # Safety
 /// `out` is a valid pointer.
@@ -476,7 +484,7 @@ mod tests {
         assert_eq!(h.stats().registered, 2);
         match h.table.register(300) {
             Ok(slot) => panic!("a full table handed out slot {slot}"),
-            Err(e) => assert_eq!(e, HeartbeatError::TableFull),
+            Err(e) => assert!(matches!(e, HeartbeatError::TableFull), "{e:?}"),
         }
     }
 }

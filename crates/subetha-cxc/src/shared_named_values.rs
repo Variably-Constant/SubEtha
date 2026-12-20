@@ -114,9 +114,9 @@ impl From<EpochError> for NamedValuesError {
 impl std::fmt::Display for NamedValuesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Map(e) => write!(f, "the name map: {e:?}"),
+            Self::Map(e) => write!(f, "the name map: {e}"),
             Self::Arena(e) => write!(f, "the value arena: {e}"),
-            Self::Epochs(e) => write!(f, "the epoch table: {e:?}"),
+            Self::Epochs(e) => write!(f, "the epoch table: {e}"),
             Self::NameTooLong { bytes, max } => write!(f, "a name of {bytes} bytes; the longest is {max}"),
             Self::TooManyNames { capacity } => write!(f, "the store holds its {capacity} names already"),
             Self::TooLarge { bytes, max } => write!(f, "a name and value of {bytes} bytes; the largest block holds {max}"),
@@ -129,7 +129,16 @@ impl std::fmt::Display for NamedValuesError {
     }
 }
 
-impl std::error::Error for NamedValuesError {}
+impl std::error::Error for NamedValuesError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Map(e) => Some(e),
+            Self::Arena(e) => Some(e),
+            Self::Epochs(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// The key a name is stored under: the 128-bit FNV-1a hash of its
 /// lowercase form, little-endian.
@@ -285,12 +294,10 @@ impl SharedNamedValues {
             }
             // The entry names a block still being written: its writer is
             // between the swap and the publish, or died there.
-            match self.arena.writer_of(h)? {
-                Some(pid) if RawArena::process_alive(pid) => std::thread::yield_now(),
-                Some(_dead) => {
-                    self.collect()?;
-                }
-                None => std::thread::yield_now(),
+            if self.arena.writer_gone(h)? {
+                self.collect()?;
+            } else {
+                std::thread::yield_now();
             }
         }
     }

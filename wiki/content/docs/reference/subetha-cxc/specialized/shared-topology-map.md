@@ -11,7 +11,7 @@ weight: 60
 ![Protocol](https://img.shields.io/badge/N*N_atomic_grid-lock_free-brightgreen)
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
 
-K_process axis observer + recommendation substrate. Flat
+Message-flow observer and recommendation substrate. Flat
 `N * N` `AtomicU64` grid where each cell tracks the message
 count from src to dst. Reads fan-in / fan-out / total flow as
 linear scans over a row or column. Recommends transport
@@ -30,8 +30,8 @@ observed fan statistics.
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
-- **Capacity N fixed at create**: `N * N` AtomicU64 cells.
-  `create(path, n)` uses the default 3/3 thresholds;
+- **Capacity N fixed at create**: `N * N` AtomicU64 cells, and an N
+  of 0 panics. `create(path, n)` uses the default 3/3 thresholds;
   `create_with_thresholds(path, n, fan_out, fan_in)` sets them
   up front; `open(path, expected_n)` requires the same N.
 - **`record_send(src, dst)`** is lock-free (one `fetch_add` on
@@ -110,9 +110,10 @@ observed fan statistics.
 
 - **Cross-process flow observation**: any process records
   sends; coordinator reads recommendations.
-- **Distinct edges fully concurrent**: each cell has its own
-  AtomicU64; concurrent record_send on distinct edges never
-  contend. Mutex baseline serializes ALL records.
+- **Records take no lock**: each cell has its own AtomicU64, where
+  the mutex baseline serializes every record. Concurrent record_send
+  calls on distinct edges still meet on the shared total and on any
+  of the eight cells in one cache line.
 
 ---
 
@@ -169,9 +170,9 @@ adapts the transport choice in production.
 ## Known limitations
 
 - **N fixed at create**: capacity bounded.
-- **`N * N` storage**: 16-node = 2 KB; 256-node = 512 KB.
-- **`fan_out` / `fan_in` are O(N) scans**: practical for
-  N <= ~256.
+- **`N * N` storage**: 16-node = 2 KiB; 256-node = 512 KiB.
+- **`fan_out` / `fan_in` are O(N) scans; `recommend`, `stats` and
+  `publish_recommendation` are O(N²).**
 - **Cross-process backed by MMF.**
 
 ---
@@ -181,9 +182,9 @@ adapts the transport choice in production.
 - **Sizing N too small for the cluster.** record_send on
   out-of-bounds src/dst returns Err; over-provision.
 
-- **Treating `recommend` as authoritative without
-  `publish_recommendation`.** The header stores the last
-  published value for cheap reads.
+- **Reading `read_recommendation` with no publisher.** It answers
+  the last `publish_recommendation`, and `PointToPoint` until a process
+  makes one; `recommend` computes from the edges without publishing.
 
 - **Wrapping in a Mutex.** Pointless; per-cell fetch_add is
   already concurrency-safe.
@@ -192,9 +193,8 @@ adapts the transport choice in production.
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_topology_map.rs` (662
-  lines, 16 unit tests covering record + fan_out/in, all three
-  recommendation regimes, threshold retuning, publish + O(1)
+- Source: `crates/subetha-cxc/src/shared_topology_map.rs` (17 unit
+  tests covering record + fan_out/in, all three recommendation regimes, threshold retuning, publish + O(1)
   read + broadcast_root, stats snapshot, reset/demotion,
   out-of-bounds rejection, concurrent records, from_u32
   round-trip, cross-handle visibility, and disk persistence).

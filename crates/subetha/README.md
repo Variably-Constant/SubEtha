@@ -37,10 +37,10 @@ each member as a module:
 
 ```toml
 [dependencies]
-subetha = "0.6"
+subetha = "0.7"
 ```
 
-```rust
+```rust,no_run
 use subetha::cxc::AutoIpc;
 
 let chan = AutoIpc::new("/tmp/events.bin")

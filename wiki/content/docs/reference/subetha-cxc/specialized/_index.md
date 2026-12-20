@@ -18,9 +18,9 @@ Specific shapes for workloads that don't fit a single broader category.
 | [Shared Graph](shared-graph/) | Directed graph; nodes and edges in one MMF |
 | [Shared NaN Value](shared-nan-value/) | 64-bit NaN-boxed heterogeneous value cell |
 | [Shared NaN-Tagged Value](shared-nan-tagged-value/) | NaN-boxed with the payload type encoded in the pointer bits |
-| [Shared Time Point](shared-time-point/) | BSPA + Versioned 16-slot tile with snapshot-isolation scan |
-| [Shared Topology Map](shared-topology-map/) | K_process axis observer recommending a transport topology (P2P / broadcast / mesh) |
+| [Shared Time Point](shared-time-point/) | Versioned 16-slot tile with a snapshot-isolation scan |
+| [Shared Topology Map](shared-topology-map/) | Message-flow observer recommending a transport topology (P2P / broadcast / mesh) |
 | [Shared Umbra Pointer](shared-umbra-pointer/) | Cross-process content-prefixed pointer |
-| [Shared Universal](shared-universal/) | Layer-2 cross-process container that auto-picks strategy |
+| [Shared Universal](shared-universal/) | Cross-process set that moves between a list and a map |
 | [Shared Versioned Chain](shared-versioned-chain/) | MVCC linked list; time-travel reads at a versioned snapshot |
 | [Shm File](shm-file/) | Cross-platform RAM-resident named shared-memory backing |

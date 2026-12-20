@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomOrd};
 use std::time::{Duration, Instant};
 
-use subetha_cxc::adaptive_ring::ADAPTIVE_SPSC_PAYLOAD_BYTES;
+use subetha_cxc::adaptive_ring::{ADAPTIVE_SPSC_PAYLOAD_BYTES, PLAIN_ITEM_BYTES};
 use subetha_cxc::blocking_spsc_ring::{BlockingError, BlockingSpscRing};
 use subetha_cxc::blocking_tcp_bridge::{
     BlockingTcpBridgeClient, BlockingTcpBridgeServer,
@@ -575,6 +575,9 @@ impl AppRing {
     fn push(&self, payload: &[u8]) {
         match self {
             Self::Adaptive(r) => {
+                // A plain item on the adaptive ring is the slot less its
+                // last byte, which holds the item's kind.
+                let payload = &payload[..payload.len().min(PLAIN_ITEM_BYTES)];
                 while r.try_send(0, payload).is_err() {
                     std::hint::spin_loop();
                 }

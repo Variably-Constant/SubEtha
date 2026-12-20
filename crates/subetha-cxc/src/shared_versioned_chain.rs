@@ -62,17 +62,46 @@ pub struct VersionNode {
     pub payload: [u8; NODE_PAYLOAD_BYTES],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ChainError {
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     PayloadTooLarge,
     Full,
     NonMonotonicVersion,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for ChainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "a chain of another shape: {m}"),
+            Self::PayloadTooLarge => {
+                write!(f, "the value type is larger than a node or aligned past 8")
+            }
+            Self::Full => write!(f, "every node is in use"),
+            Self::NonMonotonicVersion => {
+                write!(f, "the version must be greater than the head's version")
+            }
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ChainError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::PayloadTooLarge | Self::Full | Self::NonMonotonicVersion => {
+                None
+            }
+        }
+    }
 }
 
 impl From<std::io::Error> for ChainError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub const fn versioned_chain_file_size(capacity: usize) -> usize {
@@ -80,7 +109,7 @@ pub const fn versioned_chain_file_size(capacity: usize) -> usize {
 }
 
 pub struct SharedVersionedChain<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -122,7 +151,8 @@ impl<T: Copy + 'static> SharedVersionedChain<T> {
             path.as_ref(),
             versioned_chain_file_size(capacity),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const ChainHeader)).magic == VERSIONED_CHAIN_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ChainHeader)).magic },
+            VERSIONED_CHAIN_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ChainError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -172,14 +202,14 @@ impl<T: Copy + 'static> SharedVersionedChain<T> {
     /// capacity or payload type.
     fn from_region(file: File, mmap: MmapMut, capacity: usize) -> Result<Self, ChainError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const ChainHeader) };
-        if hdr.magic != VERSIONED_CHAIN_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.payload_size as usize != size_of::<T>()
-        {
-            return Err(ChainError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, VERSIONED_CHAIN_MAGIC),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("payload size", u64::from(hdr.payload_size), size_of::<T>() as u64),
+        ])
+        .map_err(ChainError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -189,8 +219,13 @@ impl<T: Copy + 'static> SharedVersionedChain<T> {
         Self::check_layout()?;
         let file = crate::region_file::open_existing(path.as_ref())?;
         let total = versioned_chain_file_size(expected_capacity);
-        if file.metadata()?.len() < total as u64 {
-            return Err(ChainError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(ChainError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -420,11 +455,15 @@ mod tests {
         assert_eq!(c2.len(), 2);
         assert!(matches!(
             SharedVersionedChain::<u64>::create(&p, 4),
-            Err(ChainError::LayoutMismatch),
+            Err(ChainError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 8, wanted: 4 })),
         ));
         assert!(matches!(
             SharedVersionedChain::<u32>::create(&p, 8),
-            Err(ChainError::LayoutMismatch),
+            Err(ChainError::LayoutMismatch(crate::layout::Mismatch {
+                field: "payload size",
+                found: 8,
+                wanted: 4,
+            })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle
@@ -444,8 +483,8 @@ mod tests {
         let p = tmp("non-mono");
         let c: SharedVersionedChain<u64> = SharedVersionedChain::create(&p, 4).unwrap();
         c.push(10, 100).unwrap();
-        assert_eq!(c.push(5, 50).unwrap_err(), ChainError::NonMonotonicVersion);
-        assert_eq!(c.push(10, 100).unwrap_err(), ChainError::NonMonotonicVersion);
+        assert!(matches!(c.push(5, 50).unwrap_err(), ChainError::NonMonotonicVersion));
+        assert!(matches!(c.push(10, 100).unwrap_err(), ChainError::NonMonotonicVersion));
     }
 
     #[test]
@@ -454,7 +493,7 @@ mod tests {
         let c: SharedVersionedChain<u64> = SharedVersionedChain::create(&p, 2).unwrap();
         c.push(1, 10).unwrap();
         c.push(2, 20).unwrap();
-        assert_eq!(c.push(3, 30).unwrap_err(), ChainError::Full);
+        assert!(matches!(c.push(3, 30).unwrap_err(), ChainError::Full));
     }
 
     #[test]

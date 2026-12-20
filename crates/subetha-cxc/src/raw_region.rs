@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::raw_treiber_stack::ElementLayout;
-use crate::shared_region::{RegionError, RegionHeader, NIL_INDEX, REGION_MAGIC};
+use crate::shared_region::{mark_exhausted, RegionError, RegionHeader, NIL_INDEX, REGION_EXHAUSTED, REGION_MAGIC};
 
 #[inline]
 fn pack(counter: u32, index: u32) -> u64 {
@@ -59,11 +59,13 @@ pub fn raw_region_file_size(capacity: usize, layout: &ElementLayout) -> usize {
 }
 
 pub struct RawRegion {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     layout: ElementLayout,
     slots_offset: usize,
+    /// The bump cursor's limit, the capacity, as a take reads it.
+    bump: crate::bump::Limit,
 }
 
 unsafe impl Send for RawRegion {}
@@ -82,7 +84,7 @@ impl std::fmt::Debug for RawRegion {
 impl RawRegion {
     /// A layout the region can hold: a non-empty element that fits the
     /// header's 32-bit size field and an alignment that is a power of two.
-    /// Anything else is a `LayoutMismatch`: no region carries it.
+    /// Anything else is an `InvalidArgument`: no region carries it.
     fn check_layout(layout: &ElementLayout) -> Result<(), RegionError> {
         if layout.slot_size == 0
             || layout.slot_size > u32::MAX as usize
@@ -90,7 +92,9 @@ impl RawRegion {
             || !layout.alignment.is_power_of_two()
             || layout.alignment > u32::MAX as usize
         {
-            return Err(RegionError::LayoutMismatch);
+            return Err(RegionError::InvalidArgument(
+                "an element must be 1 byte to 4 GiB and align to a power of two",
+            ));
         }
         Ok(())
     }
@@ -99,7 +103,9 @@ impl RawRegion {
     /// index that means none.
     fn check_capacity(capacity: usize) -> Result<(), RegionError> {
         if capacity == 0 || capacity >= NIL_INDEX as usize {
-            return Err(RegionError::LayoutMismatch);
+            return Err(RegionError::InvalidArgument(
+                "a region needs a capacity from 1 to below the index that means none",
+            ));
         }
         Ok(())
     }
@@ -116,7 +122,8 @@ impl RawRegion {
             path.as_ref(),
             raw_region_file_size(capacity, &layout),
             |ptr| unsafe { Self::init_region(ptr, capacity, &layout) },
-            |ptr| unsafe { (*(ptr as *const RegionHeader)).magic == REGION_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const RegionHeader)).magic) },
+            u64::from(REGION_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RegionError::LayoutMismatch))?;
         crate::mmf_warm::warm_mmap(&mut mmap);
@@ -142,8 +149,13 @@ impl RawRegion {
         Self::check_capacity(capacity)?;
         let total = raw_region_file_size(capacity, &layout);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(RegionError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(RegionError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         crate::mmf_warm::warm_mmap(&mut mmap);
@@ -176,20 +188,21 @@ impl RawRegion {
     fn from_region(file: File, mmap: MmapMut, capacity: usize, layout: ElementLayout) -> Result<Self, RegionError> {
         let slots_offset = raw_region_slots_offset(capacity, &layout);
         let hdr = unsafe { &*(mmap.as_ptr() as *const RegionHeader) };
-        if hdr.magic != REGION_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size != layout.slot_size as u32
-            || hdr.slots_offset != slots_offset as u32
-            || hdr.layout_tag != layout.tag
-        {
-            return Err(RegionError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", u64::from(hdr.magic), u64::from(REGION_MAGIC)),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("slot size", u64::from(hdr.slot_size), layout.slot_size as u64),
+            ("slot start", u64::from(hdr.slots_offset), slots_offset as u64),
+            ("layout tag", hdr.layout_tag, layout.tag),
+        ])
+        .map_err(RegionError::LayoutMismatch)?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             layout,
             slots_offset,
+            bump: crate::bump::Limit::new(capacity as u64),
         })
     }
 
@@ -242,7 +255,7 @@ impl RawRegion {
     pub fn free_count(&self) -> usize {
         let mut count = 0usize;
         let (_, mut idx) = unpack(self.header().free_head.load(Ordering::Acquire));
-        while idx != NIL_INDEX && count < self.capacity {
+        while idx < REGION_EXHAUSTED && count < self.capacity {
             count += 1;
             idx = self.next_link(idx as usize).load(Ordering::Acquire);
         }
@@ -314,29 +327,42 @@ impl RawRegion {
         loop {
             let head = self.header().free_head.load(Ordering::Acquire);
             let (counter, idx) = unpack(head);
-            if idx == NIL_INDEX {
-                break;
+            // Both tests compare with REGION_EXHAUSTED, so one compare's flags
+            // serve them; above it is NIL_INDEX, the empty list.
+            if idx < REGION_EXHAUSTED {
+                let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
+                let new_head = pack(counter.wrapping_add(1), next_idx);
+                if self
+                    .header()
+                    .free_head
+                    .compare_exchange(head, new_head, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    fill(self.slot_ptr(idx as usize));
+                    return Ok(idx);
+                }
+                continue;
             }
-            let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
-            let new_head = pack(counter.wrapping_add(1), next_idx);
-            if self
-                .header()
-                .free_head
-                .compare_exchange(head, new_head, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                fill(self.slot_ptr(idx as usize));
-                return Ok(idx);
+            if idx == REGION_EXHAUSTED {
+                return Err(RegionError::Full);
             }
+            break;
         }
-        let idx = self.header().bump_next.fetch_add(1, Ordering::AcqRel);
-        if idx >= self.capacity as u64 {
-            self.header().bump_next.fetch_sub(1, Ordering::AcqRel);
-            return Err(RegionError::Full);
-        }
-        let idx = idx as u32;
+        let Some(idx) = crate::bump::take64(&self.header().bump_next, &self.bump) else {
+            return self.refuse_allocate();
+        };
         fill(self.slot_ptr(idx as usize));
-        Ok(idx)
+        Ok(idx as u32)
+    }
+
+    /// The return of an allocate the bump cursor refused: marks the free-list
+    /// head exhausted. Out of line, so an allocate holds nothing across a
+    /// call.
+    #[cold]
+    #[inline(never)]
+    fn refuse_allocate(&self) -> Result<u32, RegionError> {
+        mark_exhausted(&self.header().free_head);
+        Err(RegionError::Full)
     }
 
     /// Free slot `idx`, copying the element it held into `out`, at least
@@ -430,7 +456,7 @@ mod tests {
         let b = region.allocate(&element(2)).unwrap();
         let c = region.allocate(&element(3)).unwrap();
         assert_eq!((a, b, c), (0, 1, 2));
-        assert_eq!(region.allocate(&element(4)).unwrap_err(), RegionError::Full);
+        assert!(matches!(region.allocate(&element(4)).unwrap_err(), RegionError::Full));
         assert_eq!(region.len(), 3);
         let mut out = [0u8; 24];
         region.get(b, &mut out).unwrap();
@@ -438,11 +464,11 @@ mod tests {
         region.set(b, &element(22)).unwrap();
         region.get(b, &mut out).unwrap();
         assert_eq!(out, element(22));
-        assert_eq!(region.get(NIL_INDEX, &mut out).unwrap_err(), RegionError::InvalidPtr);
-        assert_eq!(region.get(3, &mut out).unwrap_err(), RegionError::InvalidPtr);
-        assert_eq!(region.set(3, &element(1)).unwrap_err(), RegionError::InvalidPtr);
-        assert_eq!(region.allocate(&[1u8; 23]).unwrap_err(), RegionError::PayloadTooLarge);
-        assert_eq!(region.get(a, &mut [0u8; 23]).unwrap_err(), RegionError::PayloadTooLarge);
+        assert!(matches!(region.get(NIL_INDEX, &mut out).unwrap_err(), RegionError::InvalidPtr));
+        assert!(matches!(region.get(3, &mut out).unwrap_err(), RegionError::InvalidPtr));
+        assert!(matches!(region.set(3, &element(1)).unwrap_err(), RegionError::InvalidPtr));
+        assert!(matches!(region.allocate(&[1u8; 23]).unwrap_err(), RegionError::PayloadTooLarge));
+        assert!(matches!(region.get(a, &mut [0u8; 23]).unwrap_err(), RegionError::PayloadTooLarge));
         region.free(b, &mut out).unwrap();
         assert_eq!(out, element(22));
         assert_eq!(region.free_count(), 1);
@@ -468,11 +494,34 @@ mod tests {
         raw.free(q, &mut out).unwrap();
         assert_eq!(typed.free_count(), 1);
         let wrong_tag = RawRegion::open(&path, 8, ElementLayout { slot_size: 16, alignment: 1, tag: 1 });
-        assert_eq!(wrong_tag.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(wrong_tag.unwrap_err(), RegionError::LayoutMismatch(_)));
         let wrong_size = RawRegion::open(&path, 8, ElementLayout { slot_size: 8, alignment: 1, tag: 0 });
-        assert_eq!(wrong_size.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(wrong_size.unwrap_err(), RegionError::LayoutMismatch(_)));
         let wrong_capacity = RawRegion::open(&path, 4, ElementLayout { slot_size: 16, alignment: 1, tag: 0 });
-        assert_eq!(wrong_capacity.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(
+            wrong_capacity.unwrap_err(),
+            RegionError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 8, wanted: 4 })
+        ));
+    }
+
+    /// The exhausted mark lies in the region's file, so a raw handle refuses
+    /// from the mark a typed handle left, without moving the cursor, and a
+    /// slot the raw handle frees onto it is handed out to the typed one.
+    #[test]
+    fn a_raw_region_refuses_from_the_mark_a_typed_one_left() {
+        let path = tmp("mark");
+        let typed: SharedRegion<[u8; 16]> = SharedRegion::create(&path, 2).unwrap();
+        let first = typed.allocate([1; 16]).unwrap();
+        typed.allocate([2; 16]).unwrap();
+        let raw = RawRegion::open(&path, 2, ElementLayout { slot_size: 16, alignment: 1, tag: 0 }).unwrap();
+        assert!(matches!(raw.allocate(&[3; 16]), Err(RegionError::Full)));
+        assert_eq!(raw.header().bump_next.load(Ordering::Acquire), 2, "a refusal from the mark moves no counter");
+        assert_eq!(raw.free_count(), 0, "the walk stops at the mark");
+        let mut out = [0u8; 16];
+        raw.free(first.index, &mut out).unwrap();
+        assert_eq!(out, [1; 16]);
+        assert_eq!(typed.allocate([4; 16]).unwrap(), first, "the slot freed onto the mark is handed out again");
+        assert!(matches!(raw.allocate(&[5; 16]), Err(RegionError::Full)), "the list emptied back to the mark");
     }
 
     #[test]
@@ -490,18 +539,18 @@ mod tests {
         again.get(a, &mut out).unwrap();
         assert_eq!(out, element(9));
         let narrower = RawRegion::open(&path, 3, BYTES_24);
-        assert_eq!(narrower.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(narrower.unwrap_err(), RegionError::LayoutMismatch(_)));
     }
 
     #[test]
     fn an_invalid_layout_or_capacity_is_refused_before_any_file_is_touched() {
         let path = tmp("invalid");
         let empty = RawRegion::create(&path, 4, ElementLayout { slot_size: 0, alignment: 8, tag: 0 });
-        assert_eq!(empty.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(empty.unwrap_err(), RegionError::InvalidArgument(_)));
         let misaligned = RawRegion::create(&path, 4, ElementLayout { slot_size: 8, alignment: 12, tag: 0 });
-        assert_eq!(misaligned.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(misaligned.unwrap_err(), RegionError::InvalidArgument(_)));
         let no_room = RawRegion::create(&path, 0, BYTES_24);
-        assert_eq!(no_room.unwrap_err(), RegionError::LayoutMismatch);
+        assert!(matches!(no_room.unwrap_err(), RegionError::InvalidArgument(_)));
         assert!(!path.exists());
     }
 }

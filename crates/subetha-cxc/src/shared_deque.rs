@@ -56,7 +56,6 @@
 //! computation is `b & (capacity - 1)`. Each slot stores exactly
 //! `T::PAYLOAD_BYTES` rounded up to 8-byte alignment.
 
-use std::fs::File;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
@@ -102,19 +101,47 @@ pub(crate) fn prefetchw_line(addr: *const u8) {
 pub const DEQUE_MAGIC: u64 = 0x5744_4551_0000_0001;
 
 /// Errors returned by `SharedDeque` operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum DequeError {
-    Io(String),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    Io(std::io::Error),
     InvalidCapacity,
-    InvalidMagic,
-    CapacityMismatch { file_capacity: u64, requested: u64 },
-    SlotBytesMismatch { file_slot_bytes: u32, type_slot_bytes: u32 },
+    /// The file holds a deque of another shape: shorter than its header
+    /// or its slots, another magic, slots of another width, or, for a
+    /// raw deque, another element alignment or layout tag.
+    LayoutMismatch(crate::layout::Mismatch),
     Full,
     Marshal(subetha_core::MarshalError),
 }
 
+impl std::fmt::Display for DequeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io: {e}"),
+            Self::InvalidCapacity => write!(
+                f,
+                "the capacity is not a nonzero power of two, or the element layout is invalid"
+            ),
+            Self::LayoutMismatch(m) => write!(f, "a deque of another shape: {m}"),
+            Self::Full => write!(f, "the deque is full"),
+            Self::Marshal(e) => write!(f, "marshal: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for DequeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Marshal(e) => Some(e),
+            Self::InvalidCapacity | Self::LayoutMismatch(_) | Self::Full => None,
+        }
+    }
+}
+
 impl From<std::io::Error> for DequeError {
-    fn from(e: std::io::Error) -> Self { Self::Io(e.to_string()) }
+    fn from(e: std::io::Error) -> Self { Self::Io(e) }
 }
 
 impl From<subetha_core::MarshalError> for DequeError {
@@ -168,7 +195,7 @@ pub struct SharedDeque<T: Marshal> {
     mmap: MmapMut,
     capacity: usize,
     slot_bytes: usize,
-    _file: File,
+    _file: crate::region_file::MappedFile,
     _phantom: PhantomData<T>,
 }
 
@@ -214,41 +241,50 @@ impl<T: Marshal> SharedDeque<T> {
             (*header_ptr).layout_tag = 0;
         }
         mmap.flush()?;
-        Ok(Self { mmap, capacity, slot_bytes, _file: file, _phantom: PhantomData })
+        Ok(Self { mmap, capacity, slot_bytes, _file: crate::region_file::MappedFile::kept(file), _phantom: PhantomData })
     }
 
     /// Open an existing MMF-backed deque created by another handle.
     ///
     /// The caller asserts the role of "thief" - the same protocol
     /// works for any number of thief handles open at once, in any
-    /// number of processes. The header's `slot_bytes` field is
-    /// verified against `T::PAYLOAD_BYTES`; opening a deque whose
-    /// slot width does not match `T` returns
-    /// [`DequeError::SlotBytesMismatch`].
+    /// number of processes. A file shorter than its header or than the
+    /// slots the header records, or with another magic or a slot width
+    /// other than `T` needs, is [`DequeError::LayoutMismatch`] naming the
+    /// field.
     pub fn open_as_thief(path: impl AsRef<Path>) -> Result<Self, DequeError> {
         let file = crate::region_file::open_existing(path.as_ref())?;
-        let len = file.metadata()?.len() as usize;
+        let len = file.metadata()?.len();
+        let header = std::mem::size_of::<DequeHeader>() as u64;
+        if len < header {
+            return Err(DequeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length", len, header,
+            )));
+        }
         // SAFETY: the file's bytes back this process's view; the
         // owner process is the only writer of slot payloads, and we
         // are about to validate the header.
-        let mmap = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
+        let mmap = unsafe { MmapOptions::new().len(len as usize).map_mut(&file)? };
         let header_ptr = mmap.as_ptr() as *const DequeHeader;
         let (magic, capacity, slot_bytes) = unsafe {
             ((*header_ptr).magic, (*header_ptr).capacity, (*header_ptr).slot_bytes)
         };
-        if magic != DEQUE_MAGIC { return Err(DequeError::InvalidMagic); }
-        let expected_slot_bytes = slot_bytes_for::<T>();
-        if slot_bytes != expected_slot_bytes {
-            return Err(DequeError::SlotBytesMismatch {
-                file_slot_bytes: slot_bytes,
-                type_slot_bytes: expected_slot_bytes,
-            });
+        crate::layout::Mismatch::first(&[
+            ("magic", magic, DEQUE_MAGIC),
+            ("slot size", u64::from(slot_bytes), u64::from(slot_bytes_for::<T>())),
+        ])
+        .map_err(DequeError::LayoutMismatch)?;
+        let slots_end = header.saturating_add(capacity.saturating_mul(u64::from(slot_bytes)));
+        if len < slots_end {
+            return Err(DequeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length", len, slots_end,
+            )));
         }
         Ok(Self {
             mmap,
             capacity: capacity as usize,
             slot_bytes: slot_bytes as usize,
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             _phantom: PhantomData,
         })
     }
@@ -615,7 +651,37 @@ mod tests {
         let path = tmp("mismatch");
         let _o = SharedDeque::<u64>::create(&path, 16).unwrap();
         let result = SharedDeque::<u128>::open_as_thief(&path);
-        assert!(matches!(result, Err(DequeError::SlotBytesMismatch { .. })));
+        assert!(matches!(
+            result,
+            Err(DequeError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("slot size", 8, 16)
+        ));
         drop(_o);
+    }
+
+    /// A file too short for its header, or for the slots its header
+    /// records, is refused with both lengths before any slot is read.
+    #[test]
+    fn a_file_shorter_than_its_deque_is_refused_with_both_lengths() {
+        let short = tmp("short-header");
+        std::fs::write(&short, [0u8; 10]).expect("a 10-byte file");
+        assert!(matches!(
+            SharedDeque::<u64>::open_as_thief(&short),
+            Err(DequeError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("length", 10, 64)
+        ));
+
+        let cut = tmp("short-slots");
+        {
+            let _made = SharedDeque::<u64>::create(&cut, 16).expect("create");
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cut)
+            .expect("open the deque's file")
+            .set_len(100)
+            .expect("cut the slots short");
+        assert!(matches!(
+            SharedDeque::<u64>::open_as_thief(&cut),
+            Err(DequeError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("length", 100, 64 + 16 * 8)
+        ));
     }
 }

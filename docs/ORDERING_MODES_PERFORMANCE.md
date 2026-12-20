@@ -37,7 +37,7 @@ are stable across runs; absolute ns drift with system load.
 | Vyukov MPMC shape | global FIFO (shared CAS) | none | 60 | 220 | (exact by construction) |
 
 At 1P/1C the same ladder runs as a degenerate single-ring workload
-(the merge scans one head); the merge rungs land near ~120-125
+(the merge scans one head); the merge rungs land at 122-127
 ns/item while Vyukov runs at ~12 ns/item (its slot lines stay
 core-local with one producer and one consumer), every assertion
 holding.
@@ -101,8 +101,9 @@ scheduling), so one run misleads. The absolute ns run higher than the
 5700G Linux table - this is the slower part, and Windows process
 scheduling dominates the per-push backpressure - so this is not a
 cross-machine number comparison; its job is to show the stamp source
-the transport selects when invariant TSC is present. `rdtsc` reads in ~20 cycles with no coherence traffic, so it is
-the default whenever the invariant-TSC probe passes; the `SharedCounter`
+the transport selects when invariant TSC is present. `rdtsc` reads the
+core's own counter with no coherence traffic, so it is the default
+whenever the invariant-TSC probe passes; the `SharedCounter`
 stamp (a contended `fetch_add`) is the fallback, and the mandatory choice
 for `MergeStrict` total order, which needs strictly increasing stamps a
 clock cannot guarantee. Raw numbers in
@@ -120,15 +121,12 @@ claimed guarantee fails the run instead of posting a number:
 | by-stamp merge (`MergeByStamp`) | best-effort "within stamp skew": merged-order inversions are reported, not asserted - without the freshness guard (time stamps) or the watermark gate (`MergeStrict`) a lagging producer can legitimately invert |
 | stamped unordered | inversions are reported (the metric, not a violation) |
 
-This assertion discipline is what caught a real ordering hole
-during bring-up: on WSL2, a producer vCPU descheduled mid-push
-stretched the stamp-to-publish window to ~63,000 cycles - far past
-any fixed freshness window - and the merge briefly delivered a
-newer stamp first. The in-flight gate both merge modes now carry
-closes that window: producers reserve their stamp slot before reading
-the clock and finalize the watermark after the push, so the merge holds
-any candidate that an in-flight (reserved-but-unpublished) stamp
-undercuts, no matter how long the producer stalls. A separate window -
+A producer descheduled mid-push can stretch the stamp-to-publish
+window far past any fixed freshness window. The in-flight gate both
+merge modes carry closes it: producers reserve their stamp slot before
+reading the clock and finalize the watermark after the push, so the
+merge holds any candidate that an in-flight (reserved-but-unpublished)
+stamp undercuts, no matter how long the producer stalls. A separate window -
 a producer that publishes a lower stamp between the consumer's scan and
 its pop - is not covered by the in-flight gate; see
 [Exact delivery on the counter path](#exact-delivery-on-the-counter-path).

@@ -144,7 +144,7 @@ fn place(map: Result<RawBTreeMap, BTreeError>, mode: u32, out: *mut subetha_hand
 /// and `value_size`-byte values: an empty one is initialized when the file
 /// does not exist, an existing one is attached with its tree in place. A
 /// file built with another capacity, sizes or `tag` is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`, and so is one written by the Rust
+/// `SUBETHA_E_LAYOUT_MISMATCH`, and so is one written by the Rust
 /// `SharedBTreeMap`, which orders its keys by their type rather than as
 /// bytes.
 ///
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn subetha_btree_create(
 }
 
 /// Attach to the map another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

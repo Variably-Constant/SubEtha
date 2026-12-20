@@ -7,10 +7,35 @@
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
 use subetha_cxc::{NodeIndex, SharedGraph};
+
+/// Inserts timed per run, each run into a fresh structure.
+const RUN: u64 = 4096;
+
+/// Criterion's `iter_custom` body: `iters` calls of `op`, in runs of at most
+/// [`RUN`] on a structure from `fresh`. Making and dropping each structure
+/// stay out of the time, so the figure is the insert and the first touch of
+/// the memory it lands in.
+fn timed_runs<S>(iters: u64, mut fresh: impl FnMut() -> S, mut op: impl FnMut(&S, u64)) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    let mut left = iters;
+    while left > 0 {
+        let run = left.min(RUN);
+        let structure = fresh();
+        let start = Instant::now();
+        for i in 0..run {
+            op(&structure, i);
+        }
+        elapsed += start.elapsed();
+        drop(structure);
+        left -= run;
+    }
+    elapsed
+}
 
 fn tmp_base(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -29,71 +54,72 @@ fn cleanup(base: &std::path::Path) {
 }
 
 fn add_node(c: &mut Criterion) {
-    // SharedGraph has no clear(), so use file-recreate-per-iter in
-    // setup to bound the node region's growth across criterion's
-    // millions of closure invocations. The .expect() panics on
-    // overflow rather than silently returning Err.
     let base = tmp_base("add-node");
     c.bench_function("graph.add_node/mmf", |b| {
-        b.iter_batched(
-            || {
-                cleanup(&base);
-                SharedGraph::<u32, u32>::create(&base, 4096, 8).unwrap()
-            },
-            |g| {
-                g.add_node(black_box(42)).expect("graph node overflow");
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                || {
+                    cleanup(&base);
+                    SharedGraph::<u32, u32>::create(&base, RUN as usize, 8).unwrap()
+                },
+                |g, i| {
+                    black_box(g.add_node(black_box(i as u32)).unwrap());
+                },
+            )
+        });
     });
     cleanup(&base);
 
-    // Match the mmf side's growth pattern: start small, grow
-    // naturally via rehash. Pre-allocating a large capacity would
-    // page-fault on random-hash inserts and inflate the baseline.
     c.bench_function("graph.add_node/mutex_hashmap", |b| {
-        b.iter_batched(
-            || Mutex::new(HashMap::<u32, Vec<u32>>::with_capacity(16)),
-            |m| {
-                m.lock().unwrap().insert(black_box(42), Vec::new());
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                || Mutex::new(HashMap::<u32, Vec<u32>>::new()),
+                |m, i| {
+                    black_box(m.lock().unwrap().insert(black_box(i as u32), Vec::new()));
+                },
+            )
+        });
     });
 }
 
 fn add_edge(c: &mut Criterion) {
-    // Same pattern: recreate per iter to bound state. The
-    // .expect() panics on edge-region overflow rather than
-    // silently returning Err.
     let base = tmp_base("add-edge");
     c.bench_function("graph.add_edge/mmf", |b| {
-        b.iter_batched(
-            || {
-                cleanup(&base);
-                let g: SharedGraph<u32, u32> =
-                    SharedGraph::create(&base, 4, 4096).unwrap();
-                let src = g.add_node(0).unwrap();
-                let dst = g.add_node(1).unwrap();
-                (g, src, dst)
-            },
-            |(g, src, dst)| {
-                g.add_edge(src, dst, black_box(42)).expect("graph edge overflow");
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                || {
+                    cleanup(&base);
+                    let g: SharedGraph<u32, u32> =
+                        SharedGraph::create(&base, 4, RUN as usize).unwrap();
+                    let src = g.add_node(0).unwrap();
+                    let dst = g.add_node(1).unwrap();
+                    (g, src, dst)
+                },
+                |(g, src, dst), i| {
+                    black_box(g.add_edge(*src, *dst, black_box(i as u32)).unwrap());
+                },
+            )
+        });
     });
     cleanup(&base);
 
-    let m: Mutex<HashMap<u32, Vec<(u32, u32)>>> = Mutex::new({
-        let mut h = HashMap::new();
-        h.insert(0u32, Vec::new());
-        h
-    });
     c.bench_function("graph.add_edge/mutex_hashmap", |b| {
-        b.iter(|| {
-            let mut g = m.lock().unwrap();
-            g.get_mut(&0).unwrap().push((1, black_box(42)));
+        b.iter_custom(|iters| {
+            timed_runs(
+                iters,
+                || {
+                    let mut h = HashMap::<u32, Vec<(u32, u32)>>::new();
+                    h.insert(0, Vec::new());
+                    Mutex::new(h)
+                },
+                |m, i| {
+                    let mut g = m.lock().unwrap();
+                    g.get_mut(&0).unwrap().push((1, black_box(i as u32)));
+                },
+            )
         });
     });
 }

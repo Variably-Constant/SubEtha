@@ -69,11 +69,12 @@ $Families = [ordered]@{
     'Rings that change themselves' = 'CapacityRing', 'LocaleRing'
     'The sidecar'                = 'Adaptive', 'Sidecar', 'SidecarScan'
     'Order'                      = 'ReorderWindow'
-    'Shared state'               = 'Atomic', 'Cell', 'Vec', 'Slab', 'HashMap', 'BTreeMap', 'LinkedList', 'Deque',
+    'Shared state'               = 'Atomic', 'AtomicU32', 'AtomicBool', 'Cell', 'Vec', 'Slab', 'HashMap', 'BTreeMap', 'LinkedList', 'Deque',
                                    'Stack', 'Arena', 'Region', 'FrameRegion', 'BitVec', 'SharedArc', 'LazyValue',
                                    'HandleTable', 'Graph', 'Universal', 'Tower', 'TopologyMap'
-    'State with a history'       = 'VersionChain', 'VersionedSlab', 'VersionedMap', 'LanedMap', 'Epochs', 'TimePointTile'
-    'Coordination'               = 'RWLock', 'Semaphore', 'Condvar', 'Condition', 'OwnerLease', 'Heartbeat',
+    'State with a history'       = 'VersionChain', 'VersionedSlab', 'VersionedMap', 'LanedMap', 'VersionedIndex', 'Epochs', 'TimePointTile',
+                                   'ForkArena'
+    'Coordination'               = 'Condvar', 'Condition', 'Heartbeat',
                                    'EpochBarrier', 'LeaderElection', 'HolderTable', 'FenceClock', 'NotifierSet'
     'Probabilistic'              = 'BloomFilter', 'BlockedBloomFilter', 'CountMinSketch', 'HyperLogLog', 'Histogram',
                                    'RateLimiter', 'Reservoir', 'TinyBloom', 'FineBloom', 'BloomSize', 'SketchSize', 'LruCache'

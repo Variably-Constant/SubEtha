@@ -23,7 +23,7 @@ use subetha_cxc::shared_versioned_slab::{SharedVersionedSlab, VersionedSlabError
 
 use crate::error::{
     fail, SUBETHA_E_BUFFER_TOO_SMALL, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_MAP_KEY_ABSENT,
-    SUBETHA_E_RING_IO, SUBETHA_E_WOULD_BLOCK, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
+    SUBETHA_E_IO, SUBETHA_E_WOULD_BLOCK, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_VERSIONED_SLAB};
 use crate::ring::{bytes, text};
@@ -176,8 +176,8 @@ fn code_for(e: VersionedSlabError) -> i32 {
             SUBETHA_E_WOULD_BLOCK,
             "every version in the slot is still reachable by a pin, so none can be dropped",
         ),
-        VersionedSlabError::Slab(e) => fail(SUBETHA_E_RING_IO, format!("slab: {e}")),
-        VersionedSlabError::Epochs(e) => fail(SUBETHA_E_RING_IO, format!("epoch table: {e}")),
+        VersionedSlabError::Slab(e) => fail(SUBETHA_E_IO, format!("slab: {e}")),
+        VersionedSlabError::Epochs(e) => fail(SUBETHA_E_IO, format!("epoch table: {e}")),
     }
 }
 
@@ -348,7 +348,7 @@ pub unsafe extern "C" fn subetha_versioned_slab_create_default(
 }
 
 /// Attach to the slab and epoch table another process created; both files
-/// must exist. `SUBETHA_E_RING_IO` names an absent one.
+/// must exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `slab_path` and `epochs_path` are NUL-terminated UTF-8 strings; `out`

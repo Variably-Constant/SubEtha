@@ -15,7 +15,7 @@ because the length is the part a reader cannot guess: a ring hands
 back a whole slot, payload then zeros, rather than only what was
 pushed.
 
-Captured from a wheel carrying ['sens', 'tcp', 'quic'], on a standard interpreter.
+Captured from a wheel carrying ['sens'], on a standard interpreter.
 
 Which transports a wheel carries is a build-time choice: the
 Sens-O-Matic link is always there and each bridge is present only
@@ -80,6 +80,31 @@ remove(k)           -> bytes[8] : 70, 0, 0, 0, 0, 0, 0, 0
 get(k) after remove -> None
 ```
 
+### A set: what an insert answers, and what a move does to the version
+
+```python
+s = subetha.Universal(f"{root}/set", capacity=64)
+out("insert(7)           ", s.insert(7))
+out("insert(7) again     ", s.insert(7))
+out("insert_many([7,8,9])", s.insert_many([7, 8, 9]))
+out("strategy, version   ", (s.strategy, s.version))
+s.migrate_to("map")
+out("after migrate_to    ", (s.strategy, s.version))
+s.clear()
+out("after clear         ", (s.strategy, s.version, len(s)))
+```
+
+Answers:
+
+```
+insert(7)           -> True
+insert(7) again     -> False
+insert_many([7,8,9])-> 2
+strategy, version   -> ('list', 0)
+after migrate_to    -> ('map', 1)
+after clear         -> ('map', 2, 0)
+```
+
 ## Rings
 
 ### A ring: what recv actually hands back
@@ -138,43 +163,28 @@ pin.scan_from(...,1)-> (list, 1 item(s):
 
 ## Coordination
 
-### A lock hold, and what a refused one looks like
+### Claiming a role, and what a refused claim looks like
 
 ```python
-lock = subetha.RWLock(f"{root}/lock")
-held = lock.write()
-out("write()             ", held)
-out("readers             ", lock.readers)
-out("try_write() held    ", lock.try_write())
-out("write_for(0.2) held ", lock.write_for(0.2))
-held.release()
-out("try_write() free    ", lock.try_write() is not None)
+election = subetha.LeaderElection(f"{root}/leader")
+out("try_claim()         ", election.try_claim())
+out("am_i_leader()       ", election.am_i_leader())
+other = election.leader + 1
+out("try_claim(other)    ", election.try_claim(pid=other))
+out("beat()              ", election.beat())
+out("step_down()         ", election.step_down())
+out("leader              ", election.leader)
 ```
 
 Answers:
 
 ```
-write()             -> <Hold>
-readers             -> 0
-try_write() held    -> None
-write_for(0.2) held -> None
-try_write() free    -> True
-```
-
-### A hold as a context manager
-
-```python
-lock = subetha.RWLock(f"{root}/lock2")
-with lock.write() as held:
-    out("inside the block    ", (held, lock.readers))
-out("after the block     ", lock.try_write() is not None)
-```
-
-Answers:
-
-```
-inside the block    -> (<Hold>, 0)
-after the block     -> True
+try_claim()         -> True
+am_i_leader()       -> True
+try_claim(other)    -> False
+beat()              -> True
+step_down()         -> True
+leader              -> None
 ```
 
 ## Probabilistic
@@ -213,10 +223,8 @@ out("boundary_note()     ", subetha.boundary_note())
 Answers:
 
 ```
-transports          -> list, 3 item(s):
+transports          -> list, 1 item(s):
   'sens'
-  'tcp'
-  'quic'
 free_threaded       -> False
 boundary_note()     -> 'a call from Python costs tens to hundreds of nanoseconds; the C ABI boundary underneath costs about 7'
 ```

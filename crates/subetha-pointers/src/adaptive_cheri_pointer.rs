@@ -90,6 +90,10 @@
 //! `narrow` that would misalign it returns
 //! [`CapabilityError::Misaligned`].
 //!
+//! Sealing is cooperative: `unsealed` takes no authority, and a
+//! capability a `narrow` returns starts unsealed whatever the one it
+//! came from is.
+//!
 //! Adjacent capability-like hardware features: Arm PAC (Pointer
 //! Authentication Codes), Arm MTE (Memory Tagging Extension), SPARC
 //! ADI (Application Data Integrity).
@@ -116,6 +120,22 @@ pub enum CapabilityError {
     /// The capability's address is not aligned for `T`.
     Misaligned,
 }
+
+impl std::fmt::Display for CapabilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBounds => write!(f, "the access falls outside the capability's region"),
+            Self::PermissionDenied => {
+                write!(f, "the capability's permissions do not allow the access")
+            }
+            Self::Sealed => write!(f, "the capability is sealed"),
+            Self::AddressOverflow => write!(f, "the region's end overflows the address space"),
+            Self::Misaligned => write!(f, "the address is not aligned for the type"),
+        }
+    }
+}
+
+impl std::error::Error for CapabilityError {}
 
 const SEALED_BIT: u32 = 1 << 31;
 const WRITE_BIT: u32 = CapabilityPermission::Write as u32;

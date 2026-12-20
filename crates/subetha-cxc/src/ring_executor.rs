@@ -29,7 +29,7 @@
 //! ([`crate::cpu_affinity`]); on a host without an affinity API they
 //! run unpinned.
 //!
-//! # Why this answers "uncapped consumers"
+//! # Uncapped consumers
 //!
 //! WORKERS are the hardware parallelism - a small, fixed cap matched to
 //! the machine. Tasks are unbounded: they are `Arc<Task>` handles

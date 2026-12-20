@@ -1,15 +1,18 @@
 //! `dgram`: a pluggable datagram backend for the RLC transport.
 //!
 //! The transport's wire I/O normally runs on a plain `std::net::UdpSocket`.
-//! `DgramSock` wraps that socket and, on Linux, transparently upgrades it to
-//! an **io_uring**-backed datagram socket - the kernel async submission /
-//! completion ring drives batched `recvmsg` / `sendmsg`, cutting the
-//! syscall-per-packet overhead of the hot loop. The backend is:
+//! `DgramSock` wraps that socket and, on Linux targets the io-uring crate
+//! has bindings for (x86_64, aarch64, riscv64, loongarch64 and powerpc64),
+//! transparently upgrades it to an **io_uring**-backed datagram socket - the
+//! kernel async submission / completion ring drives batched `recvmsg` /
+//! `sendmsg`, cutting the syscall-per-packet overhead of the hot loop. The
+//! backend is:
 //!
 //! - **auto-detected** at runtime: `DgramSock::wrap` tries the io_uring
 //!   backend and silently falls back to the plain `UdpSocket` when io_uring
-//!   is unavailable (old kernel, container, or any non-Linux target), so the
-//!   transport works everywhere and uses the ring only where it exists; and
+//!   is unavailable (old kernel, container, another Linux architecture, or
+//!   any non-Linux target), so the transport works everywhere and uses the
+//!   ring only where it exists; and
 //! - **overridable** via the `SUBETHA_DGRAM` env var (`iouring` forces the
 //!   ring - and warns if it is unavailable rather than silently degrading -
 //!   `udp` forces the plain socket), so a test can prove the ring path is
@@ -38,7 +41,8 @@ use crate::unbounded_queue::UnboundedQueue;
 pub enum DgramBackend {
     /// Plain `std::net::UdpSocket` (the universal fallback).
     Udp,
-    /// io_uring-backed batched `recvmsg`/`sendmsg` (Linux, when available).
+    /// io_uring-backed batched `recvmsg`/`sendmsg` (Linux on the
+    /// architectures the io-uring crate has bindings for, when available).
     IoUring,
     /// NIC-bypass via a `WireSocket` (AF_XDP on Linux, netmap on FreeBSD, BPF on macOS):
     /// the transport's datagrams ride raw Ethernet+IPv4+UDP frames, bypassing
@@ -57,7 +61,7 @@ pub enum DgramBackend {
 #[allow(clippy::large_enum_variant)]
 enum Inner {
     Udp(UdpSocket),
-    #[cfg(target_os = "linux")]
+    #[cfg(subetha_io_uring)]
     IoUring(linux_iou::IoUringDgram),
     #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     Wire(wire_backend::WireDgram),
@@ -203,7 +207,7 @@ pub enum DropReport {
 
 /// Per-socket kernel drop state.
 ///
-/// The count is meaningful only when [`read`](Self::read) answers
+/// The count is meaningful only when [`read`](Self::read) returns
 /// [`DropReport::Exact`]. A host that cannot count leaves it zero and says
 /// so, rather than letting silence read as none.
 #[derive(Debug, Default)]
@@ -261,14 +265,15 @@ pub struct DgramSock {
 impl DgramSock {
     /// Wrap a bound `UdpSocket`, auto-detecting the io_uring backend. Honors
     /// `SUBETHA_DGRAM` (`iouring` / `udp`); otherwise prefers io_uring on
-    /// Linux and falls back to plain UDP when the ring cannot be created.
+    /// Linux on the io-uring crate's architectures and falls back to plain
+    /// UDP when the ring cannot be created.
     fn of(inner: Inner) -> Self {
         Self { inner, drops: DropTally::new() }
     }
 
     /// Datagrams this socket's kernel dropped for a full receive buffer,
     /// and what the count is worth here. Only the plain-UDP path observes
-    /// them; the io_uring and wire backends answer
+    /// them; the io_uring and wire backends return
     /// [`DropReport::Unknown`], since neither carries the kernel's report.
     pub fn kernel_drops(&self) -> (u64, DropReport) {
         match &self.inner {
@@ -322,7 +327,7 @@ impl DgramSock {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(subetha_io_uring)]
         {
             let force_ring = forced.as_deref() == Some("iouring");
             match linux_iou::IoUringDgram::new(sock) {
@@ -339,9 +344,11 @@ impl DgramSock {
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(subetha_io_uring))]
         {
-            drop(forced);
+            if forced.as_deref() == Some("iouring") {
+                eprintln!("SUBETHA_DGRAM=iouring requested but this target has no io_uring backend; using plain UDP");
+            }
             Self::of(Inner::Udp(sock))
         }
     }
@@ -427,7 +434,7 @@ impl DgramSock {
     /// Zero on every other backend, which have no ring to re-arm.
     pub fn rearm_failures(&self) -> u64 {
         match &self.inner {
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(u) => u.rearm_failures(),
             #[cfg(all(
                 feature = "wire-locale",
@@ -484,7 +491,7 @@ impl DgramSock {
     pub fn backend(&self) -> DgramBackend {
         match &self.inner {
             Inner::Udp(_) => DgramBackend::Udp,
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(_) => DgramBackend::IoUring,
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(_) => DgramBackend::Wire,
@@ -495,7 +502,7 @@ impl DgramSock {
     pub fn send_to(&self, buf: &[u8], addr: SocketAddr) -> io::Result<usize> {
         match &self.inner {
             Inner::Udp(s) => s.send_to(buf, addr),
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => d.send_to(buf, addr),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(d) => d.send_to(buf, addr),
@@ -511,6 +518,7 @@ impl DgramSock {
         use std::os::unix::io::AsRawFd;
         match &self.inner {
             Inner::Udp(s) => Some(s.as_raw_fd()),
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => Some(d.raw_fd()),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(_) => None,
@@ -544,7 +552,7 @@ impl DgramSock {
     pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match &self.inner {
             Inner::Udp(s) => s.recv_from(buf),
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => d.recv_with_kts(buf).map(|(n, a, _)| (n, a)),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(d) => d.recv_with_kts(buf).map(|(n, a, _)| (n, a)),
@@ -556,7 +564,7 @@ impl DgramSock {
     pub fn recv_with_kts(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, Option<i128>)> {
         match &self.inner {
             Inner::Udp(s) => udp_recv_with_kts(s, buf, &self.drops),
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => d.recv_with_kts(buf),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(d) => d.recv_with_kts(buf),
@@ -567,7 +575,7 @@ impl DgramSock {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         match &self.inner {
             Inner::Udp(s) => s.local_addr(),
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => d.local_addr(),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(d) => d.local_addr(),
@@ -578,7 +586,7 @@ impl DgramSock {
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
         match &self.inner {
             Inner::Udp(s) => s.set_nonblocking(nb),
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             Inner::IoUring(d) => d.set_nonblocking(nb),
             #[cfg(all(feature = "wire-locale", any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
             Inner::Wire(d) => d.set_nonblocking(nb),
@@ -693,7 +701,7 @@ pub(crate) fn udp_recv_with_kts(
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control.len();
+    msg.msg_controllen = control.len() as _;
     let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, 0) };
     if n < 0 {
         return Err(io::Error::last_os_error());
@@ -896,7 +904,7 @@ fn linux_gso_send(fd: i32, batch: &[u8], seg_size: u16, addr: SocketAddr) -> io:
 // Linux io_uring datagram backend.
 // ---------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(subetha_io_uring)]
 mod linux_iou {
     use super::{parse_timestamp, sockaddr_to_socketaddr, socketaddr_to_sockaddr};
     use std::collections::VecDeque;
@@ -916,8 +924,9 @@ mod linux_iou {
 
     /// A self-referential `recvmsg` context: the `msghdr` points at the addr
     /// / iov / control / buf fields of the same heap box, so the box must
-    /// never move while an SQE referencing it is in flight (it lives in the
-    /// `recv` Vec for the socket's lifetime).
+    /// never move, or be freed, while an SQE referencing it is in flight. It
+    /// lives in the `recv` Vec, which [`RecvState`]'s drop frees only once
+    /// every receive queued into it has posted its completion.
     struct RecvCtx {
         addr: libc::sockaddr_storage,
         iov: libc::iovec,
@@ -940,7 +949,7 @@ mod linux_iou {
             self.msghdr.msg_iov = std::ptr::addr_of_mut!(self.iov);
             self.msghdr.msg_iovlen = 1;
             self.msghdr.msg_control = self.control.as_mut_ptr() as *mut libc::c_void;
-            self.msghdr.msg_controllen = CONTROL_CAP;
+            self.msghdr.msg_controllen = CONTROL_CAP as _;
         }
     }
 
@@ -960,6 +969,9 @@ mod linux_iou {
         // vec_box lint assumes the boxing is unnecessary - it is not here).
         #[allow(clippy::vec_box)]
         recv: Vec<Box<RecvCtx>>,
+        /// Whether each context has a receive queued whose completion has
+        /// not been reaped, which the kernel may still write into it.
+        in_flight: Vec<bool>,
         ready: VecDeque<usize>,
         ready_len: Vec<usize>,
     }
@@ -970,6 +982,9 @@ mod linux_iou {
         // Boxed for the same stable-address reason as `RecvState::recv`.
         #[allow(clippy::vec_box)]
         send: Vec<Box<SendCtx>>,
+        /// Whether each context has a send queued whose completion has not
+        /// been reaped, which the kernel may still read from it.
+        in_flight: Vec<bool>,
         free_send: Vec<usize>,
     }
 
@@ -1002,11 +1017,13 @@ mod linux_iou {
             let e = opcode::RecvMsg::new(types::Fd(fd), msg)
                 .build()
                 .user_data(idx as u64);
-            // SAFETY: the msghdr + buffers live in the boxed ctx for the
-            // socket's lifetime; the ctx is not reused until this op completes.
+            // SAFETY: the msghdr and buffers live in the boxed ctx, which is
+            // not reused until this op completes and which the state's drop
+            // frees only once it has.
             if unsafe { self.ring.submission().push(&e) }.is_err() {
                 return Err(io::Error::other("io_uring SQ full (recv)"));
             }
+            self.in_flight[idx] = true;
             Ok(())
         }
 
@@ -1024,7 +1041,82 @@ mod linux_iou {
         /// Return every completed send's context to the free list.
         fn reap(&mut self) {
             for cqe in self.ring.completion() {
-                self.free_send.push(cqe.user_data() as usize);
+                let idx = cqe.user_data() as usize;
+                self.in_flight[idx] = false;
+                self.free_send.push(idx);
+            }
+        }
+    }
+
+    /// User data of the cancels [`settle`] queues; an operation's own user
+    /// data is its context's index, below this.
+    const CANCEL: u64 = u64::MAX;
+
+    /// Cancels every operation `in_flight` marks on `ring` and waits until
+    /// each has posted its completion, clearing its mark. Until then the
+    /// kernel may still write a datagram into the operation's context or
+    /// read one from it, even once the ring's descriptor is closed, since a
+    /// ring's teardown cancels its operations only later. An error is the
+    /// ring failing first, and an operation may then still complete.
+    fn settle(ring: &mut IoUring, in_flight: &mut [bool]) -> io::Result<()> {
+        let mut cancelled = false;
+        loop {
+            for cqe in ring.completion() {
+                let tag = cqe.user_data();
+                if tag != CANCEL {
+                    in_flight[tag as usize] = false;
+                }
+            }
+            if !in_flight.contains(&true) {
+                return Ok(());
+            }
+            if !cancelled {
+                for (idx, &busy) in in_flight.iter().enumerate() {
+                    if !busy {
+                        continue;
+                    }
+                    let cancel = opcode::AsyncCancel::new(idx as u64).build().user_data(CANCEL);
+                    // SAFETY: a cancel names its target by user data and
+                    // points at no memory.
+                    if unsafe { ring.submission().push(&cancel) }.is_err() {
+                        // A full queue goes to the kernel first.
+                        ring.submit()?;
+                        // SAFETY: as above.
+                        if unsafe { ring.submission().push(&cancel) }.is_err() {
+                            return Err(io::Error::other("io_uring SQ full (cancel)"));
+                        }
+                    }
+                }
+                cancelled = true;
+            }
+            match ring.submit_and_wait(1) {
+                Ok(_) => {}
+                // A signal, or completions the kernel holds past a full
+                // queue: the next pass reaps them and waits again.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(libc::EBUSY) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    impl Drop for RecvState {
+        fn drop(&mut self) {
+            if let Err(e) = settle(&mut self.ring, &mut self.in_flight) {
+                // A receive may still complete into its context, so the
+                // contexts are leaked rather than freed under it.
+                eprintln!("subetha: a datagram socket's io_uring receives could not all be ended ({e}); their buffers are leaked");
+                std::mem::forget(std::mem::take(&mut self.recv));
+            }
+        }
+    }
+
+    impl Drop for SendState {
+        fn drop(&mut self) {
+            if let Err(e) = settle(&mut self.ring, &mut self.in_flight) {
+                // A send may still read from its context, so the contexts
+                // are leaked rather than freed under it.
+                eprintln!("subetha: a datagram socket's io_uring sends could not all be ended ({e}); their buffers are leaked");
+                std::mem::forget(std::mem::take(&mut self.send));
             }
         }
     }
@@ -1043,6 +1135,7 @@ mod linux_iou {
             let mut recv = RecvState {
                 ring: recv_ring,
                 recv: (0..RECV_DEPTH).map(|_| RecvCtx::boxed()).collect(),
+                in_flight: vec![false; RECV_DEPTH],
                 ready: VecDeque::new(),
                 ready_len: vec![0usize; RECV_DEPTH],
             };
@@ -1052,6 +1145,7 @@ mod linux_iou {
             let send = SendState {
                 ring: send_ring,
                 send: (0..SEND_DEPTH).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect(),
+                in_flight: vec![false; SEND_DEPTH],
                 free_send: (0..SEND_DEPTH).collect(),
             };
             Ok(Self {
@@ -1093,6 +1187,7 @@ mod linux_iou {
                 st.ring.completion().map(|cqe| (cqe.user_data(), cqe.result())).collect();
             for (ud, res) in completed {
                 let idx = ud as usize;
+                st.in_flight[idx] = false;
                 if res >= 0 {
                     st.ready_len[idx] = res as usize;
                     st.ready.push_back(idx);
@@ -1183,13 +1278,41 @@ mod linux_iou {
             let e = opcode::SendMsg::new(types::Fd(self.fd), msg)
                 .build()
                 .user_data(idx as u64);
-            // SAFETY: the msghdr + buffers live in the boxed send ctx; the ctx
-            // is not reused until this op completes (it left free_send).
+            // SAFETY: the msghdr and buffers live in the boxed send ctx, which
+            // is not reused until this op completes (it left free_send) and
+            // which the state's drop frees only once it has.
             if unsafe { st.ring.submission().push(&e) }.is_err() {
+                st.free_send.push(idx);
                 return Err(io::Error::other("io_uring SQ full (send)"));
             }
+            st.in_flight[idx] = true;
             st.ring.submit()?;
             Ok(data.len())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::IoUringDgram;
+        use std::net::UdpSocket;
+
+        /// A dropped receiver leaves nothing of its socket with the kernel:
+        /// its queued receives have completed before its contexts are
+        /// freed, so none of them still holds the socket, and its port
+        /// binds again at once.
+        #[test]
+        fn a_dropped_receiver_gives_its_port_back_at_once() {
+            let sock = UdpSocket::bind("127.0.0.1:0").expect("a socket");
+            let addr = sock.local_addr().expect("its address");
+            let dgram = match IoUringDgram::new(sock) {
+                Ok(dgram) => dgram,
+                Err((_sock, e)) => {
+                    eprintln!("no io_uring on this host, so no receiver to drop: {e}");
+                    return;
+                }
+            };
+            drop(dgram);
+            UdpSocket::bind(addr).expect("the port binds again once the receiver drops");
         }
     }
 }
@@ -1424,8 +1547,8 @@ mod wire_backend {
     /// `netmap:em0`) on FreeBSD.
     pub struct WireDgram {
         /// The wire, held by one caller at a time. A caller that finds it
-        /// out with another reads `WouldBlock`, the answer a non-blocking
-        /// socket gives while it cannot take a datagram, and retries.
+        /// out with another reads `WouldBlock`, the error a non-blocking
+        /// socket returns while it cannot take a datagram, and retries.
         wire: TakeSlot<Wire>,
         local_ip: [u8; 4],
         local_mac: [u8; 6],

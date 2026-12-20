@@ -36,8 +36,8 @@
 
 mod common;
 mod coordination;
+mod fork_arena;
 mod frontdoor;
-mod locks;
 mod pipeline;
 mod primitives;
 mod rings;
@@ -54,6 +54,8 @@ pwrs::export_module! {
     name: "SubEtha",
     cmdlets: [
         primitives::NewSubEthaAtomic, primitives::OpenSubEthaAtomic,
+        primitives::NewSubEthaAtomicU32, primitives::OpenSubEthaAtomicU32,
+        primitives::NewSubEthaAtomicBool, primitives::OpenSubEthaAtomicBool,
         primitives::NewSubEthaRegion, primitives::OpenSubEthaRegion,
         primitives::NewSubEthaCell, primitives::OpenSubEthaCell,
         primitives::NewSubEthaVec, primitives::OpenSubEthaVec,
@@ -77,6 +79,7 @@ pwrs::export_module! {
         structures::NewSubEthaBTreeMap, structures::OpenSubEthaBTreeMap,
         structures::NewSubEthaHashMap, structures::OpenSubEthaHashMap,
         structures::NewSubEthaMpscPool, structures::NewSubEthaMpmcGrid,
+        fork_arena::NewSubEthaForkArena, fork_arena::OpenSubEthaForkArena, fork_arena::RemoveSubEthaForkArena,
         coordination::NewSubEthaNotifierSet,
         coordination::NewSubEthaLeaderElection, coordination::OpenSubEthaLeaderElection,
         coordination::NewSubEthaHolderTable, coordination::OpenSubEthaHolderTable,
@@ -85,9 +88,6 @@ pwrs::export_module! {
         coordination::NewSubEthaCondvar, coordination::OpenSubEthaCondvar, coordination::WaitSubEthaCondition,
         coordination::NewSubEthaFenceClock, coordination::OpenSubEthaFenceClock,
         coordination::NewSubEthaEpochs, coordination::OpenSubEthaEpochs,
-        locks::NewSubEthaRWLock, locks::OpenSubEthaRWLock,
-        locks::NewSubEthaSemaphore, locks::OpenSubEthaSemaphore,
-        locks::NewSubEthaOwnerLease, locks::OpenSubEthaOwnerLease,
         sketches::NewSubEthaBloomFilter, sketches::OpenSubEthaBloomFilter, sketches::MeasureSubEthaBloomSize,
         sketches::NewSubEthaBlockedBloomFilter, sketches::OpenSubEthaBlockedBloomFilter,
         sketches::NewSubEthaHyperLogLog, sketches::OpenSubEthaHyperLogLog,
@@ -102,9 +102,10 @@ pwrs::export_module! {
         versioned::NewSubEthaVersionedSlab, versioned::OpenSubEthaVersionedSlab,
         versioned::NewSubEthaVersionedMap, versioned::OpenSubEthaVersionedMap,
         versioned::NewSubEthaLanedMap, versioned::OpenSubEthaLanedMap,
+        versioned::NewSubEthaVersionedIndex, versioned::OpenSubEthaVersionedIndex, versioned::RemoveSubEthaVersionedIndex,
         versioned::NewSubEthaTopologyMap, versioned::OpenSubEthaTopologyMap,
         versioned::NewSubEthaGraph, versioned::OpenSubEthaGraph,
-        versioned::NewSubEthaUniversal, versioned::OpenSubEthaUniversal,
+        versioned::NewSubEthaUniversal, versioned::OpenSubEthaUniversal, versioned::RemoveSubEthaUniversal,
         versioned::NewSubEthaTower, versioned::OpenSubEthaTower,
         frontdoor::NewSubEthaChannel, frontdoor::OpenSubEthaChannel,
         frontdoor::NewSubEthaAdaptiveQueue,
@@ -123,26 +124,30 @@ pwrs::export_module! {
         sidecar::InvokeSubEthaSidecarScan,
     ],
     classes: [
-        common::StampedItem, common::ClockReading,
-        primitives::Atomic, primitives::Region, primitives::Cell, primitives::SharedVec, primitives::SharedArc,
+        common::StampedItem, common::ClockReading, common::UnlinkReport,
+        primitives::Atomic, primitives::AtomicU32, primitives::AtomicBool,
+        primitives::Region, primitives::Cell, primitives::CellReading, primitives::CellWrite,
+        primitives::SharedVec, primitives::SharedArc,
         primitives::LazyValue, primitives::BitVec,
-        rings::PackedItems, rings::SpscRing, rings::BroadcastRing, rings::CapacityRing, rings::LocaleRing, rings::Ring,
-        rings::OrderedReceiver, rings::ReorderWindow, rings::Stack, rings::Deque, rings::PubSub, rings::Subscriber,
+        rings::PackedItems, rings::RingItem, rings::SpscRing, rings::BroadcastRing, rings::CapacityRing, rings::LocaleRing, rings::Ring,
+        rings::RingCloser, rings::OrderedReceiver, rings::ReorderWindow, rings::Stack, rings::Deque, rings::PubSub, rings::Subscriber,
         rings::LamportProducer, rings::LamportConsumer, rings::FrameRegion,
         structures::Arena, structures::LinkedList, structures::Slab, structures::Pair, structures::BTreeMap,
         structures::Exchange, structures::HashMap,
         structures::MpscProducer, structures::MpscConsumer, structures::MpscPool,
         structures::MpmcProducer, structures::MpmcConsumer, structures::MpmcGrid,
+        fork_arena::ForkArena, fork_arena::ForkHandle, fork_arena::ForkSnapshot, fork_arena::SharedForkHandle,
+        fork_arena::ForkSweep, fork_arena::ForkInUse,
         coordination::NotifierSet, coordination::Notifier, coordination::LeaderElection, coordination::HolderTable,
         coordination::HeartbeatSlot, coordination::Heartbeat, coordination::EpochBarrier, coordination::Condvar,
         coordination::FenceClock, coordination::EpochTicket, coordination::Epochs,
-        locks::RWLock, locks::Hold, locks::Semaphore, locks::PermitHold, locks::OwnerLease, locks::LeaseHold,
         sketches::BloomSize, sketches::SketchSize, sketches::BloomFilter, sketches::BlockedBloomFilter,
         sketches::HyperLogLog, sketches::CountMinSketch, sketches::Histogram, sketches::RateLimiter, sketches::LruCache,
         versioned::Reservoir, versioned::HandleTable, versioned::TileEntry, versioned::TimePointTile,
         versioned::Versioned, versioned::VersionChain, versioned::SlotVersion, versioned::VersionedSlab, versioned::SlabPin,
         versioned::Entry, versioned::Scan, versioned::VersionedMap, versioned::MapPin,
         versioned::LanedMap, versioned::LaneClaim, versioned::LanedPin,
+        versioned::VersionedIndex, versioned::IndexPin, versioned::IndexTicket,
         versioned::FanCount, versioned::TopologyMap, versioned::Neighbor, versioned::Graph,
         versioned::OpCounts, versioned::Universal, versioned::Tower,
         frontdoor::Channel, frontdoor::Traffic, frontdoor::AdaptiveQueue, frontdoor::WorkQueue, frontdoor::KvMap,

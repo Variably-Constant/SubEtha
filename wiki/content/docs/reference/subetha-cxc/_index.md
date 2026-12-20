@@ -12,7 +12,8 @@ cross-process (two processes open the same file and the kernel
 page-aliases them), and disk-persistent (the file survives a
 process restart). The crate is one of two primitive families on
 the shared substrate; the other is
-[`subetha-pointers`](../subetha-pointers/) for the workload axis.
+[`subetha-pointers`](../subetha-pointers/), the exotic pointer types
+(umbra, Bloom, K-step, versioned and others).
 
 Roughly forty primitives, grouped into the categories below, each
 group summarized on its own page.
@@ -28,9 +29,9 @@ group summarized on its own page.
 | Atomics | [shared-atomic.md](shared-atomic.md) | `SharedAtomicU32`, `SharedAtomicU64`, `SharedAtomicBool` |
 | Cells | [shared-cell.md](shared-cell.md) | `SharedCell`, `SharedOnceCell` |
 | Caches | [shared-lru-cache.md](shared-lru-cache.md) | `SharedLRUCache` |
-| Locks | [shared-locks.md](shared-locks.md) | `SharedRWLock`, `SharedSemaphore`, `SharedRateLimiter`, `SharedFenceClock` |
+| Rate limits and clocks | [shared-locks.md](shared-locks.md) | `SharedRateLimiter`, `SharedFenceClock` |
 | Sketches and arenas | [shared-sketches.md](shared-sketches.md) | `SharedBitVec`, `SharedBloomFilter`, `SharedBlockedBloomFilter`, `SharedCountMinSketch`, `SharedHyperLogLog`, `SharedHistogram`, `SharedReservoirSampler`, `SharedStringArena`, `SharedHandleTable` |
-| Ownership | [ownership.md](ownership.md) | `OwnerLease`, `SharedLeaderElection`, `LazyConfig` |
+| Ownership | [ownership.md](ownership.md) | `SharedLeaderElection`, `LazyConfig` |
 | Coordination | [coordination.md](coordination.md) | `HeartbeatTable`, `EpochBarrier`, `FailoverWatchdog`, and the rest of the coordination layer |
 | Alphabetical index | [index-all.md](index-all.md) | every primitive linked to its source-tree doc |
 | Cross-platform benchmarks | [cross-platform-benchmarks.md](cross-platform-benchmarks.md) | per-primitive medians across Zen+/Zen2/Zen3 and Windows/Linux/FreeBSD |
@@ -94,9 +95,7 @@ println!("ops_observed = {}", stats.ops_observed);
 ```
 
 The bare `create` / `open` constructors return the unregistered
-type; the `SidecarBox::new` wrap is the registration step. This
-is opposite to the `subetha-pointers` adaptive primitives,
-which return `SidecarBox<Self>` directly.
+type; the `SidecarBox::new` wrap is the registration step.
 
 ## Op_kind constants
 

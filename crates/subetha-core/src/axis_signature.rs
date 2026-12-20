@@ -3,15 +3,13 @@
 //! (deque variants) and the exotic-pointer domain.
 //!
 //! Every variant in the MMF-deque family and every exotic pointer
-//! type has a constrained **direction signature**: the set of axis
-//! values it engages at a non-default value. The dispatcher routes
-//! per call by satisfying the workload's required signature against
-//! the available variants' signatures.
-//!
-//! This module names the axes of the design cube and defines the
-//! `AxisMask` bitmask type that lets variants declare their
-//! engagement on each axis. The dispatcher tests
-//! `provided.satisfies(required)` to pick a routable variant.
+//! type has a direction signature: the set of axes it engages at a
+//! non-default value. This module names the axes of the design cube
+//! and defines the `AxisMask` bitmask in which a variant declares its
+//! signature. `subetha-cxc`'s deque dispatcher routes each call to a
+//! variant whose signature satisfies the workload's required one,
+//! `provided.satisfies(required)`; the pointer types declare theirs,
+//! which their tests compare and nothing routes on.
 //!
 //! ## The deque-domain axes (bits 0..=5)
 //!
@@ -213,8 +211,7 @@ impl AxisMask {
     }
 
     /// Hamming distance between two signatures: how many axes
-    /// differ. This is the cube-distance the dispatcher pays when
-    /// routing a workload to a non-perfect-match variant.
+    /// differ.
     #[inline(always)]
     pub const fn distance(self, other: AxisMask) -> u32 {
         (self.0 ^ other.0).count_ones()
@@ -240,7 +237,7 @@ impl fmt::Display for AxisMask {
 
 /// Cross-axis fusions a variant implements. Each fusion is an
 /// `AxisMask` of two or three axes whose state is packed into one
-/// atomic word (for ≤8 B fusion) or one 64-byte cache-line publish
+/// atomic word (for a fusion of at most 8 bytes) or one 64-byte cache-line publish
 /// (for MOVDIR64B-based corner fusion).
 ///
 /// Terminology: a 2-axis fusion packs two axes' state into one

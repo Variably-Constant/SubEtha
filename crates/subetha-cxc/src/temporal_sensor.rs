@@ -22,6 +22,29 @@
 
 use std::collections::VecDeque;
 
+/// A receive time earlier than the previous observation's: the receiver's
+/// clock stepped back. The sample is refused, since it describes the clock
+/// rather than the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiveTimeWentBack {
+    /// The previous observation's receive time, microseconds.
+    pub previous: u64,
+    /// The receive time given, microseconds.
+    pub given: u64,
+}
+
+impl std::fmt::Display for ReceiveTimeWentBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a receive time of {} us is earlier than the previous one, {} us; the receiver's clock stepped back",
+            self.given, self.previous
+        )
+    }
+}
+
+impl std::error::Error for ReceiveTimeWentBack {}
+
 /// Rolling estimator over send/receive timing.
 #[derive(Debug)]
 pub struct TemporalSensor {
@@ -69,13 +92,34 @@ impl TemporalSensor {
     /// Record one observation. `send_ts` and `recv_ts` are microseconds;
     /// `recv_ts` uses the receiver's clock, `send_ts` the sender's. Only
     /// their *differences* are used, so a constant clock offset between
-    /// the two is harmless.
+    /// the two is harmless. `send_ts` may go backward, as it does for an
+    /// item that arrives out of order.
+    ///
+    /// # Panics
+    ///
+    /// When `recv_ts` is earlier than the previous observation's, which
+    /// is the receiver's clock stepping back rather than the link.
+    /// [`checked_observe`](Self::checked_observe) refuses it instead.
     pub fn observe(&mut self, send_ts: u64, recv_ts: u64) {
+        if let Err(back) = self.checked_observe(send_ts, recv_ts) {
+            panic!("{back}");
+        }
+    }
+
+    /// [`observe`](Self::observe), refusing a `recv_ts` earlier than the
+    /// previous observation's with both times, and folding nothing in.
+    pub fn checked_observe(&mut self, send_ts: u64, recv_ts: u64) -> Result<(), ReceiveTimeWentBack> {
+        if let Some((_, previous)) = self.prev
+            && recv_ts < previous
+        {
+            return Err(ReceiveTimeWentBack { previous, given: recv_ts });
+        }
         // OWD carries the clock offset; the trend slope removes it.
         let owd = recv_ts as f64 - send_ts as f64;
         if let Some((psend, precv)) = self.prev {
-            // Inter-arrival on the receive side.
-            let interarrival = recv_ts.wrapping_sub(precv) as f64;
+            // Inter-arrival on the receive side, never negative: a receive
+            // time before `precv` was refused above.
+            let interarrival = (recv_ts - precv) as f64;
             self.mean_interarrival += (interarrival - self.mean_interarrival) / 16.0;
             // RFC 3550 jitter: D is the change in transit time between
             // consecutive packets; J tracks |D| with a 1/16 gain.
@@ -91,6 +135,7 @@ impl TemporalSensor {
         while self.skew_window.len() > self.skew_cap {
             self.skew_window.pop_front();
         }
+        Ok(())
     }
 
     /// Current interarrival jitter (microseconds).
@@ -299,11 +344,19 @@ mod tests {
         // No clock skew. The queue genuinely builds, but dips to a flat
         // baseline every fourth packet - so the lower-hull (minimum) line is
         // flat (skew ~0) while the mean trend rises. The de-biased trend must
-        // keep the real queue signal.
-        for i in 0..100u64 {
-            let send = i * 1000;
-            let queue = if i % 4 == 0 { 0 } else { i * 30 };
-            s.observe(send, send + 5000 + queue + 1_000_000);
+        // keep the real queue signal. Once the queue outgrows the spacing an
+        // unqueued packet overtakes the queued one before it, so the trace is
+        // fed in arrival order, as a receiver sees it.
+        let mut arrivals: Vec<(u64, u64)> = (0..100u64)
+            .map(|i| {
+                let send = i * 1000;
+                let queue = if i % 4 == 0 { 0 } else { i * 30 };
+                (send, send + 5000 + queue + 1_000_000)
+            })
+            .collect();
+        arrivals.sort_by_key(|&(_, recv)| recv);
+        for (send, recv) in arrivals {
+            s.observe(send, recv);
         }
         assert!(s.skew().abs() < 0.01, "flat baseline -> low skew: {}", s.skew());
         assert!(
@@ -320,5 +373,31 @@ mod tests {
             s.observe(i * 1000, i * 1000 + 5000);
         }
         assert_eq!(s.samples(), 8);
+    }
+
+    #[test]
+    fn a_receive_time_that_goes_back_is_refused_and_folds_nothing_in() {
+        let mut s = TemporalSensor::new(8);
+        s.checked_observe(0, 1_000).expect("a first receive time is accepted");
+        s.checked_observe(1_000, 2_000).expect("a later receive time is accepted");
+        let (jitter, spacing, samples) = (s.jitter_micros(), s.interarrival_micros(), s.samples());
+        assert_eq!(
+            s.checked_observe(2_000, 1_500),
+            Err(ReceiveTimeWentBack { previous: 2_000, given: 1_500 })
+        );
+        assert_eq!((s.jitter_micros(), s.interarrival_micros(), s.samples()), (jitter, spacing, samples));
+        assert!(s.owd_trend().is_finite() && s.skew().is_finite());
+        // An equal receive time is not a step back, and a send time may go
+        // back for an item that arrived out of order.
+        s.checked_observe(1_500, 2_000).expect("an equal receive time with an earlier send time is accepted");
+        assert_eq!(s.samples(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "earlier than the previous one")]
+    fn observe_panics_on_a_receive_time_that_goes_back() {
+        let mut s = TemporalSensor::new(8);
+        s.observe(0, 1_000);
+        s.observe(1, 500);
     }
 }

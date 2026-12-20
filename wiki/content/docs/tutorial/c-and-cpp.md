@@ -218,10 +218,10 @@ threads, and tells you if you left a handle open.
 
 ## From C++
 
-The header is C, so wrap it in `extern "C"` if your compiler does not do
-so itself, and the usual RAII shapes apply directly: a handle in a class
-that destroys it, an error code turned into whatever your codebase throws
-or returns. Nothing in the ABI holds a C++ object or expects one.
+The header is C and declares its functions `extern "C"` itself when a
+C++ compiler includes it, so it includes directly, and the usual RAII
+shapes apply: a handle in a class that destroys it, an error code turned
+into whatever your codebase throws or returns. Nothing in the ABI holds a C++ object or expects one.
 
 ## Where to go next
 

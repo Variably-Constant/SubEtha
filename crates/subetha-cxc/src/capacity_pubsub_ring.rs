@@ -69,7 +69,14 @@ impl std::fmt::Display for PubSubCapacityMorphError {
     }
 }
 
-impl std::error::Error for PubSubCapacityMorphError {}
+impl std::error::Error for PubSubCapacityMorphError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidCapacity => None,
+            Self::Io(e) => Some(e),
+        }
+    }
+}
 
 /// One backing in the chain.
 struct Backing {

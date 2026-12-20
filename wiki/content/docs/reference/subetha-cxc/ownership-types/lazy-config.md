@@ -13,12 +13,14 @@ weight: 30
 ![Fast_path](https://img.shields.io/badge/get_loaded-1.65_ns-informational)
 
 Thundering-herd-proof distributed config fetch. Composite over
-[`SharedOnceCell<T>`](../cells/shared-once-cell/): the first caller's
-CAS wins, runs the fetcher closure, and publishes; concurrent
-losers block until the publish, then read the canonical value.
-Across N processes mapping the same file, the fetcher runs at
-most once, no matter how many of them call `get_or_fetch`
-concurrently.
+[`SharedOnceCell<T>`](../cells/shared-once-cell/): the caller that
+takes the cell's fetch claim runs the fetcher closure and publishes;
+for a caller that finds a fetch in flight, `get_or_fetch` returns
+`Fetch::Pending` at once, and that caller reads the value on a later
+call. Across N processes mapping the same file, one fetch runs at a
+time and one result is published, no matter how many of them call
+`get_or_fetch` concurrently. A fetch runs again only after one ended
+unpublished, its process gone or its closure panicked.
 
 > **The "config-fetch primitive that beats the thundering herd"
 > primitive.** `try_get_loaded` at **10.11 ns** vs
@@ -35,17 +37,18 @@ concurrently.
 
 - **`T: Copy + Send + Sync + 'static`, fixed payload** sized to
   `ONCE_PAYLOAD_BYTES` (56 bytes).
-- **Fetcher runs at most once across all callers**: the
-  CAS-then-fetch protocol from `SharedOnceCell::get_or_init`
-  guarantees that exactly one caller transitions
-  EMPTY -> INITIALIZING and runs the fetcher; concurrent losers
-  block on the INITIALIZING -> INITIALIZED transition.
+- **One fetch at a time across all callers**: `get_or_fetch` runs
+  the fetcher only under `SharedOnceCell`'s fetch claim, and returns
+  `Fetch::Pending` at once to a caller that finds the claim held by a
+  live caller. A claim whose holder is gone is taken over, and a
+  fetch that panics gives the claim back.
 - **`force_set` for admin override**: bypasses the fetcher; the
   first `force_set` wins (returns true), subsequent ones lose
   (return false) without changing the value.
-- **`try_get` returns None when unloaded**: callers needing the
-  blocking behavior use `get_or_fetch`; callers preferring to
-  poll use `try_get` + retry.
+- **Nothing blocks**: `try_get` returns `None` when unloaded, and
+  `get_or_fetch` returns `Fetch::Ready(value)` or `Fetch::Pending`.
+  A caller that gets `None` or `Fetch::Pending` asks again on its own
+  schedule.
 - **Cross-process backed by MMF.**
 
 ---
@@ -68,7 +71,7 @@ concurrently.
 ```mermaid
 block-beta
   columns 1
-  cell["SharedOnceCell of T - one 64 B cache line: state atomic (EMPTY / INIT / INITIALIZED), payload (56 B for T)"]
+  cell["SharedOnceCell of T - a 64 B header line (winner word, fetch claim, 32 B inline slot), then eight 64 B slots (state word, 56 B payload for T)"]
   classDef cellC fill:#1e3a8a,color:#ffffff
   class cell cellC
 ```
@@ -85,99 +88,56 @@ config-fetch-shaped API (`get_or_fetch`, `try_get`,
 ### get_or_fetch(fetcher)
 
 ```text
-state = load atomic state
-if state == INITIALIZED:
-   SeqLock-read payload
-   return cached value
+if the winner word names a slot:
+   return Ready(that slot's value)
 
-# CAS race: EMPTY -> INITIALIZING
-if CAS(state, EMPTY, INITIALIZING) succeeds:
-   value = fetcher()        # I won; run the fetcher
-   SeqLock-write payload(value)
-   store(state, INITIALIZED, Release)
-   return value
+# Take the fetch claim: swap it from zero to this caller's holder
+# word, or break a claim whose holder is gone and take it.
+if the claim is taken:
+   value = fetcher()        # gives the claim back if it panics
+   copy value into a free slot (the inline slot first when it fits), mark it filled
+   swap the winner word from zero to that slot
+   give the claim back
+   return Ready(the value published first)
 else:
-   # I lost the CAS; spin on state until it reaches INITIALIZED
-   while load(state) != INITIALIZED:
-       spin / yield
-   SeqLock-read payload
-   return cached value
+   # a live caller is fetching
+   return Ready(value) if one was published meanwhile, else Pending
 ```
 
-The state machine: EMPTY -> INITIALIZING -> INITIALIZED.
-Exactly one CAS wins the EMPTY->INITIALIZING transition; that
-caller runs the fetcher. Losers block on the
-INITIALIZING->INITIALIZED transition.
+One fetch claim runs one fetch at a time. A caller that cannot take
+it returns at once; no call waits on the fetcher.
 
 ### try_get()
 
 ```text
-if load(state) != INITIALIZED:
+if the winner word is zero:
    return None
-SeqLock-read payload
+copy the winner's slot
 return Some(value)
 ```
 
-One atomic load + one SeqLock read. No blocking.
+One atomic load and one copy. No blocking.
 
 ---
 
 ## Bench evidence
 
 Bench harness: `crates/subetha-cxc/benches/lazy_config.rs`.
-Captured 2026-06-02 on Windows 11 / Zen+ R7 2700, Criterion with
-`--sample-size=15 --warm-up-time=1 --measurement-time=2`.
+Measured on Linux in a KVM guest on an AMD Ryzen 7 5700G (16 logical
+CPUs), Criterion's default settings, five runs; each figure is the
+median of the runs' medians.
 
-| Op | `LazyConfig` (mmf) | `std::sync::OnceLock` | `Mutex<Option<T>>` | mmf relative |
-|---|---:|---:|---:|---|
-| try_get loaded | **10.11 ns** | 10.01 ns | 17.77 ns | tied with std, **1.76x faster** than mutex |
-| get_or_fetch loaded | 1.65 ns | 1.06 ns | n/a | 1.55x slower than std |
-| is_loaded | 1.34 ns | n/a | n/a | one atomic load |
+| Op | `LazyConfig<u64>` | `std::sync::OnceLock<u64>` | `Mutex<Option<u64>>` |
+|---|---:|---:|---:|
+| `try_get` on a loaded config | 6.81 ns | 5.83 ns | 4.85 ns |
+| `get_or_fetch` on a loaded config | 1.70 ns | 0.69 ns | |
+| `is_loaded` | 1.01 ns | | |
 
-### Reading the trade-offs
-
-1. **`try_get` is tied with `std::sync::OnceLock`.** Both pay
-   one atomic load + one read. The MMF SeqLock + cross-process
-   visibility costs nothing measurable on the hot read path.
-2. **`get_or_fetch` post-load is 1.55x slower than std.** The
-   SeqLock retry-on-mismatch loop is the cost of cross-process
-   safety against concurrent writers in other processes; std
-   OnceLock has no such concern (single-process only).
-3. **The mutex baseline pays 1.76x for try_get.** Lock acquire
-   + read + lock release vs one atomic load + one SeqLock read.
-4. **The architectural lever is what std cannot do at any
-   cost.** Cross-process single-fetch guarantee.
-   `Mutex<Option<T>>` and `std::sync::OnceLock` are both
-   in-process only; they cannot prevent N processes from each
-   independently running the fetcher.
-
-### Rule 3b bench audit
-
-- **Fair contenders**: `std::sync::OnceLock` is the textbook
-  in-process equivalent; `Mutex<Option<T>>` is the naive
-  lock-guarded shape every "lazy cache" lands on without atomics.
-- **No `thread::spawn` inside `b.iter`**: all single-threaded.
-  Concurrent fetch-once validation lives in the source unit test
-  `fetch_runs_at_most_once_under_concurrency` (16 threads,
-  asserts fetcher ran exactly once).
-- **Sizing**: single-cell primitive, no working-set parameter.
-- **MMF lifecycle managed**: create + load via `get_or_fetch`
-  + ops + drop + remove_file.
-
-### What the numbers do not show
-
-- **Thundering-herd prevention across processes**: the
-  architectural claim. N processes call `get_or_fetch`
-  concurrently; exactly one runs the fetcher; the other N-1
-  read the published value. Neither in-process baseline can
-  do this at any cost.
-- **Cold-start fetch cost**: the first caller pays the CAS
-  + fetcher closure + payload-write cost. After that, every
-  reader gets the cached value at try_get speed (10.11 ns).
-- **Cross-process contended fetch**: M threads racing the CAS
-  in P processes. Exactly one wins; the others spin briefly
-  until INITIALIZED. The CAS contention scales with thread
-  count but bounded by the spin window.
+Each contender is loaded before timing starts. `get_or_fetch`, and
+`get_or_init` on the `OnceLock`, are given a fetcher that panics, so a
+run in which one was called would stop. Every call in the bench comes
+from one thread; that one fetch runs across 16 concurrent callers is
+checked by the unit test `fetch_runs_at_most_once_under_concurrency`.
 
 ---
 
@@ -186,7 +146,7 @@ Captured 2026-06-02 on Windows 11 / Zen+ R7 2700, Criterion with
 ### Distributed service: load config once per cluster
 
 ```rust
-use subetha_cxc::LazyConfig;
+use subetha_cxc::lazy_config::{Fetch, LazyConfig};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -197,25 +157,31 @@ struct AppConfig {
 }
 
 let lc: LazyConfig<AppConfig> = LazyConfig::open("/tmp/app.cfg").unwrap();
-let cfg = lc.get_or_fetch(|| {
+match lc.get_or_fetch(|| {
     // Network fetch from Consul / etcd / DNS.
     fetch_config_from_consul()
-});
+}) {
+    Fetch::Ready(cfg) => serve(cfg),
+    // Another process is fetching it; ask again on the next tick.
+    Fetch::Pending => {}
+}
 
 // Subsequent processes opening the same file see cfg cached.
 ```
 
-### Polling readers vs blocking readers
+### Fetching readers and reading-only readers
 
 ```rust
-use subetha_cxc::LazyConfig;
+use subetha_cxc::lazy_config::{Fetch, LazyConfig};
 
 let lc: LazyConfig<u64> = LazyConfig::open("/tmp/lc.bin").unwrap();
 
-// Blocking reader: waits if not loaded.
-let v = lc.get_or_fetch(|| panic!("expected pre-loaded"));
+// Fetching reader: fetches when no other caller is fetching.
+if let Fetch::Ready(v) = lc.get_or_fetch(load_value) {
+    use_value(v);
+}
 
-// Polling reader: returns None if not loaded.
+// Reading-only reader: returns None if not loaded.
 if let Some(v) = lc.try_get() {
     use_value(v);
 } else {
@@ -246,9 +212,9 @@ assert_eq!(lc.try_get(), Some(42));
 ### Pattern: cross-process config bootstrap
 
 A pool of N processes each call `get_or_fetch(fetch_from_consul)`
-at startup. Exactly one runs the network fetch; the others
-block briefly then read the published config. The backend
-service sees one request instead of N.
+at startup. One runs the network fetch; for the others the call
+returns `Fetch::Pending` until it publishes, and they then read the
+published config. The backend service sees one request instead of N.
 
 ### Pattern: lazy initialization of expensive resources
 
@@ -274,14 +240,11 @@ immediately and skip fetch entirely.
   initialized. Configuration that changes over time needs a
   different primitive (e.g., a versioned cell + a refresh
   protocol).
-- **Fetcher panic propagation**: if the winning fetcher
-  panics, the cell stays in INITIALIZING and other callers
-  spin indefinitely. The fetcher must not panic; wrap any
-  fallible work in a Result and have the fetcher return a
-  default-or-error value.
-- **No timeout on get_or_fetch**: callers blocked behind the
-  CAS winner spin forever if the winner stalls. Wrap the
-  fetcher in a timeout-respecting closure.
+- **A panicking fetcher publishes nothing**: it gives the fetch
+  claim back as the panic leaves, and the next caller's fetch runs.
+- **A stalled fetcher keeps the claim**: while its process lives,
+  `get_or_fetch` returns `Fetch::Pending` to every other caller. A
+  fetcher that must give up after a while carries its own timeout.
 - **Cross-process backed by MMF.**
 
 ---
@@ -289,41 +252,37 @@ immediately and skip fetch entirely.
 ## Common pitfalls
 
 - **Treating the fetcher as a constructor with side effects.**
-  The fetcher runs at most once across all processes; any side
-  effect (e.g., logging "I fetched") happens once per cell
-  lifetime, not once per process. Move per-process side effects
-  outside the closure.
+  The fetcher runs in one process for the whole cell, and again
+  only after a fetch ended unpublished; any side effect (e.g.,
+  logging "I fetched") happens there, not once per process. Move
+  per-process side effects outside the closure.
 
-- **Panicking in the fetcher.** The cell stays in INITIALIZING
-  forever; subsequent callers spin. Catch errors inside the
-  fetcher and return a sentinel value.
+- **Treating `Fetch::Pending` as an error.** It means a live caller
+  is fetching right now; ask again later.
 
 - **Mismatched type at open vs create.** The cell stores
   exactly `size_of::<T>()` bytes; opening with a different T
   reads garbage bytes as T. Pin T in a shared spec.
 
-- **Calling `get_or_fetch` from inside the fetcher.** Reentrant
-  call deadlocks: the calling thread already holds the
-  INITIALIZING state and waits for itself to finish.
+- **Calling `get_or_fetch` from inside the fetcher.** The
+  reentrant call finds the fetch claim held by its own caller and
+  returns `Fetch::Pending`.
 
-- **Wrapping in a Mutex.** Pointless; the CAS + SeqLock
-  protocol is already concurrency-safe.
+- **Wrapping in a Mutex.** Pointless; the fetch claim and the
+  winner word already make it safe across threads and processes.
 
 ---
 
 ## References
 
-- Source: `crates/subetha-cxc/src/lazy_config.rs` (272 lines, 8
-  unit tests covering unloaded read, first fetch, cached
-  second fetch, 16-thread concurrent fetch-runs-once,
-  cross-handle visibility, force_set wins-first then loses,
-  disk persistence, and struct config round-trip).
+- Source: `crates/subetha-cxc/src/lazy_config.rs`, with its unit
+  tests.
 - Bench: `crates/subetha-cxc/benches/lazy_config.rs` (try_get,
   get_or_fetch on loaded config, is_loaded vs
   `std::sync::OnceLock<T>` and `Mutex<Option<T>>`).
 - Underlying primitive:
-  [Shared Once Cell](../cells/shared-once-cell/) - the CAS-based
-  3-state machine LazyConfig wraps.
+  [Shared Once Cell](../cells/shared-once-cell/) - the cell of
+  slots and a winner word LazyConfig wraps.
 - Sibling primitive: [Shared Cell](../cells/shared-cell/) -
   mutable cell; LazyConfig is the write-once specialization.
 - Composes with:

@@ -28,15 +28,20 @@ index) that resolves to a `T` slot across processes.
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
-- **`T: Copy + Default + 'static`**: fixed-size slots.
+- **`T: Copy + 'static`**: fixed-size slots.
 - **Bump-pointer + free-list**: new allocations bump if no free
   slots; freed slots go to Treiber stack and reuse before bump.
 - **ABA-safe via counter-packed pointer**: free-list head is
   `(counter, index)` in one AtomicU64; CAS the packed value.
 - **OffsetPtr<T>** is a u32 index. Cross-process safe; same
-  index resolves to same slot in any handle.
-- **Generation parity**: slot reuse bumps a per-slot generation;
-  callers can detect stale pointers.
+  index resolves to same slot in any handle. It carries no
+  generation, so a pointer kept past `free` reads whatever the slot
+  holds next.
+- **Slots are read and written plainly.** `allocate` and `free` are
+  lock-free, but `get`, `set` and `free` copy a whole `T` with no
+  synchronization of their own, so a `get` racing a `set` of the same
+  slot can tear. A record read while it is written belongs in a
+  [Shared Slab](../specialized/shared-slab/).
 - **Capacity fixed at create**.
 - **`create` obtains, `reset` truncates**: `create(path, capacity)`
   initializes an empty region only when the path does not yet exist,
@@ -92,11 +97,9 @@ Bench harness: `crates/subetha-cxc/benches/shared_region.rs`. Captured
 - **Cross-process arena allocation**: any process can allocate
   from the same region. OffsetPtrs resolve identically in
   every process.
-- **Generation-parity safe-after-free**: a stale OffsetPtr
-  whose slot has been reused is detectable; the mutex baseline
-  has no such marker.
-- **Lock-free reads scale to N readers**: get is atomic;
-  concurrent readers don't serialize. Mutex baseline does.
+- **Concurrent readers of settled slots**: a get writes nothing
+  but the sidecar's sample, so readers don't serialize. The mutex
+  baseline does.
 
 ---
 
@@ -117,6 +120,9 @@ r.free(ptr).unwrap();
 ### Cross-process arena
 
 ```rust
+use subetha_cxc::SharedRegion;
+use subetha_cxc::shared_region::OffsetPtr;
+
 // Process A:
 let r: SharedRegion<u64> = SharedRegion::create("/tmp/r.bin", 1024).unwrap();
 let ptr = r.allocate(0xCAFE_BABE).unwrap();
@@ -139,13 +145,12 @@ cross-process handle. Free returns slots to the Treiber stack.
 
 ### Pattern: substrate for linked structures
 
-`SharedLinkedList`, `SharedGraph`, `SharedTreiberStack` all build
-on top of `SharedRegion` for their node storage. Cross-process
-pointer encoding via OffsetPtr.
+`SharedGraph` keeps its nodes and edges in two regions, linked by
+index. Cross-process pointer encoding via OffsetPtr.
 
 ### Pattern: position-independent index store
 
-A regions of `OffsetPtr<T>` is a cross-process pointer table;
+A region of `OffsetPtr<T>` is a cross-process pointer table;
 indices stable across processes that map the same file.
 
 ---
@@ -153,13 +158,13 @@ indices stable across processes that map the same file.
 ## Known limitations
 
 - **Bounded capacity at create**: no auto-grow.
-- **`T: Copy + Default`**: pointer-bearing T needs region
-  indirection.
+- **`T: Copy`**: pointer-bearing T needs region indirection.
 - **Bump-pointer never reclaims beyond free list**: a
   region that bumps once cannot un-bump (only free slots
-  reuse via the Treiber stack).
-- **Generation parity bits are 32**: 2^32 reuses before wrap;
-  practically unreachable.
+  reuse via the Treiber stack); `clear()` resets both, for a
+  caller with no other thread using the region.
+- **The free-list counter is 32 bits**: an ABA needs a CAS stalled
+  across exactly 2^32 pushes and pops.
 - **Cross-process backed by MMF.**
 
 ---
@@ -167,11 +172,14 @@ indices stable across processes that map the same file.
 ## Common pitfalls
 
 - **Operating on a stale OffsetPtr.** After `free`, the slot
-  may be reused. The generation parity flags this; check before
-  treating an OffsetPtr as live.
+  may be reused, and nothing flags it: the pointer is a bare index, so
+  `get` returns whatever the slot holds next. Drop a pointer when its
+  slot is freed.
 
-- **Wrapping in a Mutex.** Pointless; the bump + Treiber CAS
-  protocol is already concurrency-safe.
+- **Reading a slot while it is written.** `get` and `set` copy the
+  value plainly, so a read racing a write of that slot can tear. The
+  allocator's lock-free protocol covers `allocate` and `free`, not the
+  slots' contents.
 
 - **Sizing the region too small.** Once bump hits capacity and
   free list is empty, `allocate` returns `Full`. Plan for
@@ -181,14 +189,12 @@ indices stable across processes that map the same file.
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_region.rs` (675 lines,
-  unit tests covering allocate / get / set / free, free-list
-  reuse, generation-parity stale-detect, cross-handle
-  visibility, disk persistence, and ABA safety).
+- Source: `crates/subetha-cxc/src/shared_region.rs` (unit tests
+  covering allocate / get / set / free, free-list reuse, the exhausted
+  mark, cross-handle visibility, disk persistence, and concurrent
+  allocation).
 - Bench: `crates/subetha-cxc/benches/shared_region.rs` (allocate,
-  alloc_free_cycle, get vs `Mutex<Vec>` arena).
-- Consumer: [Shared Linked List](../maps/shared-linked-list/) -
-  nodes allocated from a SharedRegion.
+  a refused allocate, alloc_free_cycle, get vs `Mutex<Vec>` arena).
 - Consumer: [Shared Graph](../specialized/shared-graph/) - separate
   node and edge regions.
 - Consumer: [K-Tower Cascade](../coordination-types/k-tower-cascade/) - each

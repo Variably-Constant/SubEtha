@@ -31,15 +31,16 @@ heap allocation.
 
 **Constraints (read first):**
 
-- **Layout-compatible superset of `SharedNaNValue`.** Source
-  lines 59-66. Every `SharedNaNValue` lifts losslessly into
+- **Layout-compatible superset of `SharedNaNValue`.** Every
+  `SharedNaNValue` lifts losslessly into
   `SharedNaNTaggedValue::from_nan_value(v)` because the encoding
   is identical for tags 0-4; tag 5 is the new variant.
 - **`TaggedOffsetPtr<T, TAG_BITS>` const generic must be known
-  at extraction.** Source line 170. The `T` and `TAG_BITS`
-  parameters used at construction must match at extraction.
-  This is the caller's discipline: store the (T, TAG_BITS) pair
-  alongside the value, or commit to one shape globally.
+  at extraction.** The `T` and `TAG_BITS` parameters used at
+  construction must match at extraction. This is the caller's
+  discipline: store the (T, TAG_BITS) pair alongside the value, or
+  commit to one shape globally. A width known only at run time goes
+  through `from_tagged_parts` and `as_tagged_parts`.
 - **`T` is type-erased in the slot.** Same as `SharedNaNValue`;
   the inner pointer carries only the index, not type info.
 - **3-bit outer tag = 8 slots; 6 boxed tags used (0 nil, 1 i32,
@@ -48,29 +49,28 @@ heap allocation.
   defines tag 5 as `TAG_TAGGED_OFFSET_PTR` and this struct is the
   type that consumes it.
 - **48-bit payload, of which the low 32 bits hold
-  `TaggedOffsetPtr::raw()`.** Source line 101 masks to 48 bits
-  via `0x0000_FFFF_FFFF_FFFF` then the extractor masks again to
-  32 bits via `0xFFFF_FFFF`. TaggedOffsetPtr's `raw()` is a
-  u32; the higher 16 bits of the 48-bit payload area are zero.
-- **Discriminator type is `NaNTaggedType`** (source lines 187-197),
-  a strict superset of `NaNValueType` adding `TaggedOffsetPtr`
-  and keeping `Reserved(u64)` for forward compat.
-- **`to_nan_value()` downcast loses the discriminator.** Source
-  lines 114-116. A `SharedNaNTaggedValue` holding a
-  TaggedOffsetPtr converted to `SharedNaNValue` reports as
-  `NaNValueType::Reserved(5)`. The bits are preserved; only the
-  interpretation differs.
-- **Layout 8 bytes, `#[repr(C)]`.** Source line 63. Same slot
-  size as `SharedNaNValue`. Verified by `size_is_8_bytes` test.
+  `TaggedOffsetPtr::raw()`.** Packing masks to 48 bits via
+  `0x0000_FFFF_FFFF_FFFF` then the extractor masks again to 32 bits
+  via `0xFFFF_FFFF`. TaggedOffsetPtr's `raw()` is a u32; the higher
+  16 bits of the 48-bit payload area are zero.
+- **Discriminator type is `NaNTaggedType`,** a strict superset of
+  `NaNValueType` adding `TaggedOffsetPtr` and keeping `Reserved(u64)`
+  for forward compat.
+- **`to_nan_value()` downcast loses the discriminator.** A
+  `SharedNaNTaggedValue` holding a TaggedOffsetPtr converted to
+  `SharedNaNValue` reports as `NaNValueType::Reserved(5)`. The bits
+  are preserved; only the interpretation differs.
+- **Layout 8 bytes, `#[repr(C)]`.** Same slot size as
+  `SharedNaNValue`. Verified by `size_is_8_bytes` test.
 - **Bench shows 27-40x speedup over `Box<dyn Trait>` for the
   construct/batch paths,** primarily because there is no heap
   allocation per value. Heap pressure (allocator contention,
   cache evictions from spread heap allocations) dominates at
   scale.
 - **Hash/Eq are over the raw u64.** Two values are equal exactly
-  when their bits match. Two `TaggedOffsetPtr<T, TAG_BITS>` with
-  the same index and tag but different (T, TAG_BITS) constants
-  hash and compare equal at the SharedNaNTaggedValue level.
+  when their bits match. Two `TaggedOffsetPtr`s of different
+  (T, TAG_BITS) whose packed bits are the same hash and compare equal
+  at the SharedNaNTaggedValue level, whatever each width reads them as.
 
 ---
 
@@ -139,7 +139,7 @@ kind within the pointer family. Total 8 bytes, no heap allocation.
 | Level | Field | Bits | Purpose |
 |---|---|---|---|
 | Outer | NaN tag | 3 | f64 / nil / i32 / u32 / bool / OffsetPtr / TaggedOffsetPtr / reserved |
-| Inner | TaggedOffsetPtr tag | const N (1..=24) | Within-pointer kind (Leaf / Internal / Tombstone / ...) |
+| Inner | TaggedOffsetPtr tag | const N (0..=31) | Within-pointer kind (Leaf / Internal / Tombstone / ...) |
 | Index | TaggedOffsetPtr index | 32 - N | SharedRegion slot index |
 
 The TaggedOffsetPtr's `TAG_BITS` is a const generic chosen at
@@ -232,9 +232,15 @@ let v2 = SharedNaNTaggedValue::from_nan_value(nv);  // bit-identity round trip
 assert_eq!(v, v2);
 ```
 
-The discriminator type for `type_tag()` is `NaNTaggedType` (source
-line 187), a strict superset of `NaNValueType` adding the
-`TaggedOffsetPtr` variant.
+The discriminator type for `type_tag()` is `NaNTaggedType`, a strict
+superset of `NaNValueType` adding the `TaggedOffsetPtr` variant.
+
+`from_tagged_parts(index, tag, tag_bits)` and
+`as_tagged_parts(tag_bits)` take the width at run time, as the C ABI
+does; both return `None` above a width of 31, and `from_tagged_parts`
+also for a component that does not fit it. The width is not stored in
+the value, so reading at another width gives a different pair rather
+than an error.
 
 ---
 
@@ -246,14 +252,15 @@ A graph database where each node can be Leaf, Internal, or
 Tombstone:
 
 ```rust
-use subetha_cxc::{SharedHashMap, SharedNaNTaggedValue, SharedRegion,
-              TaggedOffsetPtr};
+use subetha_cxc::{NaNTaggedType, SharedHashMap, SharedNaNTaggedValue,
+              SharedRegion, TaggedOffsetPtr};
 use subetha_cxc::shared_region::OffsetPtr;
 
 const TAG_LEAF: u32 = 0;
 const TAG_INTERNAL: u32 = 1;
 const TAG_TOMBSTONE: u32 = 2;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Node { key: u64, value: u64 }
 
@@ -270,7 +277,7 @@ let p_leaf: TaggedOffsetPtr<Node, 2>
 index.insert(1, SharedNaNTaggedValue::from_tagged_offset_ptr(p_leaf))?;
 
 // Dispatch on kind at lookup time.
-let v = index.get(&1)?.unwrap();
+let v = index.get(&1).unwrap();
 match v.type_tag() {
     NaNTaggedType::TaggedOffsetPtr => {
         let p: TaggedOffsetPtr<Node, 2> = v.as_tagged_offset_ptr().unwrap();
@@ -368,7 +375,7 @@ allocations".
 | Pattern | Use SharedNaNTaggedValue for | Why |
 |---|---|---|
 | **Heterogeneous graph / tree nodes** | Index map values with typed-kind discriminator | 4-256 kinds in 1 slot; cross-process; no heap. |
-| **JIT-compiled scripting** | Object shapes / hidden-class discriminators | V8-shape NaN boxing extended for typed pointer kinds. |
+| **JIT-compiled scripting** | Object shapes / hidden-class discriminators | NaN boxing extended for typed pointer kinds. |
 | **Tagged-union values in shared region** | JSON-style state with typed pointer variants | Outer tag = primitive type, inner tag = object kind. |
 | **MVCC version chains** | Each chain entry is a tagged pointer (Live / Tombstone / Migrated) | Inner tag distinguishes lifecycle state. |
 | **Slot tables with type-classified entries** | One vec, multiple kinds discriminated inline | Avoid Box per slot; 40x batch wins on large tables. |
@@ -379,31 +386,28 @@ allocations".
 
 All confirmed against the source or the bench:
 
-- **`(T, TAG_BITS)` discipline is the caller's job.** Source
-  line 170. Mismatched const generics at construction vs
-  extraction yield a `TaggedOffsetPtr` with the wrong tag /
-  index split. The slot itself just holds a u32.
-- **Outer tag 5 is now taken.** Source line 75. Only tags 6
-  and 7 remain reserved as extension points for the NaN-box
-  family.
-- **Downcast to `SharedNaNValue` loses the discriminator.**
-  Source lines 114-116. The bits round-trip but the type is
-  reported as `Reserved(5)` by the simpler `SharedNaNValue`.
+- **`(T, TAG_BITS)` discipline is the caller's job.** Mismatched
+  const generics at construction vs extraction yield a
+  `TaggedOffsetPtr` with the wrong tag / index split. The slot itself
+  just holds a u32.
+- **Outer tag 5 is now taken.** Only tags 6 and 7 remain free as
+  extension points for the NaN-box family.
+- **Downcast to `SharedNaNValue` loses the discriminator.** The bits
+  round-trip but the type is reported as `Reserved(5)` by the simpler
+  `SharedNaNValue`.
 - **`Hash` is over the raw u64.** Two `TaggedOffsetPtr<u64, 2>`
   values with the same index and same tag hash to the same
   bucket. Two values with different (T, TAG_BITS) const generics
   but the same raw bits also hash equal. Caller's responsibility
   to discipline.
-- **Construction does not validate `TaggedOffsetPtr` invariants.**
-  Source line 101 packs the raw u32 directly. If the
-  `TaggedOffsetPtr` constructor accepts an over-large tag
-  (debug_assert! is the only check there), the value silently
-  truncates. Validate at the trust boundary.
-- **`reserve_for_TaggedOffsetPtr` is this struct's claim on
-  tag 5.** A separate codebase using `SharedNaNValue::from_raw`
-  to construct a value with tag-5 will be readable by
-  `SharedNaNTaggedValue` as a TaggedOffsetPtr, regardless of
-  whether the raw bits were intended for that purpose.
+- **`from_raw` does not check its bits.** `TaggedOffsetPtr::new`
+  panics on a tag or index out of range and `try_new` returns an
+  error, but `TaggedOffsetPtr::from_raw` and this type's `from_raw`
+  accept any bits. Validate at the trust boundary.
+- **Tag 5 belongs to this struct.** A separate codebase using
+  `SharedNaNValue::from_raw` to construct a value with tag-5 will be
+  readable by `SharedNaNTaggedValue` as a TaggedOffsetPtr, regardless
+  of whether the raw bits were intended for that purpose.
 - **40x batch wins assume the `Box<dyn>` allocator is
   general-purpose.** A bump allocator (e.g. `bumpalo`) for the
   Box path closes some of the gap, but inline 8-byte encoding
@@ -420,9 +424,9 @@ All confirmed against the source or the bench:
   a `TaggedOffsetPtr` variant.** The `to_nan_value()` path reports
   the type as `Reserved(5)` and the value is effectively opaque.
   Use `as_tagged_offset_ptr` directly.
-- **Don't store a `TaggedOffsetPtr` index that exceeds
-  `2^(32-TAG_BITS)`.** The TaggedOffsetPtr encoding will truncate
-  silently (debug_assert! is the only check on construction).
+- **Don't pass a `TaggedOffsetPtr` an index of `2^(32-TAG_BITS)` or
+  more.** `new` panics on it; `try_new` returns
+  `TaggedPtrError::IndexOutOfRange`.
 - **Don't share a `SharedNaNTaggedValue` across machines without
   endianness coordination.** The slot is u64-le or u64-be
   depending on the host; cross-host transit over a network needs
@@ -437,10 +441,7 @@ All confirmed against the source or the bench:
   decoder will treat `0x4242` as `TaggedOffsetPtr::from_raw(0x4242)`
   with whatever `(T, TAG_BITS)` the caller asks for at
   extraction. Type-discipline is on the caller.
-- **Don't claim tag 6 or 7 in a new module without coordinating
-  with the SharedNaNValue / SharedNaNTaggedValue maintainers.**
-  The bit pattern budget is small; adding a third tag-5-shape
-  variant on top of this one requires a different encoding
-  family.
+- **Don't claim tag 6 or 7 without recording it for every consumer
+  of the same memory.** They are the only tags left.
 
 ---

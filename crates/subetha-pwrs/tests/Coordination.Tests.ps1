@@ -65,6 +65,17 @@ Describe 'SubEtha.HolderTable' {
         $h.Live() | Should -Be 1
         $h.Dispose()
     }
+
+    It 'refuses a slot past the capacity and a payload the table keeps for itself' {
+        $h = New-SubEthaHolderTable -Path (Join-Path $script:dir 'holders-past') -Capacity 2
+        { $h.Publish(2, 7) } | Should -Throw -ExpectedMessage '*slot 2 is past the 2 the table holds*'
+        { $h.Payload(2) } | Should -Throw -ExpectedMessage '*slot 2 is past the 2 the table holds*'
+        { $h.Release(2) } | Should -Throw -ExpectedMessage '*slot 2 is past the 2 the table holds*'
+        { $h.Claim(0) } | Should -Throw -ExpectedMessage '*would make the slot read as unheld*'
+        { $h.Claim([UInt64]::MaxValue) } | Should -Throw -ExpectedMessage '*still being decided*'
+        $h.Live() | Should -Be 0
+        $h.Dispose()
+    }
 }
 
 Describe 'SubEtha.Heartbeat and SubEtha.EpochBarrier' {
@@ -78,6 +89,14 @@ Describe 'SubEtha.Heartbeat and SubEtha.EpochBarrier' {
         $hb.TickGlobalEpoch() | Should -BeGreaterThan 0
         $hb.GlobalEpoch() | Should -BeGreaterThan 0
         $hb.Unregister($slot)
+        $hb.Dispose()
+    }
+
+    It 'refuses a slot past the capacity' {
+        $hb = New-SubEthaHeartbeat -Path (Join-Path $script:dir 'heartbeat-past') -Capacity 4
+        { $hb.Beat(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the table holds*'
+        { $hb.Snapshot(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the table holds*'
+        { $hb.Unregister(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the table holds*'
         $hb.Dispose()
     }
 
@@ -138,6 +157,33 @@ Describe 'SubEtha.FenceClock' {
         $c.Unregister($slot)
         $c.Dispose()
     }
+
+    It 'refuses to step its count past the largest a UInt64 holds' {
+        $c = New-SubEthaFenceClock -Path (Join-Path $script:dir 'fence-top') -Capacity 2
+        $slot = $c.Register()
+        # A physical part past the shared clock keeps every step on the count.
+        $future = [UInt64]::Parse('9223372036854775807')
+        { $c.Merge($slot, $future, [UInt64]::MaxValue) } | Should -Throw
+        $local = $c.GetLocal($slot)
+        $local.PhysicalUs | Should -Be 0
+        $local.Logical | Should -Be 0
+        $top = $c.Merge($slot, $future, [UInt64]::Parse('18446744073709551614'))
+        $top.PhysicalUs | Should -Be $future
+        $top.Logical | Should -Be ([UInt64]::MaxValue)
+        { $c.Tick($slot) } | Should -Throw
+        $c.GetLocal($slot).Logical | Should -Be ([UInt64]::MaxValue)
+        $c.Unregister($slot)
+        $c.Dispose()
+    }
+
+    It 'refuses a slot past the capacity' {
+        $c = New-SubEthaFenceClock -Path (Join-Path $script:dir 'fence-past') -Capacity 4
+        { $c.Tick(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the clock holds*'
+        { $c.Merge(4, 1, 0) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the clock holds*'
+        { $c.GetLocal(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the clock holds*'
+        { $c.Unregister(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the clock holds*'
+        $c.Dispose()
+    }
 }
 
 Describe 'SubEtha.Epochs' {
@@ -156,5 +202,28 @@ Describe 'SubEtha.Epochs' {
         @($e.DeadTickets()).Count | Should -Be 0
         $e.FreeDeadTicket(1) | Should -BeFalse
         $e.Dispose()
+    }
+
+    It 'refuses a ticket slot past the capacity' {
+        $e = New-SubEthaEpochs -Path (Join-Path $script:dir 'epochs-past') -Capacity 4
+        { $e.PublishTicket(4) } | Should -Throw -ExpectedMessage '*slot 4 is past the 4 the table holds*'
+        $e.Dispose()
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaHolderTable -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaHeartbeat -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaEpochBarrier -Path $p -HeartbeatPath "$p-beat" -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaFenceClock -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaEpochs -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Wait-SubEthaCondition -Path $p -Until { $true } -Timeout 0 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*the timeout must be positive*'
+        { Wait-SubEthaCondition -Path $p -Until { $true } -Timeout -1 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*the timeout must be a non-negative number of seconds*'
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
     }
 }

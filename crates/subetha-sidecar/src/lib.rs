@@ -43,6 +43,11 @@ use once_cell::sync::Lazy;
 
 pub mod bench_safe;
 
+/// The README, whose Rust examples `cargo test --doc` compiles.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 /// Stable identifier for a registered primitive instance.
 pub type InstanceId = u32;
 
@@ -52,10 +57,9 @@ pub type InstanceId = u32;
 /// Op kind 0 is reserved for "unspecified".
 pub const N_OP_KINDS: usize = 8;
 
-/// Maximum distinct producer thread ids tracked per op kind. Picked
-/// to be cheap (4*8*4 = 128 bytes per instance) while sufficient for
-/// the policy decisions that read this - once cardinality crosses 1,
-/// the policy migrates regardless of the exact count.
+/// Maximum distinct producer thread ids remembered per op kind, 128
+/// bytes per instance across the eight kinds. A kind seen from more
+/// threads reports one more than this.
 pub const MAX_TRACKED_THREADS_PER_KIND: usize = 4;
 
 /// Aggregated statistics for one registered instance.
@@ -251,11 +255,8 @@ unsafe impl Sync for Registration {}
 /// A scan drains the whole ring when it can (no sampling bias from FIFO
 /// order), and a ring holds 4096. Producers pushing while the scan
 /// drains can keep a ring from emptying; the cap stops one busy
-/// instance from holding the scan and starving the others.
-///
-/// Worst-case per-scan cost: 8192 observations * ~10 ns drain cost =
-/// ~80 us per instance, which an `unregister` of that instance waits
-/// out. With 100 instances this caps a single scan loop at ~8 ms.
+/// instance from holding the scan and starving the others, and bounds
+/// how long an `unregister` of that instance waits for the scan.
 const DRAIN_SAFETY_CAP: usize = 8192;
 
 /// Sidecar poll interval. Trade-off: shorter = faster reaction to
@@ -630,12 +631,13 @@ impl Sidecar {
         let mut drained_lat: u64 = 0;
         let mut drained_cont: u64 = 0;
         let mut drained_kinds: [u64; N_OP_KINDS] = [0; N_OP_KINDS];
-        // Per-scan dedupe of (op_kind, tid) pairs. Bounded at
-        // N_OP_KINDS * MAX_TRACKED_THREADS_PER_KIND so even a burst of
-        // distinct threads costs O(constant) per scan.
-        const DEDUPE_CAP: usize = N_OP_KINDS * MAX_TRACKED_THREADS_PER_KIND;
-        let mut tid_dedupe: [(u16, u32); DEDUPE_CAP] = [(0, 0); DEDUPE_CAP];
-        let mut tid_dedupe_len: usize = 0;
+        // The first distinct thread ids each op kind shows in this drain,
+        // one more per kind than the stats remember: that many distinct
+        // ids include one the stats do not hold, so folding them leaves
+        // each kind's count where folding every observation would.
+        const TIDS_PER_KIND: usize = MAX_TRACKED_THREADS_PER_KIND + 1;
+        let mut drained_tids = [[0u32; TIDS_PER_KIND]; N_OP_KINDS];
+        let mut drained_tid_counts = [0usize; N_OP_KINDS];
         for _ in 0..DRAIN_SAFETY_CAP {
             let Some(obs) = ring.pop() else { break };
             drained_ops += 1;
@@ -645,14 +647,11 @@ impl Sidecar {
             }
             let k = (obs.op_kind as usize).min(N_OP_KINDS - 1);
             drained_kinds[k] = drained_kinds[k].saturating_add(1);
-            // Inline dedupe of (op_kind, tid) pairs.
-            if obs.producer_thread_id != 0 && tid_dedupe_len < DEDUPE_CAP {
-                let pair = (obs.op_kind, obs.producer_thread_id);
-                let seen = tid_dedupe[..tid_dedupe_len].contains(&pair);
-                if !seen {
-                    tid_dedupe[tid_dedupe_len] = pair;
-                    tid_dedupe_len += 1;
-                }
+            let tid = obs.producer_thread_id;
+            let n = drained_tid_counts[k];
+            if tid != 0 && n < TIDS_PER_KIND && !drained_tids[k][..n].contains(&tid) {
+                drained_tids[k][n] = tid;
+                drained_tid_counts[k] = n + 1;
             }
         }
         if drained_ops == 0 {
@@ -665,10 +664,10 @@ impl Sidecar {
         for (slot, drained) in s.op_kind_counts.iter_mut().zip(drained_kinds.iter()) {
             *slot = slot.saturating_add(*drained);
         }
-        // Fold deduped (op_kind, tid) pairs into per-op-kind
-        // distinct-thread tracking on the stats struct.
-        for &(op_kind, tid) in tid_dedupe[..tid_dedupe_len].iter() {
-            record_thread_for_op(&mut s, op_kind, tid);
+        for (k, (tids, &n)) in drained_tids.iter().zip(drained_tid_counts.iter()).enumerate() {
+            for &tid in &tids[..n] {
+                record_thread_for_op(&mut s, k as u16, tid);
+            }
         }
         s.last_drain_us = Instant::now().duration_since(reg.registered_at).as_micros() as u64;
         let current_tag = header.tag();
@@ -1242,6 +1241,54 @@ mod tests {
         let stats = inst.stats().expect("instance should be registered");
         assert_eq!(stats.ops_observed, 10);
         assert!(stats.total_latency_ticks >= 1000);
+    }
+
+    /// A registration no sidecar holds: the test scans it itself, so it
+    /// decides which pushes one scan drains.
+    fn unscanned_registration(header: &HandshakeHeader, ring: &ObservationRing) -> Registration {
+        ring.arm();
+        Registration {
+            header: NonNull::from(header),
+            ring: NonNull::from(ring),
+            instance: None,
+            policy: Box::new(NoMigrationPolicy),
+            stats: SwapCell::new(InstanceStats::default()),
+            registered_at: Instant::now(),
+        }
+    }
+
+    fn push_from(ring: &ObservationRing, op_kind: u16, tids: impl IntoIterator<Item = u32>) {
+        for tid in tids {
+            assert!(ring.push(Observation { op_kind, producer_thread_id: tid, ..Observation::ZERO }));
+        }
+    }
+
+    #[test]
+    fn a_crowded_op_kind_leaves_the_other_kinds_threads_counted() {
+        let (header, ring) = (HandshakeHeader::new(), ObservationRing::new());
+        let reg = unscanned_registration(&header, &ring);
+        push_from(&ring, 1, 1..=40);
+        push_from(&ring, 2, [100, 101]);
+        Sidecar::scan_registration(&reg);
+        let stats = *reg.stats.load();
+        assert_eq!(stats.ops_observed, 42);
+        assert_eq!(stats.distinct_threads_for(1), MAX_TRACKED_THREADS_PER_KIND as u8 + 1);
+        assert_eq!(stats.distinct_threads_for(2), 2);
+    }
+
+    #[test]
+    fn a_new_thread_behind_remembered_ones_saturates_the_count() {
+        let (header, ring) = (HandshakeHeader::new(), ObservationRing::new());
+        let reg = unscanned_registration(&header, &ring);
+        push_from(&ring, 1, 1..=4);
+        Sidecar::scan_registration(&reg);
+        assert_eq!(reg.stats.load().distinct_threads_for(1), 4);
+        for _ in 0..10 {
+            push_from(&ring, 1, 1..=4);
+        }
+        push_from(&ring, 1, [5]);
+        Sidecar::scan_registration(&reg);
+        assert_eq!(reg.stats.load().distinct_threads_for(1), MAX_TRACKED_THREADS_PER_KIND as u8 + 1);
     }
 
     #[test]

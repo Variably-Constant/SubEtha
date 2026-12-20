@@ -153,12 +153,9 @@ tile size; AVX-512 would separate from AVX2 on a larger tile.
 
 - **Cross-process visibility**: any process scans the same
   tile; the mutex baseline cannot.
-- **SeqLock-safe concurrent insert + read**: versions written
-  with Release pair with readers' Acquire loads. No torn
-  reads.
-- **Snapshot isolation semantics**: visibility is
-  monotonic in snapshot; readers see a consistent view
-  bounded by their chosen snapshot value.
+- **Snapshot isolation semantics**: for settled lanes visibility is
+  monotonic in snapshot: a larger snapshot sees every lane a smaller
+  one saw.
 
 ---
 
@@ -227,30 +224,29 @@ slots by snapshot version for time-point queries.
 
 ## Common pitfalls
 
-- **Treating visible_mask as exact at a writer-in-progress
-  boundary.** A version with Release semantics becomes visible
-  to readers' Acquire load after the write; brief windows of
-  invisibility during write are by design.
+- **Treating a lane as settled while an insert may be in it.** A
+  lane reads as occupied from the insert's claim, at the version it
+  held before (zero on a fresh tile) until the insert stores its own,
+  so `visible_mask` can report it at any snapshot and `at` can return
+  that version with a payload being written. A payload above 8 bytes
+  can be torn, and the same holds for a reader in `at` when `remove`
+  and a new insert reuse its lane. A value is exact once its insert has
+  returned and no later insert takes the lane.
 
 - **Sizing one tile for >16 keys.** Partition across multiple
   tiles; each tile holds at most 16 versioned values.
-
-- **Wrapping in a Mutex.** Pointless; the per-slot version +
-  Release/Acquire is already the synchronization mechanism.
 
 ---
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_time_point.rs` (537
-  lines, 8 unit tests covering empty-tile mask, insert + visible
+- Source: `crates/subetha-cxc/src/shared_time_point.rs` (9 unit
+  tests covering empty-tile mask, attach and reset, insert + visible
   at snapshot, fill-to-capacity overflow, remove + lane reuse,
   zero-snapshot boundary, SIMD-matches-scalar across boundary
   snapshots, cross-handle visibility, and disk persistence).
 - Bench: `crates/subetha-cxc/benches/shared_time_point.rs`
   (insert, visible_mask, visible_count, at vs `Mutex<Vec>`).
-- Underlying primitive: [Shared Atomic](../atomics/shared-atomic/) -
-  the AtomicU32 occupied bitmap + per-slot AtomicU64 versions.
 - Sibling primitive: [Shared Fence Clock](../locks/shared-fence-clock/) -
   cross-process HLC; SharedTimePointTile is the per-slot
   versioned-data layer.

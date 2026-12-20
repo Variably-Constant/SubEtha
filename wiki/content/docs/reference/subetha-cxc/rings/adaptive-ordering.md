@@ -69,7 +69,7 @@ stamped ring is served by the merge flag instead.
 One small shared region per stamped ring (`<prefix>.ordering.bin`
 at the File locale, `{prefix}_ordering` named region at ShmFs, an
 in-process page at Anon): a header cache line (magic, mode flag,
-stamp kind, inversion counter, shared stamp counter, drainer lease)
+stamp kind, inversion counter, shared stamp counter)
 plus one cache line per producer slot (`issued` + `watermark`
 stamps).
 
@@ -158,18 +158,15 @@ The reorder consumer keeps most of the cheap-merge throughput while
 delivering exactly. On invariant-TSC hosts the freshness guard already
 holds, so `AdaptiveOrderedReceiver` delivers directly with no overhead.
 
-## Single drainer
+## Many consumers
 
-With M concurrent consumers, "global FIFO delivery" is meaningless
-downstream - two concurrent pops race regardless of pop order - so
-merge mode implies one active drainer. On rings with
-`max_consumers > 1` the merge pop auto-acquires a drainer lease in
-the ordering header (the [`OwnerLease`](../../ownership-types/owner-lease/)
-claim protocol embedded in the region so every locale gets it):
-losers get `RingError::NotDrainer` and back off; a dead drainer
-becomes preemptible after `DRAINER_GRACE_EPOCHS` missed heartbeats
-(the QoS sidecar ticks the epoch each scan). Multi-consumer callers
-that want exact pop-sequence semantics keep the Vyukov morph path.
+Every consumer may merge-pop. A pop takes the lowest-stamped head it
+finds and claims it with one compare-and-swap on that ring's tail; a
+claim another consumer won first sends the pop to look again, so no
+consumer waits on another and none is refused. Stamp order holds within
+each pop. Two consumers' pops still race downstream, whatever order they
+claimed in, so callers that want one exact pop sequence across consumers
+keep the Vyukov morph path.
 
 ## API map
 
@@ -296,7 +293,7 @@ versions of this section.
 | Surface | Wiring |
 |---|---|
 | [`QosPolicy`](../../coordination-types/qos-policy/) | `Ordering { PerProducer, GlobalFifo }` knob + `recommends_ordering_change`. |
-| `AdaptiveRingSidecar::spawn_with_qos` | Consults both a shape policy (`QosRingShapePolicy`: GlobalFifo + unstamped -> Vyukov morph) and an `OrderingPolicy` (`DefaultOrderingPolicy`: declaration always; inversion rate when `auto_order_threshold` pre-authorizes) per scan tick, and ticks the drainer epoch. |
+| `AdaptiveRingSidecar::spawn_with_qos` | Consults both a shape policy (`QosRingShapePolicy`: GlobalFifo + unstamped -> Vyukov morph) and an `OrderingPolicy` (`DefaultOrderingPolicy`: declaration always; inversion rate when `auto_order_threshold` pre-authorizes) per scan tick. |
 | `AdaptiveIpc` | `create_with_ordering(..., ordering, auto_order)` builds the stamped ring; `set_ordering(...)` applies declarations at runtime (stamped: merge flag; unstamped: Vyukov morph); `maybe_promote()` runs the pre-authorized auto-order check. |
 | `AutoIpc` | `.ordering(GlobalFifo)` pins inference to the streaming family (deques cannot honor FIFO) and `.auto_order(threshold)` pre-authorizes the automatic response; `.build_adaptive::<T>()` constructs the wired endpoint. |
 | [`LocaleAdaptiveRing`](../locale-adaptive-ring/) | `create_with_ordering_stamps` stamps all three locale backings with one kind; `set_ordering_mode` applies to all three so the discipline follows migrations. |
@@ -333,13 +330,13 @@ across repeated back-to-back runs:
 
 ## References
 
-- Source: `crates/subetha-cxc/src/ordering.rs` (984 lines, 12
-  unit tests - stamp sources, region, gates, drainer lease) +
+- Source: `crates/subetha-cxc/src/ordering.rs` (stamp sources, the
+  region and the gates, unit-tested) +
   `crates/subetha-cxc/src/adaptive_ring.rs` (stamped paths -
   `with_ordering_stamps[_kind]` / `try_recv_with_stamp` / the pin
   `stamped_try_push` / `ordered_try_pop[_with_stamp]` - the merge
   pop, `OrderingPolicy` / `DefaultOrderingPolicy`, and the
-  `spawn_with_qos[_gated]` sidecar; `DRAINER_GRACE_EPOCHS = 3`).
+  `spawn_with_qos[_gated]` sidecar).
 - Exact delivery: `crates/subetha-cxc/src/reorder.rs`
   (`ReorderBuffer` / `ReorderingReceiver` / `AdaptiveOrderedReceiver`,
   unit-tested) + `crates/subetha-cxc/examples/ordering_race_proof.rs`

@@ -158,7 +158,7 @@ fn place(holders: Result<SharedHolderTable, SharedHolderError>, mode: u32, out: 
 /// Obtain the table at `path` with `capacity` slots: an empty one is laid
 /// out when the file does not exist, an existing one is attached with its
 /// claims in place, so a late joiner does not release anyone. A file
-/// built with another capacity is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// built with another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn subetha_holders_create(path: *const c_char, capacity: u
 }
 
 /// Attach to the table another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

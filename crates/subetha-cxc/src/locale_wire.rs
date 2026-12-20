@@ -1,4 +1,4 @@
-//! `Locale::Wire`: userspace NIC access (cross-platform).
+//! The wire locale: userspace NIC access (cross-platform).
 //!
 //! The lowest byte locale, whose "other side" is the NIC hardware: bytes
 //! flow producer -> TX ring -> NIC, or NIC -> RX ring -> consumer, with
@@ -62,7 +62,7 @@ const RX_FRAMES: usize = 16;
 #[cfg(target_os = "linux")]
 const TX_FRAMES: usize = 16;
 
-/// A `Locale::Wire` endpoint: an AF_XDP socket bound to one NIC (or
+/// A wire-locale endpoint: an AF_XDP socket bound to one NIC (or
 /// `veth`) queue, with the UMEM + four rings + libxdp redirect program
 /// wired up. Transmits and receives raw Ethernet frames with the socket
 /// stack bypassed.
@@ -591,7 +591,7 @@ mod windows_impl {
     const FRAME_SIZE: u32 = 2048;
     const RING_SIZE: u32 = 32;
 
-    /// A `Locale::Wire` endpoint on Windows: an XDP-for-Windows AF_XDP
+    /// A wire-locale endpoint on Windows: an XDP-for-Windows AF_XDP
     /// socket bound to one NIC queue, with the UMEM + four rings + an
     /// `XdpCreateProgram` redirect rule. Same `send_frame` / `recv_frame`
     /// surface as the Linux side.
@@ -1075,7 +1075,7 @@ mod freebsd_impl {
         unsafe { std::ptr::write_unaligned(base.add(off) as *mut T, v) }
     }
 
-    /// A `Locale::Wire` endpoint backed by a netmap port. Transmits and
+    /// A wire-locale endpoint backed by a netmap port. Transmits and
     /// receives raw Ethernet frames with the socket stack bypassed.
     pub struct WireSocket {
         d: *mut c_void, // struct nmport_d *
@@ -1237,7 +1237,7 @@ mod macos_impl {
         (x + 3) & !3
     }
 
-    /// A `Locale::Wire` endpoint backed by a BPF device bound to one NIC.
+    /// A wire-locale endpoint backed by a BPF device bound to one NIC.
     /// Transmits raw Ethernet frames via `write` and receives them via
     /// `read` (the kernel returns one-or-more `bpf_hdr`-prefixed frames per
     /// read), bypassing the socket stack.

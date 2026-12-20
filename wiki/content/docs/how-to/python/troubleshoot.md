@@ -15,7 +15,7 @@ raising:
 |---|---|
 | `False` from a send or push | the structure is full |
 | `None` from a receive or pop | there is nothing there |
-| `None` from `try_write`, `read_for`, `write_for` | somebody else holds it, or the timeout passed |
+| `False` from `try_claim` | another process holds the role and is still beating |
 | `0` from a sweep | nothing was reclaimable |
 | `None` from a measurement | it is not measured yet, which is not the same as zero |
 
@@ -31,9 +31,14 @@ a value was observed and it was zero. They are different answers.
 | Raised | When |
 |---|---|
 | `ValueError` | an argument that cannot be right, caught before anything was touched |
-| `OSError` | a failure underneath: the path, the permissions, or a capacity that disagrees with the file already there |
+| `IndexError` | an index or a range past the end |
+| `KeyError` | no entry for the key |
+| `TimeoutError` | a wait that ran out before what it waited for arrived |
+| `io.UnsupportedOperation` | a write to a structure opened read-only |
+| `OSError` | a failure the operating system reported, with `errno` and, when the call opened a path, `filename`: `FileNotFoundError` and `PermissionError` are the common ones. A structure that is full or out of slots raises a plain `OSError`. |
+| `subetha.LayoutMismatch` | the file holds a structure of another shape: another kind, or another capacity or element size. An `OSError`. |
 | `subetha.Lagged` | a subscriber fell far enough behind that what it asked for had been overwritten |
-| `subetha.Contended` | a lease or a lane is held by somebody else |
+| `subetha.Contended` | a lane is held by somebody else, or every lane is |
 | `subetha.WrongLane` | the key belongs to another lane, and the message names which |
 
 ```python
@@ -63,15 +68,17 @@ name that never existed. Do not probe with `hasattr` or by catching
 `AttributeError`: both answer the same for a missing feature and a
 typo.
 
-**A free-threaded interpreter got the wrong wheel.** The stable ABI
-does not cover free-threading until 3.15, so that build needs its own
-wheel. `subetha.free_threaded` reports which one is installed.
+**A free-threaded interpreter got the wrong wheel.** A free-threaded
+3.15 or later takes the abi3t wheel, and a free-threaded 3.14 a wheel
+built for 3.14 alone; the stable ABI wheel serves only interpreters with
+the lock. `subetha.free_threaded` reports whether the running
+interpreter has no lock.
 
 ## A structure that will not open
 
 The constructor creates the structure when it is absent and attaches
 when it is present. `open` insists it already exists, and raises
-`OSError` when it does not:
+`FileNotFoundError` when it does not:
 
 ```python
 r = subetha.Ring("/ipc/events", capacity=4096)        # creates or attaches
@@ -79,7 +86,9 @@ r = subetha.Ring.open("/ipc/events", capacity=4096)   # must already exist
 ```
 
 The capacity is part of the layout rather than a hint, so opening with
-a capacity that disagrees with the file on disk is also an `OSError`.
+a capacity that disagrees with the file on disk raises
+`subetha.LayoutMismatch`. Both are an `OSError`, so one `except OSError`
+catches every failure to open.
 
 Paths are resolved by the operating system from the process's working
 directory, so a relative path means different files to two processes
@@ -148,14 +157,12 @@ Then check, in this order:
 
 ## A coroutine that will not await
 
-Only part of the surface can be awaited soundly. A hold belongs to the
-thread that took it and cannot be handed back, and a `SensReceiver`
-cannot leave its thread at all. That is why `subetha.aio` takes your
-work as a callable for the lock forms rather than handing you something
-to await:
+Only part of the surface can be awaited soundly. A `SensReceiver` cannot
+leave its thread at all, so `subetha.aio` asks on this one and yields
+between tries:
 
 ```python
-answer = await aio.with_write_lock(lock, lambda: do_the_work())
+items = await aio.poll(receiver, timeout=5)
 ```
 
 See [Threads, asyncio and lifetimes](../threads-and-lifetimes/).

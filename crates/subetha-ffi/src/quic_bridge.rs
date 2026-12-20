@@ -136,20 +136,20 @@ pub unsafe extern "C" fn subetha_quic_bridge_client(
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
-    entry(|| {
-        if let Err(code) = require_initialized() {
-            return code;
-        }
-        #[cfg(feature = "quic-bridge")]
-        {
-            unsafe { built::client(ring, server_addr, bind_addr, sni, cert, cert_len, mode, out) }
-        }
-        #[cfg(not(feature = "quic-bridge"))]
-        {
+    #[cfg(feature = "quic-bridge")]
+    {
+        unsafe { built::client(ring, server_addr, bind_addr, sni, cert, cert_len, mode, out) }
+    }
+    #[cfg(not(feature = "quic-bridge"))]
+    {
+        entry(|| {
+            if let Err(code) = require_initialized() {
+                return code;
+            }
             let _unused = (ring, server_addr, bind_addr, sni, cert, cert_len, mode, out);
             unavailable()
-        }
-    })
+        })
+    }
 }
 
 /// Make the server half: it binds `addr`, accepts one connection and
@@ -171,20 +171,20 @@ pub unsafe extern "C" fn subetha_quic_bridge_server(
     mode: u32,
     out: *mut subetha_handle,
 ) -> i32 {
-    entry(|| {
-        if let Err(code) = require_initialized() {
-            return code;
-        }
-        #[cfg(feature = "quic-bridge")]
-        {
-            unsafe { built::server(ring, addr, cert, cert_len, key, key_len, mode, out) }
-        }
-        #[cfg(not(feature = "quic-bridge"))]
-        {
+    #[cfg(feature = "quic-bridge")]
+    {
+        unsafe { built::server(ring, addr, cert, cert_len, key, key_len, mode, out) }
+    }
+    #[cfg(not(feature = "quic-bridge"))]
+    {
+        entry(|| {
+            if let Err(code) = require_initialized() {
+                return code;
+            }
             let _unused = (ring, addr, cert, cert_len, key, key_len, mode, out);
             unavailable()
-        }
-    })
+        })
+    }
 }
 
 /// The port the server half listens on, into `out`. For a server bound to
@@ -273,7 +273,7 @@ mod built {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use parking_lot::Mutex;
+    use subetha_cxc::claim::Claim;
     use subetha_cxc::quic_bridge::{
         generate_self_signed_cert, install_default_crypto_provider, make_client_config_from_der,
         make_server_config_from_der, QuicBridgeClient, QuicBridgeError, QuicBridgeServer,
@@ -284,7 +284,7 @@ mod built {
     };
     use crate::handle::{subetha_handle, Object};
     use crate::ring::{copy_out, text};
-    use crate::runtime::{issue, resolve_mode, with_ring, SUBETHA_MODE_MANAGED};
+    use crate::runtime::{entry, issue, resolve_mode, with_ring, SUBETHA_MODE_MANAGED};
     use crate::tcp_bridge::{SUBETHA_BRIDGE_CLIENT, SUBETHA_BRIDGE_SERVER};
 
     use super::subetha_quic_bridge_stats;
@@ -319,14 +319,14 @@ mod built {
         progress: Arc<Progress>,
         /// The thread a managed run is on, joined when the handle is
         /// destroyed so a run never outlives the object it reports to.
-        worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+        worker: Claim<Option<std::thread::JoinHandle<()>>>,
     }
 
     impl QuicBridgeObject {
         /// A run in flight is on a socket this cannot interrupt, so the
         /// destroy joins it rather than abandoning it.
         pub(crate) fn interrupt(&self) {
-            if let Some(handle) = self.worker.lock().take()
+            if let Some(handle) = self.worker.claim().take()
                 && handle.join().is_err()
             {
                 eprintln!("subetha: a QUIC bridge run panicked and left no code");
@@ -410,6 +410,10 @@ mod built {
         SUBETHA_OK
     }
 
+    /// The ring is taken first, as a guarded call of its own, and the half
+    /// is made in another: a borrow of the handle table does not nest, and
+    /// the step that refuses keeps the detail it wrote.
+    ///
     /// # Safety
     /// The pointer contract of `subetha_quic_bridge_client`.
     #[allow(clippy::too_many_arguments)]
@@ -423,53 +427,58 @@ mod built {
         mode: u32,
         out: *mut subetha_handle,
     ) -> i32 {
-        if out.is_null() {
-            return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
-        }
-        let server = match unsafe { address(server_addr, "server_addr") } {
-            Ok(a) => a,
-            Err(code) => return code,
-        };
-        let bind = match unsafe { address(bind_addr, "bind_addr") } {
-            Ok(a) => a,
-            Err(code) => return code,
-        };
-        let name = match unsafe { text(sni, "sni") } {
-            Ok(t) => t,
-            Err(code) => return code,
-        };
-        let trusted = match unsafe { borrowed(cert, cert_len, "cert") } {
-            Ok(b) => b,
-            Err(code) => return code,
-        };
-        let mode = match resolve_mode(mode) {
-            Ok(m) => m,
-            Err(code) => return code,
-        };
-        install_default_crypto_provider();
-        let config = match make_client_config_from_der(trusted) {
-            Ok(c) => c,
-            Err(e) => return code_for(&e),
-        };
         let mut taken = None;
         let code = with_ring(ring, |r| {
             taken = Some(Arc::clone(&r.ring));
             SUBETHA_OK
         });
         let Some(producer) = taken else { return code };
-        let object = QuicBridgeObject {
-            half: Arc::new(Half::Client(
-                QuicBridgeClient::new(producer, server, config, bind),
-                name.to_owned(),
-            )),
-            mode,
-            role: SUBETHA_BRIDGE_CLIENT,
-            progress: Arc::new(Progress::default()),
-            worker: Mutex::new(None),
-        };
-        unsafe { issue(Object::QuicBridge(object), out) }
+        entry(|| {
+            if out.is_null() {
+                return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
+            }
+            let server = match unsafe { address(server_addr, "server_addr") } {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            let bind = match unsafe { address(bind_addr, "bind_addr") } {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            let name = match unsafe { text(sni, "sni") } {
+                Ok(t) => t,
+                Err(code) => return code,
+            };
+            let trusted = match unsafe { borrowed(cert, cert_len, "cert") } {
+                Ok(b) => b,
+                Err(code) => return code,
+            };
+            let mode = match resolve_mode(mode) {
+                Ok(m) => m,
+                Err(code) => return code,
+            };
+            install_default_crypto_provider();
+            let config = match make_client_config_from_der(trusted) {
+                Ok(c) => c,
+                Err(e) => return code_for(&e),
+            };
+            let object = QuicBridgeObject {
+                half: Arc::new(Half::Client(
+                    QuicBridgeClient::new(producer, server, config, bind),
+                    name.to_owned(),
+                )),
+                mode,
+                role: SUBETHA_BRIDGE_CLIENT,
+                progress: Arc::new(Progress::default()),
+                worker: Claim::new(None),
+            };
+            unsafe { issue(Object::QuicBridge(object), out) }
+        })
     }
 
+    /// The ring is taken first, as a guarded call of its own, and the half
+    /// is made in another, as `client` does.
+    ///
     /// # Safety
     /// The pointer contract of `subetha_quic_bridge_server`.
     #[allow(clippy::too_many_arguments)]
@@ -483,61 +492,63 @@ mod built {
         mode: u32,
         out: *mut subetha_handle,
     ) -> i32 {
-        if out.is_null() {
-            return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
-        }
-        let socket = match unsafe { address(addr, "addr") } {
-            Ok(a) => a,
-            Err(code) => return code,
-        };
-        let cert_bytes = match unsafe { borrowed(cert, cert_len, "cert") } {
-            Ok(b) => b,
-            Err(code) => return code,
-        };
-        let key_bytes = match unsafe { borrowed(key, key_len, "key") } {
-            Ok(b) => b,
-            Err(code) => return code,
-        };
-        let mode = match resolve_mode(mode) {
-            Ok(m) => m,
-            Err(code) => return code,
-        };
-        install_default_crypto_provider();
-        let config = match make_server_config_from_der(cert_bytes, key_bytes) {
-            Ok(c) => c,
-            Err(e) => return code_for(&e),
-        };
         let mut taken = None;
         let code = with_ring(ring, |r| {
             taken = Some(Arc::clone(&r.ring));
             SUBETHA_OK
         });
         let Some(consumer) = taken else { return code };
-        // Binding spawns the endpoint's driver on the runtime it is
-        // entered in, and only that runtime can drive it afterward, so
-        // the runtime stays with the endpoint and every accept runs on it.
-        // It is driven only while a run is, so between runs the object
-        // holds no thread.
-        let runtime = match here() {
-            Ok(rt) => rt,
-            Err(code) => return code,
-        };
-        let bound = {
-            let _entered = runtime.enter();
-            QuicBridgeServer::bind(consumer, socket, config)
-        };
-        let bridge = match bound {
-            Ok(s) => s,
-            Err(e) => return code_for(&e),
-        };
-        let object = QuicBridgeObject {
-            half: Arc::new(Half::Server { bridge, runtime }),
-            mode,
-            role: SUBETHA_BRIDGE_SERVER,
-            progress: Arc::new(Progress::default()),
-            worker: Mutex::new(None),
-        };
-        unsafe { issue(Object::QuicBridge(object), out) }
+        entry(|| {
+            if out.is_null() {
+                return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
+            }
+            let socket = match unsafe { address(addr, "addr") } {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            let cert_bytes = match unsafe { borrowed(cert, cert_len, "cert") } {
+                Ok(b) => b,
+                Err(code) => return code,
+            };
+            let key_bytes = match unsafe { borrowed(key, key_len, "key") } {
+                Ok(b) => b,
+                Err(code) => return code,
+            };
+            let mode = match resolve_mode(mode) {
+                Ok(m) => m,
+                Err(code) => return code,
+            };
+            install_default_crypto_provider();
+            let config = match make_server_config_from_der(cert_bytes, key_bytes) {
+                Ok(c) => c,
+                Err(e) => return code_for(&e),
+            };
+            // Binding spawns the endpoint's driver on the runtime it is
+            // entered in, and only that runtime can drive it afterward, so
+            // the runtime stays with the endpoint and every accept runs on it.
+            // It is driven only while a run is, so between runs the object
+            // holds no thread.
+            let runtime = match here() {
+                Ok(rt) => rt,
+                Err(code) => return code,
+            };
+            let bound = {
+                let _entered = runtime.enter();
+                QuicBridgeServer::bind(consumer, socket, config)
+            };
+            let bridge = match bound {
+                Ok(s) => s,
+                Err(e) => return code_for(&e),
+            };
+            let object = QuicBridgeObject {
+                half: Arc::new(Half::Server { bridge, runtime }),
+                mode,
+                role: SUBETHA_BRIDGE_SERVER,
+                progress: Arc::new(Progress::default()),
+                worker: Claim::new(None),
+            };
+            unsafe { issue(Object::QuicBridge(object), out) }
+        })
     }
 
     /// # Safety
@@ -636,7 +647,7 @@ mod built {
             });
         match worker {
             Ok(handle) => {
-                *b.worker.lock() = Some(handle);
+                *b.worker.claim() = Some(handle);
                 SUBETHA_OK
             }
             Err(e) => {

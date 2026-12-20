@@ -16,7 +16,7 @@ backings.
 
 | Platform | Backend |
 |---|---|
-| Linux + macOS | `libc::shm_open` + `ftruncate` + memmap2 via `File::from_raw_fd` |
+| Linux, FreeBSD, macOS | `libc::shm_open` + `ftruncate` + memmap2 via `File::from_raw_fd` |
 | Windows | `windows_sys::CreateFileMappingW(INVALID_HANDLE_VALUE, ...)`, or `OpenFileMappingW` for a region that must exist, + `MapViewOfFile` |
 
 Naming: the caller's logical name is prefixed with `/subetha_` on
@@ -38,9 +38,9 @@ mapping is prefaulted on construction.
 |---|---|
 | `ShmFile::create_or_open_named(name: &str, size: usize) -> io::Result<Self>` | Create or open a named shared-memory region of `size` bytes in the per-session namespace. Asserts `size > 0`. |
 | `ShmFile::create_or_open_named_in(name: &str, size: usize, ns: ShmNamespace) -> io::Result<Self>` | The same, naming the region in `ns`. `ShmNamespace::Machine` resolves one name to one region for every Windows session, which is what a service in session 0 and its interactive clients need; creating one requires `SeCreateGlobalPrivilege` and a caller without it gets the OS error rather than a per-session region. On Unix a POSIX name is machine-wide either way and the choice changes nothing. |
-| `ShmFile::create_or_open_named_secured(name: &str, size: usize, ns: ShmNamespace, sddl: Option<&str>) -> io::Result<Self>` | The same, with `sddl` as the security descriptor a create applies to the region. See [Access control](#access-control). For a region either side may reach first; the handle owns the name only if this call made the region. |
+| `ShmFile::create_or_open_named_secured(name: &str, size: usize, ns: ShmNamespace, sddl: Option<&str>) -> io::Result<Self>` | The same, with `sddl` as the security descriptor a create applies to the region. See [Access control](#access-control). For a region either side may reach first; the handle owns the name only if this call made the region. A region of this name shorter than `size` keeps its length: the create is refused as `open_named_in` refuses a region smaller than `size`, and on macOS, where an object takes a length only at creation, with the OS error of the failed grow. On Linux and FreeBSD a region is sized under a staging name and takes its public name whole, so no opener sizes one it finds and two creators of different sizes cannot shrink a region under the other's mapping. |
 | `ShmFile::create_named_secured(name: &str, size: usize, ns: ShmNamespace, sddl: Option<&str>) -> io::Result<Self>` | The creator's call: as `create_or_open_named_secured`, and the handle owns the name even when a region of that name was already there, such as one a process that died left behind, which the creator then lays out afresh. |
-| `ShmFile::open_named_in(name: &str, size: usize, ns: ShmNamespace) -> io::Result<Self>` | Open a region that must already exist. One nobody made is `io::ErrorKind::NotFound`, never a fresh empty region; one smaller than `size` is refused. The handle never owns the name. |
+| `ShmFile::open_named_in(name: &str, size: usize, ns: ShmNamespace) -> io::Result<Self>` | Open a region that must already exist. One nobody made is `io::ErrorKind::NotFound`, never a fresh empty region; one smaller than `size` is `io::ErrorKind::InvalidData` carrying the length `layout::Mismatch`, which `Mismatch::carried_by` reads and which prints as "the file is 16384 bytes where 1048576 were asked for". A Windows section is a whole number of pages, so the length it reports is the size it was created with rounded up to a page. A larger region maps its first `size` bytes. The handle never owns the name. |
 | `ShmFile::open_named_secured(name: &str, size: usize, ns: ShmNamespace, sddl: Option<&str>) -> io::Result<Self>` | The same, keeping `sddl` for the objects made beside the region, such as a waker's park events. The region itself keeps the descriptor it was made with. |
 | `shm.as_mut_slice() -> &mut [u8]` | Cross-platform mutable byte slice into the mapped region. |
 | `shm.len() -> usize` | Region size in bytes. |
@@ -122,9 +122,10 @@ A handle owns the region's name when it made the region, or when it
 was created with `create_named_secured`, unless it gave the name up with
 `keep_name`. Drop:
 
-- Unix: drops the inner `File` (closes the fd), and a handle that owns
-  the name calls `shm_unlink` on it, so a later create with the same
-  name starts fresh. A handle that opened a region another made leaves
+- Unix: the region's descriptor already closed once the region was
+  mapped, since the mapping keeps the memory. A handle that owns the
+  name calls `shm_unlink` on it, so a later create with the same name
+  starts fresh. A handle that opened a region another made leaves
   the name alone, so peers attaching and leaving never stop a later
   process from attaching.
 - Windows: `UnmapViewOfFile` + `CloseHandle`. Windows refcounts
@@ -168,8 +169,8 @@ assert_eq!(&b.as_mut_slice()[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shm_file.rs` (1,151 lines, 16 unit
-  tests: create+read/write, two-handles-same-memory, deterministic
+- Source: `crates/subetha-cxc/src/shm_file.rs` (unit tests:
+  create+read/write, two-handles-same-memory, deterministic
   names, namespace prefix selection, an AppContainer name in the
   container's directory, a SID's string form round trip, SIDs outside
   the AppContainer range refused, a container name deriving its SID
@@ -177,9 +178,11 @@ assert_eq!(&b.as_mut_slice()[0..4], &[0xDE, 0xAD, 0xBE, 0xEF]);
   silently falls back to a per-session region, a descriptor that is
   either applied or fails the create, drop-then-recreate-fresh, an open
   of a missing region reporting not found, an open larger than the
-  region refused, who owns a name, an opener's drop leaving the name
-  for later openers, and an Apple-gated name-length test). `ShmFile`
-  lives in the `pub mod shm_file` module path.
+  region refused with both lengths, a create over a shorter section
+  refused with both lengths (Windows), who owns a name, an opener's drop
+  leaving the name for later openers, a kept name outliving its handle
+  until removed by name (Unix), and an Apple-gated name-length test).
+  `ShmFile` lives in the `pub mod shm_file` module path.
 - [`LocaleAdaptiveRing`](../../rings/locale-adaptive-ring/) -
   uses `ShmFile` for the `Locale::ShmFs` backing.
 - [`SpscRingCore::create_from_shm`](../../rings/shared-ring-spsc/),

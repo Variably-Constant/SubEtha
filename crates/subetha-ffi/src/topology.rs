@@ -16,7 +16,7 @@ use subetha_cxc::shared_topology_map::{
 };
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_TOPOLOGY};
@@ -71,6 +71,13 @@ pub(crate) struct TopologyObject {
 }
 
 impl TopologyObject {
+    /// The map as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.map
+    }
+}
+
+impl TopologyObject {
     /// A map parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 }
@@ -88,11 +95,8 @@ fn code_for(e: TopologyError) -> i32 {
         TopologyError::NodeIndexOutOfBounds => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "that node index is past the last node")
         }
-        TopologyError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the map on disk was built for another node count",
-        ),
-        TopologyError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        e @ TopologyError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
+        TopologyError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -130,7 +134,7 @@ unsafe fn read_arguments<'a>(
 /// `fan_out_threshold` and `fan_in_threshold`: an empty one is initialized
 /// when the file does not exist, an existing one is attached with its
 /// counts in place. A map built for another node count is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -187,7 +191,7 @@ pub unsafe extern "C" fn subetha_topology_reset(
 }
 
 /// Attach to the map another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent one.
+/// exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

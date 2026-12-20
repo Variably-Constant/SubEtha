@@ -96,7 +96,7 @@ const AMPLIFICATION_FACTOR: u64 = 3;
 
 /// How long the receiver waits for a `PATH_RESPONSE` before declaring the new
 /// address unreachable and reverting to the previous one (a spoofed move never
-/// answers; a genuine migration answers within a round trip).
+/// replies; a genuine migration replies within a round trip).
 const CHALLENGE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Minimum interval between resends of one admission challenge. Bounds the
@@ -189,15 +189,12 @@ const LOSS_WINDOW: usize = 1024;
 /// so a cold-start cluster cannot read as catastrophic loss and slam FEC to max.
 const LOSS_WINDOW_MIN_FILL: usize = 256;
 
-/// Derive a per-connection id from the invariant TSC, the wall clock, the pid
-/// and the local port, so two processes starting in the same instant draw
-/// different ids.
-///
-/// The wall clock alone is not enough: its granularity is coarse enough that
-/// 1000 draws in a loop yield 484 distinct values on a Windows host, and two
-/// peers that also share a port then collide. A production server facing
-/// untrusted peers would draw this from a CSPRNG.
-fn derive_conn_id(local_port: u16) -> u64 {
+/// A per-connection id from the stamp (the invariant TSC, or the monotonic
+/// clock where there is none), the wall clock, the pid, the local port and a
+/// per-process draw count. Two draws in one process differ even when both
+/// clocks return the same reading. A production server facing untrusted
+/// peers would draw this from a CSPRNG.
+pub(crate) fn derive_conn_id(local_port: u16) -> u64 {
     let kind = if crate::ordering::has_invariant_tsc() {
         crate::ordering::StampKind::Tsc
     } else {
@@ -208,10 +205,21 @@ fn derive_conn_id(local_port: u16) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut x = tsc
+    static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let draw = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mix_conn_id(tsc, nanos, std::process::id(), local_port, draw)
+}
+
+/// The id [`derive_conn_id`] gives one draw's readings: the stamp, the wall
+/// clock's nanoseconds, the pid, the local port and the draw count, mixed by
+/// the splitmix64 finalizer. Readings that match give different ids for
+/// different draw counts.
+fn mix_conn_id(stamp: u64, nanos: u64, pid: u32, local_port: u16, draw: u64) -> u64 {
+    let mut x = (stamp
         ^ nanos.rotate_left(32)
-        ^ ((std::process::id() as u64) << 16)
-        ^ ((local_port as u64) << 48);
+        ^ ((pid as u64) << 16)
+        ^ ((local_port as u64) << 48))
+        .wrapping_add(draw.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
@@ -2236,7 +2244,7 @@ pub struct SensOMaticRlcReceiver {
     session_service_errors: u64,
     /// Frames that named no session and were attributed to none: a frame
     /// without a connection id that is not a PATH_RESPONSE, or a PATH_RESPONSE
-    /// whose id holds no live window and answers no admission challenge.
+    /// whose id holds no live window and replies to no admission challenge.
     /// Counted with the last such type byte (0 for an empty datagram); never
     /// routed, so no session's address moves on their account.
     unattributed_frames: u64,
@@ -2638,7 +2646,7 @@ impl RlcSession {
     /// `false` for a frame this session does not own, so it is not counted as
     /// received.
     fn route_and_process(&mut self, inner: &[u8], from: SocketAddr, arrival_us: f64) -> bool {
-        // A PATH_RESPONSE answers an outstanding challenge: it is routed by id
+        // A PATH_RESPONSE replies to an outstanding challenge: it is routed by id
         // and by the nonce, not delivered as data.
         if inner.first() == Some(&PKT_RLC_PATH_RESPONSE) {
             self.handle_path_response(inner, from);
@@ -2760,7 +2768,7 @@ impl RlcSession {
     }
 
     /// Expire an unanswered challenge: if no PATH_RESPONSE arrived within
-    /// [`CHALLENGE_TIMEOUT`], the move was spoofed (a genuine peer answers within
+    /// [`CHALLENGE_TIMEOUT`], the move was spoofed (a genuine peer replies within
     /// a round trip), so revert to the previous address and lift the cap.
     fn expire_stale_challenge(&mut self) {
         if let Some((_, _, sent)) = self.pending_challenge
@@ -3407,10 +3415,10 @@ impl SensOMaticRlcReceiver {
     /// established session for a forgery to disturb, and this is the ordinary
     /// point-to-point case. Every id after that is challenged before a decode
     /// window is opened for it, so an off-path attacker cannot make a receiver
-    /// allocate state by spraying connection ids it cannot receive answers for.
+    /// allocate state by spraying connection ids it cannot receive replies for.
     ///
     /// Only `DATA` and `REPAIR` carry a connection id, and a `PATH_RESPONSE` carries
-    /// the id of the window it answers. Nothing else has an owner here: such a
+    /// the id of the window it replies to. Nothing else has an owner here: such a
     /// frame is counted in [`unattributed_frames`](Self::unattributed_frames)
     /// and reaches no session, so no session's address moves on the word of a
     /// frame that could have come from anyone.
@@ -3504,7 +3512,7 @@ impl SensOMaticRlcReceiver {
 
     /// `(frames, last type byte)` for frames that named no session: a frame
     /// without a connection id that is not a PATH_RESPONSE, or a PATH_RESPONSE
-    /// for an id with no live window that answered no admission challenge.
+    /// for an id with no live window that replied to no admission challenge.
     /// Non-zero under a stray or misconfigured sender (a TLS sender at a
     /// cleartext receiver sends only id-less frames); none of them moved any
     /// session's address. The byte is 0 for an empty datagram.
@@ -3526,7 +3534,7 @@ impl SensOMaticRlcReceiver {
         (self.session_admissions, self.session_admission_failures)
     }
 
-    /// Whether `cid` holds an admitted session, and the address it answered
+    /// Whether `cid` holds an admitted session, and the address it replied to
     /// its challenge from. `None` for an id never admitted.
     pub fn session_admissions_for(&self, cid: u64) -> Option<SocketAddr> {
         self.sessions.get(&cid).and_then(|s| s.peer())
@@ -3596,8 +3604,8 @@ impl SensOMaticRlcReceiver {
     }
 
     /// Drop admission challenges that went unanswered past [`CHALLENGE_TIMEOUT`]
-    /// and count them. A genuine peer answers within a round trip; a forged id
-    /// never answers, so this is the counter that rises under a forgery.
+    /// and count them. A genuine peer replies within a round trip; a forged id
+    /// never replies, so this is the counter that rises under a forgery.
     fn expire_stale_admissions(&mut self) {
         let before = self.pending_admissions.len();
         self.pending_admissions
@@ -3852,7 +3860,7 @@ mod tests {
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let rx = std::thread::spawn(move || {
             // Injected loss guarantees peer 2 dies with gaps outstanding, so
-            // the receiver keeps re-requesting from a port that answers with
+            // the receiver keeps re-requesting from a port that replies with
             // ICMP only.
             let mut recv = SensOMaticRlcReceiver::bind("127.0.0.1:0", symbol_len)
                 .unwrap()
@@ -3925,14 +3933,24 @@ mod tests {
         }
     }
 
-    /// Connection ids drawn back to back must differ. Derived from the wall
-    /// clock alone they did not: 1000 draws yielded 484 distinct values on a
-    /// Windows host, so two peers sharing a port collided.
+    /// Connection ids drawn back to back on one port differ, so two peers
+    /// sharing a port never collide, however coarse this host's clocks are.
     #[test]
     fn connection_ids_drawn_in_a_tight_loop_are_distinct() {
         let ids: std::collections::BTreeSet<u64> =
             (0..1000).map(|_| derive_conn_id(40_000)).collect();
         assert_eq!(ids.len(), 1000, "only {} distinct ids in 1000 draws", ids.len());
+    }
+
+    /// Draws whose clock readings all match, as on a virtual machine whose
+    /// clocks return one reading to back-to-back calls, still give distinct
+    /// ids: the draw count alone separates them.
+    #[test]
+    fn draws_with_matching_clock_readings_give_distinct_ids() {
+        let ids: std::collections::BTreeSet<u64> = (0..100_000u64)
+            .map(|draw| mix_conn_id(0x1234_5678_9abc, 1_700_000_000_000_000_000, 4242, 40_000, draw))
+            .collect();
+        assert_eq!(ids.len(), 100_000, "only {} distinct ids in 100000 draws", ids.len());
     }
 
     /// Three peers sending sparsely - one small item every 300ms, the shape a
@@ -4771,11 +4789,17 @@ mod tests {
         attacker.send_to(&forged, recv_addr).unwrap();
 
         // The receiver migrates optimistically to the attacker address and
-        // challenges it. The attacker never answers (it drains and ignores any
-        // challenge), so after the timeout the receiver must revert.
+        // challenges it at its first poll after the forged frame arrives. The
+        // attacker never replies (it drains and ignores any challenge), so a
+        // poll once the challenge's timeout has passed reverts the receiver. A
+        // receiver kept off the processor challenges late, so the polls go on
+        // until the challenge has failed, up to a bound far past its timeout.
         let start = Instant::now();
-        while start.elapsed() < CHALLENGE_TIMEOUT + Duration::from_millis(300) {
-            recv.poll().ok();
+        let mut failed_polls = Vec::new();
+        while recv.path_validation_failures() == 0 && start.elapsed() < CHALLENGE_TIMEOUT + Duration::from_secs(10) {
+            if let Err(e) = recv.poll() {
+                failed_polls.push(e.to_string());
+            }
             // Drain the attacker socket so its buffer does not fill; never reply.
             let mut b = [0u8; 256];
             while attacker.recv_from(&mut b).is_ok() {}
@@ -4787,7 +4811,7 @@ mod tests {
         );
         assert!(
             recv.path_validation_failures() >= 1,
-            "the unanswered challenge must time out as a failure"
+            "the unanswered challenge must time out as a failure; failed polls: {failed_polls:?}"
         );
         assert_ne!(
             recv.peer(),

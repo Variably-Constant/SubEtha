@@ -54,7 +54,7 @@ const RESULT_LEN_OFFSET: usize = 5;
 const RESULT_DATA_OFFSET: usize = 7;
 const MAX_RESULT_LEN: usize = PAYLOAD_BYTES - RESULT_DATA_OFFSET;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SchedError {
     Ring(RingError),
     Transport(TransportError),
@@ -65,6 +65,32 @@ pub enum SchedError {
     /// for its push / pop wire format (`SharedHashMap`, which is
     /// key-value, not streaming).
     UnsupportedTransportFamily(crate::mmf_dispatcher::MmfFamily),
+}
+
+impl std::fmt::Display for SchedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ring(e) => write!(f, "ring: {e}"),
+            Self::Transport(e) => write!(f, "transport: {e}"),
+            Self::Heartbeat(e) => write!(f, "heartbeat: {e}"),
+            Self::ArgsTooLarge => write!(f, "the pass's arguments exceed {MAX_ARG_LEN} bytes"),
+            Self::ResultTooLarge => write!(f, "the result exceeds {MAX_RESULT_LEN} bytes"),
+            Self::UnsupportedTransportFamily(family) => {
+                write!(f, "the scheduler cannot push and pop through {family:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SchedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ring(e) => Some(e),
+            Self::Transport(e) => Some(e),
+            Self::Heartbeat(e) => Some(e),
+            Self::ArgsTooLarge | Self::ResultTooLarge | Self::UnsupportedTransportFamily(_) => None,
+        }
+    }
 }
 
 impl From<RingError> for SchedError {
@@ -709,10 +735,10 @@ mod tests {
         ).unwrap();
         let submitter = sched.submitter();
         let big = vec![0u8; MAX_ARG_LEN + 1];
-        assert_eq!(
+        assert!(matches!(
             submitter.submit(&Pass { closure_id: 1, args: big }).unwrap_err(),
             SchedError::ArgsTooLarge,
-        );
+        ));
         drop(sched);
         cleanup(&paths);
     }

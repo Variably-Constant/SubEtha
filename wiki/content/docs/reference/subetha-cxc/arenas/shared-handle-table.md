@@ -12,12 +12,11 @@ weight: 20
 ![Cross-Process](https://img.shields.io/badge/Cross--Process-yes-success)
 ![Slot](https://img.shields.io/badge/slot-64B_cache--line-informational)
 
-Cross-process ECS-style slotmap. Same architectural shape as the
-in-process `AdaptiveHandle::Slotmap`, but the slot table lives in
-an MMF so handles are valid across processes. Handles are 64 bits
-packing `(generation: u32, slot: u32)`; generation parity (even =
-vacant, odd = occupied) gives safe-after-free detection across the
-process boundary.
+Cross-process ECS-style slotmap. The slot table lives in an MMF so
+handles are valid across processes. Handles are 64 bits packing
+`(generation: u32, slot: u32)`; generation parity (even = vacant,
+odd = occupied) gives safe-after-free detection across the process
+boundary.
 
 > **The "cross-process ECS handles" primitive.** Insert lands a u64
 > handle that any process opening the same file can resolve. Stale
@@ -29,17 +28,17 @@ process boundary.
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
 - **`T: Copy + 'static`** plus stable `#[repr(C)]` layout.
-- **`SLOT_PAYLOAD_BYTES = 48`** (source line 57): per-slot payload
-  capacity (slot is 64-byte cache line minus header fields).
-- **Handle packing** (rustdoc lines 4-8): u64 = `(gen: u32 << 32) | slot: u32`.
+- **`SLOT_PAYLOAD_BYTES = 48`**: per-slot payload capacity (slot is
+  64-byte cache line minus header fields).
+- **Handle packing**: u64 = `(gen: u32 << 32) | slot: u32`.
   `Handle::NULL = 0` is the reserved sentinel.
-- **Generation parity** (rustdoc lines 32-37): even = vacant,
-  odd = occupied. Bumped on every insert and every remove.
-- **ABA-free Treiber stack free list** (rustdoc lines 39-45):
-  head packed as `(counter: u32, slot_idx: u32)`. CAS bumps the
-  counter on every push/pop.
-- **Each slot is 64 bytes** (source line 75: `#[repr(C, align(64))]`).
-  generation + occupied + next_free + pad + 48-byte payload.
+- **Generation parity**: even = vacant, odd = occupied. Bumped on
+  every insert and every remove.
+- **ABA-free Treiber stack free list**: head packed as
+  `(counter: u32, slot_idx: u32)`. CAS bumps the counter on every
+  push/pop.
+- **Each slot is 64 bytes** (`#[repr(C, align(64))]`): generation +
+  occupied + next_free + pad + 48-byte payload.
 - **Capacity fixed at create**: no auto-grow. Insert returns
   `HandleTableError::Full` past capacity.
 - **`open` requires expected_capacity match** (source: `expected_capacity` arg).

@@ -3,7 +3,7 @@ title: "Locale Wire"
 weight: 76
 ---
 
-# WireSocket (Locale::Wire)
+# WireSocket (the wire locale)
 
 ![Rust](https://img.shields.io/badge/Rust-1.96+-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Linux%204.18%2B-blue)

@@ -2,28 +2,29 @@
 //! record too large for a `SharedVec` slot.
 //!
 //! Architectural claim: a slab reads and writes a record of any size
-//! under a per-slot SeqLock, so a reader pays one atomic load, the copy,
-//! and a second load - and never contends with a reader of another slot.
-//! The lock baselines pay a lock+unlock per access and serialize every
-//! slot against every other.
+//! through a per-slot pair of buffers, so a reader pays one atomic load of
+//! the slot's head, the copy, and a second load, never waits on a writer,
+//! and never contends with a reader of another slot. The lock baselines
+//! pay a lock+unlock per access and serialize every slot against every
+//! other.
 //!
 //! Fairness, audited against the three questions the house rule asks:
 //!
 //! 1. Every arm does the same work: read or write one 168-byte record by
-//!    index. The slab arm pays its SeqLock; the lock arms pay their
+//!    index. The slab arm pays its slot protocol; the lock arms pay their
 //!    lock. Neither carries anything the other does not need.
 //! 2. `Vec<Record>` is pre-sized to the slab's capacity, so no arm pays
 //!    a growth reallocation inside the measured loop, and the lock arms
 //!    index a plain `Vec` with no indirection the slab does not also
 //!    have.
 //! 3. The record is 168 bytes, chosen because it is past
-//!    `VEC_PAYLOAD_BYTES` (52) - the case a `SharedVec` cannot carry at
+//!    `VEC_PAYLOAD_BYTES` (56) - the case a `SharedVec` cannot carry at
 //!    all, which is the reason the slab exists. A 4-byte record would
 //!    measure `SharedVec`'s territory and flatter the slab's stride.
 //!
 //! What the numbers leave out: both lock baselines are
-//! cross-process-impossible, and multi-reader scaling, where SeqLock
-//! reads of distinct slots do not contend and a `Mutex` serializes them.
+//! cross-process-impossible, and multi-reader scaling, where reads of
+//! distinct slots do not contend and a `Mutex` serializes them.
 
 // clippy::disallowed_types is allowed here: this bench measures against lock-based baselines.
 #![allow(clippy::disallowed_types)]
@@ -62,7 +63,7 @@ fn get_observer(c: &mut Criterion) {
     let p = tmp("get");
     let slab: SharedSlab<Record> = SharedSlab::create(&p, CAPACITY).unwrap();
     slab.set(PROBE, record(PROBE as u64)).unwrap();
-    c.bench_function("slab.get/mmf_seqlock", |b| {
+    c.bench_function("slab.get/mmf", |b| {
         b.iter(|| black_box(slab.get(black_box(PROBE))));
     });
     drop(slab);
@@ -88,7 +89,7 @@ fn get_observer(c: &mut Criterion) {
 fn set_writer(c: &mut Criterion) {
     let p = tmp("set");
     let slab: SharedSlab<Record> = SharedSlab::create(&p, CAPACITY).unwrap();
-    c.bench_function("slab.set/mmf_seqlock", |b| {
+    c.bench_function("slab.set/mmf", |b| {
         b.iter(|| slab.set(black_box(PROBE), black_box(record(1))).unwrap());
     });
     drop(slab);
@@ -121,7 +122,7 @@ fn scattered(c: &mut Criterion) {
         slab.set(i, record(i as u64)).unwrap();
     }
     let mut i = 0usize;
-    c.bench_function("slab.scattered_get/mmf_seqlock", |b| {
+    c.bench_function("slab.scattered_get/mmf", |b| {
         b.iter(|| {
             i = (i + 4_099) % CAPACITY;
             black_box(slab.get(i))

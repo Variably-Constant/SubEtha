@@ -6,8 +6,9 @@ path the substrate runs ships scalar / SSE2 fallbacks (SSE2 is the
 x86-64 baseline; non-x86 gets scalar).
 
 Hosts the numbers below were measured on: Windows 11 / Ryzen 7 2700
-(Zen+, bare metal), WSL2 Linux 6.6 (same machine), FreeBSD 15 VM /
-Ryzen 7 5700G (Zen3). Probes: `examples/cacheline_probe.rs`,
+(Zen+, bare metal) and WSL2 Linux 6.6 on the same machine; Windows 11 /
+Ryzen 9 7900X; and an Ubuntu guest and a FreeBSD 15 guest on one Ryzen 7
+5700G (Zen3). Probes: `examples/cacheline_probe.rs`,
 `examples/monitor_wait_probe.rs`, `examples/bridge_lan.rs`, and a
 PGO instrument -> train -> optimize build cycle over the bridge +
 ring workloads.

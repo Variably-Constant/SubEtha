@@ -21,12 +21,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::AdaptiveRing;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_locale_ring::BlockingLocaleRing;
 use subetha_cxc::locale_adaptive_ring::{
     DefaultLocalePolicy, Locale as RingLocale, LocaleAdaptiveRing, LocaleAdaptiveRingSidecar,
 };
+use subetha_cxc::peer_directory::{CONSUMER_SLOT_CEILING, PRODUCER_SLOT_CEILING};
 
 use crate::error::{
     adaptive_code, fail, ring_code, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_NOT_SUPPORTED, SUBETHA_E_RING_EMPTY,
@@ -36,10 +37,10 @@ use crate::handle::{subetha_handle, Object, SUBETHA_KIND_LOCALE_RING};
 use crate::ring::{
     bytes, checked_capacity, deadline_from, finish_unlink, ordering_constant, ordering_mode, out_buffer,
     read_options, subetha_ring_options, subetha_unlink_report, text, wakers_for, with_suffix, Locale,
-    SUBETHA_RING_SLOT_BYTES, SUBETHA_STAMPS_DEFAULT, SUBETHA_STAMPS_NONE,
+    SUBETHA_RING_PLAIN_ITEM_BYTES, SUBETHA_RING_SLOT_BYTES, SUBETHA_STAMPS_DEFAULT, SUBETHA_STAMPS_NONE,
 };
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind, SUBETHA_MODE_MANAGED};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// Locale: anonymous memory, this process only.
 pub const SUBETHA_LOCALE_ANON: u32 = 0;
@@ -75,9 +76,11 @@ pub struct subetha_locale_stats {
 
 pub(crate) struct LocaleObject {
     ring: Arc<LocaleAdaptiveRing>,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
-    sidecar: Mutex<Option<LocaleAdaptiveRingSidecar>>,
+    /// The ring with its two wakers: every send and receive goes through
+    /// it, so a waiter on any surface wakes on any surface's send or
+    /// receive, and every migration wakes them all.
+    blocking: BlockingLocaleRing,
+    sidecar: Claim<Option<LocaleAdaptiveRingSidecar>>,
     mode: u32,
     waiting: Waiting,
 }
@@ -103,6 +106,7 @@ impl LocaleObject {
     fn build(ring: LocaleAdaptiveRing, base: &Path, options: &subetha_ring_options, mode: u32) -> Result<Self, i32> {
         let (consumer_waker, producer_waker) = wakers_for(&Locale::File(base), options.max_waiters)?;
         let ring = Arc::new(ring);
+        let blocking = BlockingLocaleRing::from_parts(Arc::clone(&ring), consumer_waker, producer_waker);
         let sidecar = if mode == SUBETHA_MODE_MANAGED {
             Some(LocaleAdaptiveRingSidecar::spawn(
                 Arc::clone(&ring),
@@ -114,9 +118,8 @@ impl LocaleObject {
         };
         Ok(Self {
             ring,
-            consumer_waker,
-            producer_waker,
-            sidecar: Mutex::new(sidecar),
+            blocking,
+            sidecar: Claim::new(sidecar),
             mode,
             waiting: Waiting::new(),
         })
@@ -126,30 +129,26 @@ impl LocaleObject {
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
     }
 
     fn try_push(&self, producer_id: usize, payload: &[u8]) -> Result<(), i32> {
-        self.ring.try_send(producer_id, payload).map_err(ring_code)?;
-        self.consumer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(())
+        self.blocking.try_send(producer_id, payload).map_err(ring_code)
     }
 
     fn try_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, i32> {
-        let n = self.ring.try_recv(consumer_id, out).map_err(ring_code)?;
-        self.producer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(n)
+        self.blocking.try_recv(consumer_id, out).map_err(ring_code)
     }
 
     fn push_wait(&self, producer_id: usize, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || {
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || {
             self.try_push(producer_id, payload)
         })
     }
 
     fn pop_wait(&self, consumer_id: usize, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || {
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || {
             self.try_pop(consumer_id, out)
         })
     }
@@ -158,7 +157,7 @@ impl LocaleObject {
     /// what the sidecar is asked for, so the sidecar keeps the ring there
     /// rather than moving it back to the locale it was last asked for.
     fn migrate(&self, target: RingLocale) -> i32 {
-        if let Some(sidecar) = self.sidecar.lock().as_ref() {
+        if let Some(sidecar) = self.sidecar.claim().as_ref() {
             sidecar.request_locale(target);
         }
         match self.ring.migrate_to(target) {
@@ -176,7 +175,7 @@ impl LocaleObject {
     }
 
     fn stats(&self) -> subetha_locale_stats {
-        let sidecar_migrations = self.sidecar.lock().as_ref().map_or(0, |s| s.migrations_triggered());
+        let sidecar_migrations = self.sidecar.claim().as_ref().map_or(0, |s| s.migrations_triggered());
         subetha_locale_stats {
             mode: self.mode,
             current_locale: locale_constant(self.ring.current_locale()),
@@ -193,7 +192,7 @@ impl LocaleObject {
 
 impl Drop for LocaleObject {
     fn drop(&mut self) {
-        if let Some(sidecar) = self.sidecar.lock().take() {
+        if let Some(sidecar) = self.sidecar.claim().take() {
             sidecar.shutdown();
         }
     }
@@ -415,6 +414,36 @@ pub unsafe extern "C" fn subetha_locale_ring_register_consumer(handle: subetha_h
     })
 }
 
+/// Give back a producer id `subetha_locale_ring_register_producer` wrote,
+/// on all three backings. The id is handed out again; the items the
+/// producer sent stay until a consumer receives them. An id no ring can
+/// issue is `SUBETHA_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn subetha_locale_ring_unregister_producer(handle: subetha_handle, producer_id: u32) -> i32 {
+    with_locale(handle, |l| {
+        if producer_id as usize >= PRODUCER_SLOT_CEILING {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, format!("producer {producer_id} is out of range"));
+        }
+        l.ring.unregister_producer(producer_id as usize);
+        SUBETHA_OK
+    })
+}
+
+/// Give back a consumer id `subetha_locale_ring_register_consumer` wrote,
+/// on all three backings. The rings the consumer owned pass to the
+/// consumers that remain, so their items go on being received. An id no
+/// ring can issue is `SUBETHA_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub extern "C" fn subetha_locale_ring_unregister_consumer(handle: subetha_handle, consumer_id: u32) -> i32 {
+    with_locale(handle, |l| {
+        if consumer_id as usize >= CONSUMER_SLOT_CEILING {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, format!("consumer {consumer_id} is out of range"));
+        }
+        l.ring.unregister_consumer(consumer_id as usize);
+        SUBETHA_OK
+    })
+}
+
 /// Push into the live locale without waiting; the slot semantics are
 /// `subetha_ring_try_push`'s.
 ///
@@ -423,8 +452,11 @@ pub unsafe extern "C" fn subetha_locale_ring_register_consumer(handle: subetha_h
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_locale_ring_try_push(handle: subetha_handle, producer_id: u32, data: *const u8, len: usize) -> i32 {
     with_locale(handle, |l| {
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         let payload = match unsafe { bytes(data, len) } {
             Ok(p) => p,
@@ -480,8 +512,11 @@ pub unsafe extern "C" fn subetha_locale_ring_push_wait(
     timeout_ms: i64,
 ) -> i32 {
     with_locale(handle, |l| {
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         let payload = match unsafe { bytes(data, len) } {
             Ok(p) => p,
@@ -536,7 +571,9 @@ pub unsafe extern "C" fn subetha_locale_ring_pop_wait(
 /// carrying the items in flight across. A migration to the live locale
 /// is a no-op. In managed mode the locale is also what the sidecar is
 /// asked for, as `subetha_locale_ring_request` asks, so the sidecar keeps
-/// the ring there.
+/// the ring there. Every thread parked in a wait on the ring, in any
+/// process, wakes and looks again, since each handle's anonymous backing
+/// is its own and a move into or out of it changes what a waiter finds.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_locale_ring_migrate(handle: subetha_handle, locale: u32) -> i32 {
     with_locale(handle, |l| {
@@ -549,7 +586,8 @@ pub extern "C" fn subetha_locale_ring_migrate(handle: subetha_handle, locale: u3
 }
 
 /// Managed mode: tell the sidecar the locale the caller wants; it migrates
-/// once its hysteresis has elapsed. `SUBETHA_E_NOT_SUPPORTED` in strict
+/// once its hysteresis has elapsed, waking every waiter as
+/// `subetha_locale_ring_migrate` does. `SUBETHA_E_NOT_SUPPORTED` in strict
 /// mode, where `subetha_locale_ring_migrate` is the call.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_locale_ring_request(handle: subetha_handle, locale: u32) -> i32 {
@@ -558,7 +596,7 @@ pub extern "C" fn subetha_locale_ring_request(handle: subetha_handle, locale: u3
             Ok(t) => t,
             Err(code) => return code,
         };
-        match l.sidecar.lock().as_ref() {
+        match l.sidecar.claim().as_ref() {
             Some(sidecar) => {
                 sidecar.request_locale(target);
                 SUBETHA_OK
@@ -606,8 +644,8 @@ pub unsafe extern "C" fn subetha_locale_ring_read_stats(handle: subetha_handle, 
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_locale_ring_wake_all(handle: subetha_handle) -> i32 {
     with_locale(handle, |l| {
-        l.consumer_waker.wake_all();
-        l.producer_waker.wake_all();
+        l.blocking.consumer_waker().wake_all();
+        l.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -724,5 +762,56 @@ mod tests {
             found.remove(with_suffix(&base, suffix));
         }
         assert_eq!(found.failed, 0, "{:?}", found.first_failure);
+    }
+
+    /// A C consumer parked on the ring wakes on a send made through
+    /// another handle's blocking ring beside the same files, as a Python
+    /// or PowerShell send is.
+    #[test]
+    fn a_waiting_pop_wakes_on_a_send_through_another_handle_on_the_files() {
+        use subetha_cxc::blocking_locale_ring::MAX_WAITERS_DEFAULT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "subetha_ffi_locale_wake_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("make the test's folder");
+        // The ring names its shared-memory backing after the base's last
+        // component, so the base takes the folder's unique name.
+        let base = dir.join(dir.file_name().expect("the folder has a name"));
+        {
+            let options = subetha_ring_options { stamps: SUBETHA_STAMPS_NONE, ..Default::default() };
+            let object = Arc::new(
+                LocaleObject::build(LocaleAdaptiveRing::create(&base, 1, 1, 8).expect("make the ring"), &base, &options, SUBETHA_MODE_STRICT)
+                    .expect("the C locale object"),
+            );
+            let other = BlockingLocaleRing::beside_file(
+                Arc::new(LocaleAdaptiveRing::open(&base, 1, 1, 8, false).expect("attach to the ring")),
+                &base,
+                MAX_WAITERS_DEFAULT,
+            )
+            .expect("another handle's wakers");
+            assert_eq!(object.migrate(RingLocale::File), SUBETHA_OK, "move to a locale both handles share");
+            let consumer = object.ring.register_consumer().expect("register a consumer");
+            let producer = other.ring().register_producer().expect("register a producer");
+            let waiting = Arc::clone(&object);
+            let waiter = std::thread::spawn(move || {
+                let mut out = [0u8; SUBETHA_RING_SLOT_BYTES];
+                let began = Instant::now();
+                let taken = waiting.pop_wait(consumer, &mut out, Some(Instant::now() + Duration::from_secs(20)));
+                (taken, out, began.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            other.try_send(producer, b"from python").expect("send through the other handle");
+            let (taken, out, waited) = waiter.join().expect("the waiting thread");
+            assert!(taken.is_ok(), "the pop took the item: {taken:?}");
+            assert_eq!(&out[..11], b"from python");
+            assert!(waited < Duration::from_secs(10), "woken by the send, not by the timeout: {waited:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the test's folder");
     }
 }

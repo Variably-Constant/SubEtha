@@ -1,215 +1,261 @@
 ---
+title: "Reading observations"
 weight: 40
 ---
 
-# Reading sidecar observations
+The sidecar is a thread in your process that watches the structures you
+register with it. Each operation on a registered structure leaves a
+small record, and the sidecar folds the records into counts you can read
+while the program runs. This page registers a hash map, works it, and
+reads what the sidecar counted. Save the program for your surface in a
+folder and run it from there.
 
-The [cross-process round-trip](cross-process-roundtrip.md) used a bare
-map. To have the sidecar *observe* a primitive - drain its op stream
-into `InstanceStats` - you register it: in Rust by wrapping it in a
-`SidecarBox`, and in Python and PowerShell by calling the object's
-`observe()`, which returns a registration. This chapter registers a
-map, drives some ops, and shows what the sidecar then saw, in detail.
+## Observe a map
 
-Each binding reaches the same sidecar the Rust does: one per process,
-running in the process that registered the object.
-
-## The Observation record
-
-Each primitive op pushes one `Observation` to the observation ring
-that primitive instance owns.
-The struct is 24 bytes, three per cache line, no straddling:
-
-```rust,no_run
-#[repr(C)]
-pub struct Observation {
-    pub instance_id: u32,         // who emitted it
-    pub op_kind: u16,              // primitive-specific (1, 2, 3, ...)
-    pub flags: u16,                // bit 0 contention, bit 1 empty/miss
-    pub latency_ticks: u64,        // raw TSC ticks
-    pub producer_thread_id: u32,   // auto-stamped if 0
-    pub _reserved: u32,
-}
-```
-
-> [!NOTE]
-> **op_kind is per-primitive.** Each primitive defines its own
-> `op_kind` constants. `SharedRing` uses `ring::OP_PUSH = 1` and
-> `ring::OP_POP = 2`; `SharedHashMap` uses `hash_map::OP_INSERT = 1`,
-> `OP_GET = 2`, `OP_REMOVE = 3`, `OP_CONTAINS = 4`, `OP_CLEAR = 5`,
-> `OP_COMPACT = 6`. See `subetha_cxc::sidecar_ops` for the full
-> enumeration.
-
-## Inspecting what the sidecar accumulated
-
-`InstanceStats` is a snapshot of the drain-and-fold accumulator:
+The program makes a map with room for 2048 entries, twice the 1000 it
+will hold, and registers it with the sidecar. It inserts 1000 keys,
+reads each one back, has the sidecar drain what was recorded, and prints
+what the sidecar counted.
 
 {{< tabs >}}
 
 {{< tab name="Rust" >}}
-```rust,no_run
-use subetha_cxc::SharedHashMap;
-use subetha_sidecar::{global, SidecarBox};
+```rust {filename="src/bin/observe.rs"}
+use subetha::cxc::SharedHashMap;
+use subetha::sidecar::{global, SidecarBox};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // SidecarBox::new registers the primitive with the global sidecar.
-    // A bare SharedHashMap is not observed; the wrapper is what plugs
-    // it into the observation pipeline.
-    let m = SidecarBox::new(
-        SharedHashMap::<u32, u64>::create("/tmp/observed.bin", 1024)?,
-    );
-
-    for i in 0..1_000u32 {
-        m.insert(i, i as u64)?;   // pushes an OP_INSERT observation
-        m.get(&i);                // pushes an OP_GET observation
+    // Room for 2048 entries, twice what it will hold. Wrapping the map in
+    // a SidecarBox registers it with the process's sidecar until the box
+    // drops.
+    let map = SidecarBox::new(SharedHashMap::<u32, u64>::create("observed.map", 2048)?);
+    for key in 0..1000u32 {
+        map.insert(key, u64::from(key))?;
+        map.get(&key).ok_or("a key went missing")?;
     }
-    // Force one synchronous scan so the ring drains into stats
-    // (the 200 us poll would otherwise pick it up on its own).
+    // Drain what was recorded now, rather than at the sidecar's next scan.
     global().scan_now();
-
-    let s = m.stats().unwrap();
-    println!("ops_observed          = {}", s.ops_observed);
-    println!("contention_rate       = {:.3}", s.contention_rate());
-    println!("op_kind_counts        = {:?}", &s.op_kind_counts[..]);
-    println!("average_latency_ticks = {}", s.average_latency_ticks());
-    println!("total_latency_ticks   = {}", s.total_latency_ticks);
-    println!("migrations_triggered  = {}", s.migrations_triggered);
+    let stats = map.stats().ok_or("the map is not registered")?;
+    println!("observed {} operations", stats.ops_observed);
+    println!("inserts: {}", stats.op_kind_counts[1]);
+    println!("gets: {}", stats.op_kind_counts[2]);
+    println!("contended: {}", stats.contention_ops);
+    println!("latency ticks: {}", stats.total_latency_ticks);
+    println!("migrations: {}", stats.migrations_triggered);
     Ok(())
 }
 ```
 {{< /tab >}}
 
 {{< tab name="Python" >}}
-```python
-import os
-import tempfile
-
+```python {filename="observe.py"}
 import subetha
 from subetha import sidecar
 
-path = os.path.join(tempfile.gettempdir(), "observed.bin")
-
-with subetha.HashMap(path, 1024, 4, 8) as m:
-    # observe() registers the map with the process's sidecar. A map
-    # nobody observes records nothing; the registration is what plugs it
-    # into the observation pipeline.
-    with m.observe() as registration:
-        for i in range(1000):
-            key = i.to_bytes(4, "little")
-            m.insert(key, i.to_bytes(8, "little"))  # an insert observation
-            m.get(key)                               # a get observation
-        # Force one synchronous scan so the ring drains into stats
-        # (the 200 us poll would otherwise pick it up on its own).
-        sidecar.scan_now()
-
-        s = registration.stats()
-        print("ops_observed          =", s.ops_observed)
-        print(f"contention_rate       = {s.contention_rate():.3f}")
-        print("op_kind_counts        =", s.op_kind_counts)
-        print("average_latency_ticks =", s.average_latency_ticks())
-        print("total_latency_ticks   =", s.total_latency_ticks)
-        print("migrations_triggered  =", s.migrations_triggered)
+# Room for 2048 entries of 4-byte keys and 8-byte values, twice what it
+# will hold.
+table = subetha.HashMap("observed.map", 2048, 4, 8)
+# observe registers the map with the process's sidecar until the with
+# block ends.
+with table.observe() as registration:
+    for key in range(1000):
+        k = key.to_bytes(4, "little")
+        # insert answers None when the map is full.
+        if table.insert(k, key.to_bytes(8, "little")) is None:
+            raise RuntimeError("the map is full")
+        if table.get(k) is None:
+            raise RuntimeError("a key went missing")
+    # Drain what was recorded now, rather than at the sidecar's next scan.
+    sidecar.scan_now()
+    stats = registration.stats()
+print("observed", stats.ops_observed, "operations")
+print("inserts:", stats.op_kind_counts[1])
+print("gets:", stats.op_kind_counts[2])
+print("contended:", stats.contention_ops)
+print("latency ticks:", stats.total_latency_ticks)
+print("migrations:", stats.migrations_triggered)
 ```
 {{< /tab >}}
 
 {{< tab name="PowerShell" >}}
-```powershell
+```powershell {filename="observe.ps1"}
 Import-Module SubEtha
-$path = Join-Path ([IO.Path]::GetTempPath()) 'observed.bin'
 
-$m = New-SubEthaHashMap -Path $path -Capacity 1024 -KeySize 4 -ValueSize 8
-# Observe() registers the map with the process's sidecar. A map nobody
-# observes records nothing; the registration is what plugs it into the
-# observation pipeline.
-$registration = $m.Observe()
-foreach ($i in 0..999) {
-    $key = [BitConverter]::GetBytes([uint32]$i)
-    $null = $m.Insert($key, [BitConverter]::GetBytes([uint64]$i)) # an insert observation
-    $null = $m.Get($key)                                           # a get observation
+# Room for 2048 entries of 4-byte keys and 8-byte values, twice what it
+# will hold.
+$map = New-SubEthaHashMap -Path observed.map -Capacity 2048 -KeySize 4 -ValueSize 8
+# Observe registers the map with the process's sidecar until Close.
+$registration = $map.Observe()
+foreach ($key in 0..999) {
+    $k = [BitConverter]::GetBytes([uint32]$key)
+    $answer = $map.Insert($k, [BitConverter]::GetBytes([uint64]$key))
+    if ($answer -eq [SubEtha.InsertOutcome]::Full) { throw 'the map is full' }
+    if ($null -eq $map.Get($k)) { throw 'a key went missing' }
 }
-# Force one synchronous scan so the ring drains into stats
-# (the 200 us poll would otherwise pick it up on its own).
+# Drain what was recorded now, rather than at the sidecar's next scan.
 Invoke-SubEthaSidecarScan
-
-$s = $registration.Stats()
-"OpsObserved         = $($s.OpsObserved)"
-'ContentionRate      = {0:N3}' -f $s.ContentionRate()
-"OpKindCounts        = $($s.OpKindCounts() -join ', ')"
-"AverageLatencyTicks = $($s.AverageLatencyTicks())"
-"TotalLatencyTicks   = $($s.TotalLatencyTicks)"
-"MigrationsTriggered = $($s.MigrationsTriggered)"
+$stats = $registration.Stats()
 $registration.Close()
-$m.Dispose()
+$map.Dispose()
+"observed $($stats.OpsObserved) operations"
+"inserts: $($stats.OpKindCounts()[1])"
+"gets: $($stats.OpKindCounts()[2])"
+"contended: $($stats.ContentionOps)"
+"latency ticks: $($stats.TotalLatencyTicks)"
+"migrations: $($stats.MigrationsTriggered)"
+```
+{{< /tab >}}
+
+{{< tab name="C" >}}
+```c {filename="observe.c"}
+#include "subetha.h"
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static int fail(const char *what, int32_t rc) {
+    char detail[256];
+    subetha_last_error_detail(detail, sizeof detail);
+    fprintf(stderr, "%s: %s (%s)\n", what, subetha_strerror(rc), detail);
+    return 1;
+}
+
+int main(void) {
+    int32_t rc = subetha_init(SUBETHA_MODE_STRICT);
+    if (rc != SUBETHA_OK) return fail("init", rc);
+
+    /* Room for 2048 entries of 4-byte keys and 8-byte values, twice what
+       it will hold. */
+    subetha_handle map;
+    if ((rc = subetha_hashmap_create("observed.map", 2048, 4, 8, SUBETHA_MODE_DEFAULT, &map)) != SUBETHA_OK)
+        return fail("create", rc);
+    /* Register the map with the process's sidecar until its handle is
+       destroyed. */
+    if ((rc = subetha_observe(map)) != SUBETHA_OK) return fail("observe", rc);
+    for (uint32_t key = 0; key < 1000; key++) {
+        uint64_t value = key;
+        uint8_t out[8];
+        size_t len;
+        rc = subetha_hashmap_insert(map, (const uint8_t *)&key, sizeof key, (const uint8_t *)&value, sizeof value, NULL);
+        if (rc != SUBETHA_OK) return fail("insert", rc);
+        rc = subetha_hashmap_get(map, (const uint8_t *)&key, sizeof key, out, sizeof out, &len);
+        if (rc != SUBETHA_OK) return fail("get", rc);
+    }
+    /* Drain what was recorded now, rather than at the sidecar's next
+       scan. */
+    if ((rc = subetha_sidecar_scan_now()) != SUBETHA_OK) return fail("scan", rc);
+    subetha_instance_stats stats;
+    if ((rc = subetha_observation_stats(map, &stats)) != SUBETHA_OK) return fail("stats", rc);
+    if ((rc = subetha_handle_destroy(map)) != SUBETHA_OK) return fail("destroy", rc);
+    printf("observed %" PRIu64 " operations\n", stats.ops_observed);
+    printf("inserts: %" PRIu64 "\n", stats.op_kind_counts[1]);
+    printf("gets: %" PRIu64 "\n", stats.op_kind_counts[2]);
+    printf("contended: %" PRIu64 "\n", stats.contention_ops);
+    printf("latency ticks: %" PRIu64 "\n", stats.total_latency_ticks);
+    printf("migrations: %" PRIu64 "\n", stats.migrations_triggered);
+    return subetha_shutdown();
+}
 ```
 {{< /tab >}}
 
 {{< /tabs >}}
 
-> [!TIP]
-> **`contention_rate()` is the fraction of ops that reported
-> `flags & 1 != 0`.** Primitives set this bit when they took the
-> slow path (e.g. a CAS that lost the race, or a SeqLock reader
-> that retried). A workload-driven
-> `Policy` reads this number and decides whether to migrate.
+```text {filename="Output"}
+observed 2000 operations
+inserts: 1000
+gets: 1000
+contended: 0
+latency ticks: 0
+migrations: 0
+```
 
-## The op_kind histogram
+Registering is one call on the structure: Rust wraps it in a
+`SidecarBox`, Python and PowerShell call its `observe` method, and C
+calls `subetha_observe` on its handle. The registration ends when the
+`SidecarBox` drops, when the Python `with` block ends, when PowerShell's
+`Close` runs, or when the C handle is destroyed.
 
-`op_kind_counts` is a fixed-size array indexed by the `op_kind`
-field. The sidecar caps it at `N_OP_KINDS = 8`, so each primitive
-gets seven distinct op_kinds (`1..=7`; index `0` is reserved for
-"unspecified"). The histogram is what a `Policy` consults to
-distinguish *insert-heavy* from *get-heavy* workloads on the same
-hash map.
+## What the counts say
 
-For `SharedHashMap`:
+Every operation on a registered structure records one observation, 24
+bytes naming the kind of operation, two flags, a latency and the thread
+that made it. Each structure numbers its own kinds of operation. A hash
+map counts an insert as kind 1, a get as 2, a remove as 3, a contains
+as 4, a clear as 5 and a compact as 6, which is why the program reads
+the inserts at index 1 and the gets at index 2. Kind 0 means
+unspecified, and kinds 7 and above share the last count.
 
-| Index | op_kind | What it counts |
-|---|---|---|
-| 0 | (reserved) | observations with op_kind = 0 |
-| 1 | `OP_INSERT` | `insert()` calls (flag bit 0 set when `Err(Full)`) |
-| 2 | `OP_GET` | `get()` calls (flag bit 1 set on `None`) |
-| 3 | `OP_REMOVE` | `remove()` calls (flag bit 1 set on `None`) |
-| 4 | `OP_CONTAINS` | `contains_key()` calls |
-| 5 | `OP_CLEAR` | `clear()` calls |
-| 6 | `OP_COMPACT` | `compact()` calls |
-| 7 | unused | spare slot if the primitive gains a seventh op_kind |
+The first flag marks contention. A hash map sets it on an insert that
+finds the table full, and `contended` counts the operations that carried
+it. The latency is the time an operation took, in timestamp-counter
+ticks; the structures SubEtha ships record none, so it stays zero.
+`migrations` counts the scans whose policy chose another way for the
+structure to run, and a hash map's policy never does.
 
-## The latency aggregates
+## Run it
 
-`InstanceStats` keeps two latency fields: `total_latency_ticks` (the
-running sum across every drained observation) and `ops_observed`
-(the divisor). The convenience accessor `average_latency_ticks()`
-divides them, returning `0` when `ops_observed == 0`. There is no
-percentile state - the sidecar folds latency into a sum-and-count
-pair so the per-instance stats footprint stays at the fixed-size
-struct, never growing with op-count.
+Run the program for your surface from the folder that holds it. The `sh`
+lines are for a POSIX shell and the `PS>` lines for PowerShell:
 
-The shipped primitives record through `ObservationRing::push_op`,
-which carries an op kind and flags but no latency, so for them both
-latency fields stay `0`: the map above reports 2000 observations, 1000
-of each kind, and no latency. Latency is filled by an instance that
-measures its own operations: one that pushes a whole `Observation`,
-or, from Python and PowerShell, an `Adaptive` object, whose `record`
-takes the latency as an argument.
+{{< tabs >}}
 
-> [!IMPORTANT]
-> **`latency_ticks` is raw TSC**, not nanoseconds. Convert with the
-> host TSC frequency if you want wall-clock numbers - on Zen+ this
-> is ~3.4 GHz, so 1 ns ≈ 3.4 ticks. Most policies work in ticks
-> directly because they compare ratios, not absolutes.
+{{< tab name="Rust" >}}
+```sh
+cargo run --bin observe
+```
+```powershell
+PS> cargo run --bin observe
+```
+{{< /tab >}}
 
-> [!TIP]
-> **Want percentile latency?** Track it primitive-side. The
-> observation push site has the raw `latency_ticks` value in scope;
-> a primitive that needs p50/p99 can keep a small `t-digest` or
-> reservoir in its own state and expose it via a primitive-specific
-> accessor. The sidecar's stats struct stays minimal on purpose.
+{{< tab name="Python" >}}
+```sh
+python observe.py
+```
+```powershell
+PS> python observe.py
+```
+{{< /tab >}}
+
+{{< tab name="PowerShell" >}}
+```powershell
+PS> pwsh -File observe.ps1
+```
+{{< /tab >}}
+
+{{< tab name="C" >}}
+```sh
+cc observe.c -I/opt/subetha/include -L/opt/subetha/lib -Wl,-rpath,/opt/subetha/lib -lsubetha_ffi -o observe
+./observe
+```
+{{< /tab >}}
+
+{{< /tabs >}}
+
+The Rust program is a binary of a package that depends on `subetha`, as
+[Installation](../installation/) sets up. The C program builds against
+the prefix [SubEtha from C and C++](../c-and-cpp/) installs.
+
+## What happened
+
+The map lives in `observed.map` and stays after the program ends. The
+counts do not: they belong to the registration, which lives in the
+process that made it. Each record goes into a ring held in that
+process's memory beside its handle on the map, so the sidecar counts
+only what the process did through that handle. Another process working
+the same map registers its own handle and reads its own counts.
+
+The sidecar drains every registered structure on its own at least every
+200 microseconds, so a program that reads the counts now and then needs
+no scan of its own. The program above scans so the counts it prints
+include every operation it made.
 
 ## What to do next
 
-That closes the tutorial. From here, the
-[How-To Guides](../how-to/) cover task-shaped questions and the
-[Reference](../reference/) pages document every public type. The
-[architecture overview](../explanation/architecture.md) is the
-right next read if you want to understand the substrate / sidecar
-/ primitives split before reaching for the spec.
+That closes the tutorial.
+
+- The [sidecar reference](../../reference/subetha-sidecar/) lists every
+  count and how a policy reads them.
+- The [How-To Guides](../../how-to/) answer task-shaped questions.
+- The [architecture overview](../../explanation/architecture/) explains
+  how the structures, the observations and the sidecar fit together.

@@ -17,9 +17,8 @@
 //! The region is a run of bytes whose length is fixed at create. Nothing
 //! here says what they mean, and nothing orders one holder's write against
 //! another's read: a write is a copy and a concurrent read can see it half
-//! done. A caller that mutates puts an atomic in the region, or shares it
-//! under a `subetha_rwlock_` or a `subetha_cell_`, exactly as it would in
-//! Rust.
+//! done. A caller that mutates puts an atomic in the region, or keeps the
+//! changing part in a `subetha_cell_`, exactly as it would in Rust.
 //!
 //! The backing is the same layout the Rust `SharedArc<T>` uses and records
 //! the region's length, so a Rust holder of a `T` and a C holder of
@@ -206,7 +205,7 @@ pub unsafe extern "C" fn subetha_shared_arc_create(
 /// Attach to the value another process created at `path`, whose region
 /// must be `value_bytes` long, and take a holder slot. A backing built
 /// for another length or another holder count is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

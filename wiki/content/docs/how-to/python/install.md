@@ -16,7 +16,7 @@ says `import subetha`.
 ```python
 import subetha
 print(subetha.transports)      # what this wheel can reach another host with
-print(subetha.free_threaded)   # which interpreter build this is
+print(subetha.free_threaded)   # whether this interpreter has no lock
 ```
 
 ## What you get
@@ -27,18 +27,25 @@ without anything extra installed. Nothing else is needed at run time:
 no Rust toolchain, no C compiler, no shared library to put on a path.
 
 The stable ABI rides the crate's default feature, so one wheel serves
-every interpreter from 3.11 upward rather than one per minor version.
+every interpreter with the lock from 3.11 upward rather than one per
+minor version.
 
-## A free-threaded interpreter needs its own wheel
+## A free-threaded interpreter needs another wheel
 
-The stable ABI does not cover free-threading until 3.15, so a
-free-threaded build is a separate wheel:
+From 3.15 a free-threaded interpreter has a stable ABI of its own,
+abi3t, and one wheel built against it serves every interpreter from
+3.15 upward, with the lock or without it. A free-threaded interpreter
+before 3.15 has no stable ABI, so it takes a wheel built for its one
+version. The first command builds the abi3t wheel, the second the wheel
+for one version:
 
 ```bash
+maturin build --release --no-default-features --features abi3t
 maturin build --release --no-default-features
 ```
 
-`subetha.free_threaded` reports which one is installed. It matters
+`subetha.free_threaded` reports whether the running interpreter has no
+lock. It matters
 because the module declares that it does not need the interpreter lock:
 on a free-threaded build the lock stays off when it is imported, and
 several threads really do run inside these calls at once. See
@@ -80,8 +87,8 @@ maturin develop --release --features tcp-bridge,quic-bridge
 ```
 
 That difference shows up in the suite as well as in `transports`: the
-default build passes 502 tests and skips 7, and the same build with both
-bridges passes 508 and skips 1, because the bridge suites only exist when
+default build passes 563 tests and skips 7, and the same build with both
+bridges passes 569 and skips 1, because the bridge suites only exist when
 their feature is compiled in. The one skip that survives both is a
 vectorized row that needs numpy.
 

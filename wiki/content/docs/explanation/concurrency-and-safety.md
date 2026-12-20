@@ -8,8 +8,9 @@ weight: 3
 
 Short version: **the primitives are thread-safe and process-safe, you add no
 locks, and the main ring (`AdaptiveRing`) even picks and changes its own shape
-under live traffic.** Your one job is to be honest about how many producers and
-consumers you have. The rest of this page is the *why*.
+under live traffic.** What is left to you is keeping to a count you pinned, and
+to the one producer and one consumer of a single-producer ring. The rest of this
+page says how.
 
 ## Do I need a `Mutex` / `RwLock` / `Arc<Mutex<…>>`?
 
@@ -81,17 +82,19 @@ constraint and adapts the shape for you.
 Yes, including during the change itself, which is the hard part. The
 [`AdaptiveRing`](../reference/subetha-cxc/rings/shared-ring-adaptive.md) keeps
 **all four backings (SPSC / MPSC / MPMC / Vyukov) pre-allocated**, so a morph
-never allocates or tears anything down. A morph is a single atomic re-point:
+never allocates or tears anything down. A morph is three atomic steps:
 
 1. `pin_generation.fetch_add(1)` - any caller holding a direct pinned pointer
    sees `is_still_valid() == false` on its next check and re-pins.
-2. the shape being left joins the **walked set** (an `AcqRel` read-modify-write)
-   *before* the new shape tag, so any consumer that sees the new shape also
-   sees that the old one is still walked.
-3. new `try_send`s route to the new backing; `try_recv` **drains every other
-   walked shape before the current one**, so an item pushed microseconds before
-   the flip is consumed before the new backing is read - nothing is lost, FIFO
-   across the seam holds.
+2. the shape being left and the new one join the **walked set** (an `AcqRel`
+   read-modify-write) *before* the new shape tag is stored, so any consumer
+   that sees the new shape also sees that the old one is still walked.
+3. the new shape tag is published with one `Release` store. A producer whose
+   lane in the old shape still holds items keeps sending into that lane until
+   a consumer has emptied it, and only then follows the new tag, so its own
+   items keep their order. `try_recv` **drains every other walked shape
+   before the current one**, so an item pushed microseconds before the flip
+   is consumed, not stranded.
 
 A shape that has been used is walked for the life of the ring. The set only
 grows, and that is what makes it correct: a producer resolves the shape tag and
@@ -112,8 +115,8 @@ and zero duplicated.
 
 ## Obtaining a primitive from several processes
 
-For the coordination primitives - `SharedRWLock`, `BlockingRWLock`,
-`OwnerLease`, `HeartbeatTable`, `SharedCondvar`, `CrossProcessWaker`,
+For the coordination primitives - `HeartbeatTable`, `SharedCondvar`,
+`CrossProcessWaker`,
 `SharedLeaderElection`, `SharedOnceCell`, `SharedCell`, the
 `SharedAtomic*` trio, `SharedFenceClock`, `SharedHandleTable`,
 `SharedRateLimiter`, `SharedTimePointTile`, `SharedHistogram`,
@@ -130,25 +133,28 @@ the file-backed constructors built on it), `DirectFileRing`,
 obtains the instance:
 it initializes the file only when the path does not yet exist, and
 otherwise attaches with live state intact. Racing creators on one path
-all reach the same instance, with exactly one initializing it. Each of
+all reach the same instance without waiting on one another: most lay
+out their own copy under a staging name and one link publishes it, the
+rest attaching to that one, while `FrameRegion` lays its one file out
+in place, each creator swapping the header's words in from zero. Each of
 these types carries a `reset`; most truncate and reinitialize, for a
 caller that owns the path, and on Windows such a reset succeeds only
-once every process has unmapped the region. `SharedRateLimiter` and
-`SharedHistogram` instead carry an in-place `reset()` that reseeds
-the live instance.
+once every process has unmapped the region. `SharedRateLimiter`,
+`SharedHistogram`, `SharedCountMinSketch`, `SharedHyperLogLog` and
+`SharedReservoirSampler` instead carry an in-place `reset()` that
+reseeds the live instance.
 
-Every file-backed primitive outside the owner-exclusive set below now
-obtains this way; none is left truncating on `create`. The anonymous
-and named-shared-memory constructors (`create_anon`, `create_from_shm`)
-are unchanged: they build a fresh region by definition, and
-`create_or_open_shm` is the attaching peer of the shm pair.
+Every file-backed primitive outside the owner-exclusive set below
+obtains this way; none truncates on `create`. The anonymous and
+named-shared-memory constructors (`create_anon`, `create_from_shm`)
+build a fresh region by definition, and `create_or_open_shm` is the
+attaching peer of the shm pair.
 
 The owner-exclusive primitives - the `SharedDeque` family,
-`SharedRing` and the `ordering` types - keep truncate-on-create by
-design: their `create` is called by the single owner their protocol
-names (thieves and consumers use `open_as_thief` / `open`), so racing
-creators are outside their contract and attach semantics would record
-a stale owner.
+`SharedRing` and the `ordering` types - truncate on `create`: their
+`create` belongs to the single owner their protocol names (thieves
+and consumers use `open_as_thief` / `open`), and racing creators are
+outside their contract.
 
 ## What you must not do
 

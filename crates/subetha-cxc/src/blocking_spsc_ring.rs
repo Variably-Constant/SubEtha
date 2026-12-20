@@ -48,7 +48,7 @@ pub struct PhaseRecvStats {
 }
 
 /// Errors returned by the blocking variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BlockingError {
     /// Wrapped ring error from the underlying SPSC primitive.
     Ring(RingError),
@@ -59,11 +59,43 @@ pub enum BlockingError {
     /// caller-supplied timeout elapsed without the counterparty
     /// firing a wake.
     Timeout,
-    /// Waker mmap layout did not match expectations on open.
-    WakerLayout,
-    /// I/O error from the underlying mmap of either the ring or
-    /// one of the wakers.
-    Io(std::io::ErrorKind),
+    /// A waker's mapping holds another layout; the error names the
+    /// field that differs, what the mapping holds and what was asked for.
+    WakerLayout(crate::layout::Mismatch),
+    /// The operating system refused to map the ring or one of the
+    /// wakers, or a waker's sleep; the error carries its code and
+    /// message.
+    Io(std::io::Error),
+    /// The notify record beside the ring could not be made or attached
+    /// to.
+    Notify(crate::cross_process_notifier::NotifyError),
+    /// The handle was closed while the call waited, or before it began.
+    Closed,
+}
+
+impl std::fmt::Display for BlockingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ring(e) => write!(f, "ring: {e}"),
+            Self::WakerFull => write!(f, "every waker slot is in use"),
+            Self::Timeout => write!(f, "timed out before the other side woke this one"),
+            Self::WakerLayout(m) => write!(f, "a waker mapping of another shape: {m}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+            Self::Notify(e) => write!(f, "notify record: {e}"),
+            Self::Closed => write!(f, "the handle was closed"),
+        }
+    }
+}
+
+impl std::error::Error for BlockingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ring(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Notify(e) => Some(e),
+            Self::WakerFull | Self::Timeout | Self::WakerLayout(_) | Self::Closed => None,
+        }
+    }
 }
 
 impl From<RingError> for BlockingError {
@@ -75,8 +107,8 @@ impl From<WakerError> for BlockingError {
         match e {
             WakerError::Full => Self::WakerFull,
             WakerError::Timeout => Self::Timeout,
-            WakerError::LayoutMismatch => Self::WakerLayout,
-            WakerError::IoError(k) => Self::Io(k),
+            WakerError::LayoutMismatch(m) => Self::WakerLayout(m),
+            WakerError::IoError(e) => Self::Io(e),
         }
     }
 }
@@ -737,8 +769,41 @@ mod tests {
         let mut buf = [0u8; 64];
         let t0 = Instant::now();
         let err = ring.recv_blocking(&mut buf, Some(Duration::from_millis(60)));
-        assert_eq!(err, Err(BlockingError::Timeout));
+        assert!(matches!(err, Err(BlockingError::Timeout)));
         assert!(t0.elapsed() >= Duration::from_millis(50));
+    }
+
+    /// This host's doorbell wake: half the median of `rounds` round trips
+    /// between two threads over two rings, each receiver parked in
+    /// `recv_blocking` before its item is pushed.
+    fn doorbell_wake_latency(rounds: usize) -> Duration {
+        let ping = Arc::new(BlockingSpscRing::create_anon(4).expect("create"));
+        let pong = Arc::new(BlockingSpscRing::create_anon(4).expect("create"));
+        let (ping2, pong2) = (Arc::clone(&ping), Arc::clone(&pong));
+        let echo = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            for _ in 0..rounds {
+                ping2.recv_blocking(&mut buf, Some(Duration::from_secs(5))).expect("ping");
+                pong2.send_blocking(&buf[..56], Some(Duration::from_secs(5))).expect("pong");
+            }
+        });
+        let payload = [0u8; 56];
+        let mut buf = [0u8; 64];
+        let mut trips = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            // Time for the echo thread to spin out and park first.
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(200) {
+                std::hint::spin_loop();
+            }
+            let start = Instant::now();
+            ping.send_blocking(&payload, Some(Duration::from_secs(5))).expect("send");
+            pong.recv_blocking(&mut buf, Some(Duration::from_secs(5))).expect("echo");
+            trips.push(start.elapsed());
+        }
+        echo.join().unwrap();
+        trips.sort_unstable();
+        trips[trips.len() / 2] / 2
     }
 
     /// Prediction requires a sustained run of empty-ring waits. A
@@ -751,12 +816,16 @@ mod tests {
     fn phase_locked_recv_preserves_order_and_engages() {
         use crate::phase_estimator::{PhaseConfig, PhaseEstimator};
 
+        // A producer period of four doorbell wakes, never under 15 us: a
+        // consumer parked between items wakes well inside a period, so its
+        // catches keep the producer's cadence on any host.
+        let period = (doorbell_wake_latency(200) * 4).max(Duration::from_micros(15));
         let mut engaged_once = false;
+        let mut attempts = Vec::new();
         for _ in 0..5 {
             let ring = Arc::new(BlockingSpscRing::create_anon(256).expect("create"));
             let n = 4_000u64;
 
-            // Producer: a regular ~15us cadence so the estimator engages.
             let r2 = Arc::clone(&ring);
             let producer = thread::spawn(move || {
                 for i in 0..n {
@@ -766,7 +835,7 @@ mod tests {
                         std::hint::spin_loop();
                     }
                     let t = Instant::now();
-                    while t.elapsed() < Duration::from_micros(15) {
+                    while t.elapsed() < period {
                         std::hint::spin_loop();
                     }
                 }
@@ -793,6 +862,7 @@ mod tests {
             // whose every predicted wake missed the guard band, as a
             // descheduled consumer's can, is another attempt rather than a
             // verdict.
+            attempts.push(stats);
             if stats.spin_catches > 0 {
                 engaged_once = true;
                 break;
@@ -800,7 +870,7 @@ mod tests {
         }
         assert!(
             engaged_once,
-            "a regular cadence must engage the predictor and catch items via the guard-band spin"
+            "a regular cadence of {period:?} must engage the predictor and catch items via the guard-band spin; each attempt: {attempts:?}"
         );
     }
 
@@ -879,7 +949,10 @@ mod tests {
         /// send that fails gives the block back.
         fn send(&self, frame: &[u8]) -> Result<(), String> {
             let block = self.region.alloc().ok_or("no region block was free")?;
-            self.region.write_block(block, frame);
+            if !self.region.write_block(block, frame) {
+                self.region.free(block);
+                return Err(format!("a {}-byte frame does not fit a {}-byte block", frame.len(), self.region.block_size()));
+            }
             let len = u32::try_from(frame.len()).expect("a frame fits a block");
             let mut descriptor = [0u8; 8];
             descriptor[..4].copy_from_slice(&len.to_le_bytes());
@@ -902,8 +975,11 @@ mod tests {
             let len = u32::from_le_bytes(slot[..4].try_into().expect("4 bytes")) as usize;
             let block = u32::from_le_bytes(slot[4..8].try_into().expect("4 bytes"));
             out.clear();
-            self.region.read_block_into(block, len, out);
+            let read = self.region.read_block_into(block, len, out);
             self.region.free(block);
+            if read != len {
+                return Err(format!("the descriptor named {len} bytes of block {block}, and {read} were read"));
+            }
             Ok(())
         }
     }

@@ -20,18 +20,20 @@ span is readable as one slice.
 
 > **The "baked table many processes read" primitive.** Every other
 > array-shaped primitive here gives each element its own synchronization
-> word and rounds its stride up to a cache line, so a reader never sees a
-> half-written element. That is the right trade for something written
-> while it is read, and pure cost for a table baked once and never
-> written again: a 12-byte row costs 64 bytes of file, and a 3.5 MB table
-> lands at 18 MB. Here 1000 elements of 12 bytes occupy 64 + 12,000 bytes
-> on disk, header included.
+> word and rounds its stride up to whole cache lines, so a reader never
+> sees a half-written element. That is the right trade for something
+> written while it is read, and pure cost for a table baked once and
+> never written again: a 12-byte row costs 64 bytes of file in a slab
+> and 128 in a vec, so a 3.5 MB table lands at 18.6 MB or 37.1 MB. Here
+> 1000 elements of 12 bytes occupy 64 + 12,000 bytes on disk, header
+> included.
 
 **Constraints (read first):**
 
-- **One writer, then seal.** `seal()` flushes, sets the flag, and flushes
-  again, so a reader that sees the seal sees the data behind it. Every
-  later write is refused through any handle, in any process.
+- **One writer, then seal.** `seal()` flushes, sets the flag with
+  Release, and flushes again, so a reader that sees the seal through
+  `is_sealed` sees the data behind it. Every later write is refused
+  through any handle, in any process.
 - **A reader attached before the seal sees whatever the writer has
   reached.** There is no per-element version, so there is no torn-read
   detection; this primitive is for a table read after it is finished.
@@ -107,7 +109,7 @@ padded.
 | `Sealed` | A write to an array that has been sealed. |
 | `ReadOnly` | A write through a read-only attachment. |
 | `EmptyShape` | Zero elements, or a zero-byte element. |
-| `IoError(kind)` | The file or the mapping refused. |
+| `IoError(std::io::Error)` | The file or the mapping refused; the error carries the operating system's code and message. |
 
 ---
 
@@ -139,10 +141,10 @@ let row = reader.get(37)?;
 
 | Use case | Reach for instead |
 |---|---|
-| A table written while it is read | [Shared Slab](../shared-slab/) or [Shared Vec](../shared-vec/): one SeqLock per slot, so a reader racing the writer retries rather than seeing a mixture. |
-| Records appended at run time | [Shared Vec](../shared-vec/): bump-pointer `push_back` with a length the readers see. |
+| A table written while it is read | [Shared Slab](../shared-slab/) or [Shared Vec](../shared-vec/): a per-slot word a read checks, so a reader racing the writer retries rather than seeing a mixture. |
+| Records appended at run time | [Shared Vec](../shared-vec/): `push_back` and `pop_back` from any number of processes, with a length the readers see. |
 | A caller-chosen index over records that change | [Shared Slab](../shared-slab/). |
-| Recovering the per-slot cost without giving up the SeqLock | Pack the payload to a slot: a slot-sized array such as `[u8; 56]` keeps the seqlock at 1.14 times the payload rather than 64. |
+| Recovering the per-slot cost while keeping concurrent writes | Pack the payload to fill a slot: a `[u8; 56]` element fills a vec's 128-byte slot at 2.29 times its size, where a 12-byte row costs 10.67 times. |
 
 ---
 

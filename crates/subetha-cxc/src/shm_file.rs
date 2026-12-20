@@ -5,9 +5,13 @@
 //! file backings: hand it to a ring constructor, get a `&mut [u8]`
 //! into the shared region, build a ring on top.
 //!
-//! - **Unix** (Linux + macOS): `shm_open(2)` + `ftruncate(2)` +
-//!   memmap2 via `File::from_raw_fd`. On Drop the inner `File` closes
-//!   the fd, and a handle that owns the region's name `shm_unlink(2)`s
+//! - **Unix** (Linux, FreeBSD, macOS): `shm_open(2)` + `ftruncate(2)` +
+//!   memmap2 via `File::from_raw_fd`. On Linux and FreeBSD an object is
+//!   sized under a staging name and takes its public name whole, so no
+//!   opener ever sizes a region it finds. The descriptor closes as soon as
+//!   the region is mapped, since the mapping keeps the memory and only
+//!   `shm_unlink(2)` removes the name, so a mapped region holds no
+//!   descriptor. On Drop a handle that owns the region's name `shm_unlink(2)`s
 //!   it, so a later create with the same name starts fresh. A handle
 //!   owns the name when it made the region or was asked to create it;
 //!   a handle that opened a region another made leaves the name alone,
@@ -61,8 +65,6 @@ pub struct ShmFile {
     c_name: std::ffi::CString,
     #[cfg(unix)]
     mmap: MmapMut,
-    #[cfg(unix)]
-    _file: File,
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(windows)]
@@ -355,6 +357,12 @@ impl ShmFile {
     /// This is for a region either side may be first to reach. The
     /// handle owns the name only if this call made the region.
     ///
+    /// A region of this name already there and shorter than `size` keeps
+    /// its length: the create is refused as
+    /// [`open_named_secured`](Self::open_named_secured) refuses a region
+    /// smaller than `size`, and on macOS, where an object takes a length
+    /// only at creation, with the OS error of the failed grow.
+    ///
     /// On Windows a section created with no descriptor carries the
     /// creator's default, which admits the creating account and
     /// administrators. A service running as LocalSystem therefore
@@ -419,9 +427,15 @@ impl ShmFile {
     /// Open a named region in `namespace` that must already exist.
     ///
     /// A region nobody made is [`io::ErrorKind::NotFound`] rather than a
-    /// fresh empty one, and a region smaller than `size` is refused. The
-    /// handle never owns the name, so on Unix its drop leaves the region
-    /// for its owner and the processes still attached.
+    /// fresh empty one, and a region smaller than `size` is
+    /// [`io::ErrorKind::InvalidData`] carrying the length
+    /// [`Mismatch`](crate::layout::Mismatch), which
+    /// [`Mismatch::carried_by`](crate::layout::Mismatch::carried_by) reads.
+    /// A Windows section is a whole number of pages, so the length it
+    /// reports is the size it was created with rounded up to a page. A
+    /// larger region maps its first `size` bytes. The handle never owns
+    /// the name, so on Unix its drop leaves the region for its owner and
+    /// the processes still attached.
     ///
     /// `sddl` is not applied to the region, which carries its own
     /// descriptor already. It is kept for the objects made beside the
@@ -499,9 +513,49 @@ impl ShmFile {
     // Unix implementation: shm_open + ftruncate + File::from_raw_fd.
     // ---------------------------------------------------------------
 
+    /// Open the object of that name, or make one. An object is sized under
+    /// a staging name and takes its public name last, refusing a name
+    /// already taken, so every object an open finds has its full length and
+    /// no opener sizes one, which could shrink it under another's mapping.
+    /// An object shorter than `size` is refused with both lengths. `creator`
+    /// makes the handle own the name even when it opened an existing object.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    unsafe fn platform_create_or_open(
+        resolved: Resolved,
+        size: usize,
+        _sddl: Option<&str>,
+        creator: bool,
+    ) -> io::Result<Self> {
+        let safe_name = resolved.name.as_str();
+        let c_name = std::ffi::CString::new(safe_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        loop {
+            let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDWR, 0o600) };
+            if fd >= 0 {
+                return unsafe { Self::map_fd(fd, c_name, safe_name, size, false, creator) };
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(err);
+            }
+            let (fd, staging) = open_staging()?;
+            let mut made = match unsafe { Self::map_fd(fd, c_name.clone(), safe_name, size, true, false) } {
+                Ok(made) => made,
+                Err(e) => {
+                    unsafe { libc::shm_unlink(staging.as_ptr()) };
+                    return Err(e);
+                }
+            };
+            if publish_staged(&staging, &c_name)? {
+                made.owns_name = true;
+                return Ok(made);
+            }
+        }
+    }
+
     /// Make the object, or open the one of that name. `creator` makes the
     /// handle own the name even when it opened an existing object.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
     unsafe fn platform_create_or_open(
         resolved: Resolved,
         size: usize,
@@ -586,16 +640,13 @@ impl ShmFile {
         // right at creation; a second opener (the child process, or a
         // re-open of an existing region) gets EINVAL. Size it only when
         // it is not already at least `size`, so the creator grows it and
-        // every later opener maps the existing region as-is. Linux
-        // tolerates the repeat ftruncate, so the guard is a harmless
-        // no-op there.
+        // every later opener maps the existing region as-is. Linux and
+        // FreeBSD reach this ftruncate once, for an object under its
+        // staging name.
         if cur_len < size {
             if !grow {
                 unsafe { libc::close(fd) };
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{safe_name} holds {cur_len} bytes where {size} were expected"),
-                ));
+                return Err(crate::mmf_attach::too_short(cur_len as u64, size));
             }
             if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
                 let err = io::Error::last_os_error();
@@ -603,19 +654,28 @@ impl ShmFile {
                 return Err(err);
             }
         }
+        // A shared memory filesystem that cannot hold `size` bytes refuses
+        // the reservation here with ENOSPC, before anything is mapped; an
+        // object only truncated to `size` would raise SIGBUS at the first
+        // write to a page it cannot back.
+        if grow && let Err(err) = reserve_pages(fd, &st, size) {
+            unsafe { libc::close(fd) };
+            return Err(err);
+        }
         let file = unsafe { File::from_raw_fd(fd) };
         let mut mmap = unsafe { MmapOptions::new().len(size).map_mut(&file)? };
         // Every adaptive-ring / bridge / locale backing flows
         // through here: prefault in one call instead of one soft
         // fault per 4 KiB on the first traffic pass.
         crate::mmf_warm::warm_mmap(&mut mmap);
+        // `file` is not kept and closes as this returns: the mapping keeps
+        // the region, and the name goes by shm_unlink alone.
         Ok(Self {
             name: safe_name.to_string(),
             len: size,
             owns_name,
             c_name,
             mmap,
-            _file: file,
         })
     }
 
@@ -697,11 +757,13 @@ impl ShmFile {
         if handle.is_null() {
             return Err(create_err);
         }
+        // A section of this name already there keeps the size it was
+        // created with, so one shorter than `size` refuses the view.
         let view = unsafe {
             MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size)
         };
         if view.Value.is_null() {
-            let err = io::Error::last_os_error();
+            let err = unsafe { Self::view_refused(handle, size, io::Error::last_os_error()) };
             unsafe { CloseHandle(handle) };
             return Err(err);
         }
@@ -743,7 +805,7 @@ impl ShmFile {
             MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size)
         };
         if view.Value.is_null() {
-            let err = io::Error::last_os_error();
+            let err = unsafe { Self::view_refused(handle, size, io::Error::last_os_error()) };
             unsafe { CloseHandle(handle) };
             return Err(err);
         }
@@ -761,15 +823,53 @@ impl ShmFile {
             sddl: sddl.map(str::to_owned),
         })
     }
+
+    /// The error for a view of `size` bytes of `handle`'s section that the
+    /// OS refused with `err`: the length mismatch when the section is
+    /// shorter than `size`, which Windows reports only as access denied,
+    /// and `err` otherwise.
+    #[cfg(windows)]
+    unsafe fn view_refused(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        size: usize,
+        err: io::Error,
+    ) -> io::Error {
+        match unsafe { Self::section_len(handle) } {
+            Some(held) if held < size => crate::mmf_attach::too_short(held as u64, size),
+            _ => err,
+        }
+    }
+
+    /// The bytes `handle`'s section spans, read from a view of all of it:
+    /// the size it was created with, rounded up to a whole page. `None`
+    /// when that view is refused too.
+    #[cfg(windows)]
+    unsafe fn section_len(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{
+            MapViewOfFile, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+            MEMORY_BASIC_INFORMATION,
+        };
+
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+        if view.Value.is_null() {
+            return None;
+        }
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let written = unsafe {
+            VirtualQuery(view.Value, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        unsafe { UnmapViewOfFile(view) };
+        (written != 0).then_some(info.RegionSize)
+    }
 }
 
 impl Drop for ShmFile {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // _file closes the fd on drop. The name's owner removes it so
-            // a later create starts fresh; a handle that opened a region
-            // another made leaves it for the processes still attached.
+            // The name's owner removes it so a later create starts fresh; a
+            // handle that opened a region another made leaves it for the
+            // processes still attached.
             if self.owns_name {
                 unsafe { libc::shm_unlink(self.c_name.as_ptr()) };
             }
@@ -792,6 +892,116 @@ impl Drop for ShmFile {
             }
         }
     }
+}
+
+/// Reserve the first `size` bytes of the shm object `fd` refers to, so a
+/// write to them never faults for want of space. `st` is the object's
+/// fstat from before this call sized it; an object it shows backing
+/// `size` bytes already, such as a region its creator reserved, is left
+/// as it is without a call. On Linux `posix_fallocate` allocates them, an
+/// object's filesystem that cannot hold them refusing with ENOSPC. On
+/// FreeBSD the object's swap reservation was taken when `ftruncate` grew
+/// it, refused with ENOMEM only on a host that enforces swap reservation
+/// (`vm.overcommit` bit 0), and `posix_fallocate` of a size the object
+/// already has changes nothing. A kind of object that takes no
+/// reservation (EOPNOTSUPP, ENODEV, or EINVAL for an empty one) stays
+/// lazily backed.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn reserve_pages(fd: i32, st: &libc::stat, size: usize) -> io::Result<()> {
+    if backed_bytes(st) >= size as u64 {
+        return Ok(());
+    }
+    let len = libc::off_t::try_from(size).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    loop {
+        match unsafe { libc::posix_fallocate(fd, 0, len) } {
+            0 | libc::EOPNOTSUPP | libc::ENODEV | libc::EINVAL => return Ok(()),
+            libc::EINTR => {}
+            code => return Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+}
+
+/// Make a new object under a staging name, and return its descriptor and
+/// that name, which draws on nothing of the caller's so that a long region
+/// name cannot push it past the platform's limit.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn open_staging() -> io::Result<(i32, std::ffi::CString)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = std::ffi::CString::new(format!("/subetha_staging_{}_{n}", std::process::id()))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
+        if fd >= 0 {
+            return Ok((fd, name));
+        }
+        let err = io::Error::last_os_error();
+        // A process of this pid before a restart left the name, or one in
+        // another pid namespace holds it: take the next.
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+}
+
+/// Give the object staged at `staging` the name `public` unless that name
+/// is taken, and return whether it took it. The staging name goes either
+/// way. glibc and musl keep POSIX shared memory as files in `/dev/shm`, so
+/// the hard link is what refuses a taken name.
+#[cfg(target_os = "linux")]
+fn publish_staged(staging: &std::ffi::CStr, public: &std::ffi::CStr) -> io::Result<bool> {
+    let path = |name: &std::ffi::CStr| {
+        std::ffi::CString::new([b"/dev/shm", name.to_bytes()].concat())
+            .expect("a name a CStr holds has no NUL in it")
+    };
+    let linked = unsafe { libc::link(path(staging).as_ptr(), path(public).as_ptr()) };
+    let refused = io::Error::last_os_error();
+    unsafe { libc::shm_unlink(staging.as_ptr()) };
+    if linked == 0 {
+        return Ok(true);
+    }
+    if refused.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(false);
+    }
+    Err(refused)
+}
+
+/// Give the object staged at `staging` the name `public` unless that name
+/// is taken, and return whether it took it. The staging name goes either
+/// way: the rename moves it, and a refused rename leaves it to remove.
+#[cfg(target_os = "freebsd")]
+fn publish_staged(staging: &std::ffi::CStr, public: &std::ffi::CStr) -> io::Result<bool> {
+    let renamed = unsafe { libc::shm_rename(staging.as_ptr(), public.as_ptr(), libc::SHM_RENAME_NOREPLACE) };
+    if renamed == 0 {
+        return Ok(true);
+    }
+    let refused = io::Error::last_os_error();
+    unsafe { libc::shm_unlink(staging.as_ptr()) };
+    if refused.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(false);
+    }
+    Err(refused)
+}
+
+/// The bytes of the object `st` describes that have backing: the blocks
+/// it has allocated, which `st_blocks` counts in 512-byte units.
+#[cfg(target_os = "linux")]
+fn backed_bytes(st: &libc::stat) -> u64 {
+    (st.st_blocks as u64).saturating_mul(512)
+}
+
+/// The bytes of the object `st` describes that have backing: its length,
+/// whose swap reservation the `ftruncate` that set it took.
+#[cfg(target_os = "freebsd")]
+fn backed_bytes(st: &libc::stat) -> u64 {
+    st.st_size as u64
+}
+
+/// Reserve the object's pages where the platform's shm takes a
+/// reservation; macOS's does not, so its objects stay lazily backed.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "freebsd"))))]
+fn reserve_pages(_fd: i32, _st: &libc::stat, _size: usize) -> io::Result<()> {
+    Ok(())
 }
 
 /// The object directory a Windows name in `ns` is created under:
@@ -892,6 +1102,46 @@ mod tests {
     /// The platform name `n` resolves to in `ns`.
     fn platform_name(n: &str, ns: ShmNamespace) -> String {
         resolve(n, ns).expect("the name resolves").name
+    }
+
+    /// How many of this process's descriptors refer to the object the
+    /// logical name `n` names in /dev/shm, matched by the object's device
+    /// and inode, so another check's descriptors never count.
+    #[cfg(target_os = "linux")]
+    fn descriptors_on(n: &str) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let object = std::fs::metadata(format!("/dev/shm{}", platform_name(n, ShmNamespace::Session)))
+            .expect("the object in /dev/shm");
+        let mut on = 0;
+        for entry in std::fs::read_dir("/proc/self/fd").expect("this process's descriptors") {
+            let entry = entry.expect("a descriptor");
+            match std::fs::metadata(entry.path()) {
+                Ok(held) => {
+                    if held.dev() == object.dev() && held.ino() == object.ino() {
+                        on += 1;
+                    }
+                }
+                // Closed since the listing, by another check's thread.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{}: {e}", entry.path().display()),
+            }
+        }
+        on
+    }
+
+    /// On Linux a mapped region holds no descriptor, whether this handle
+    /// made it or attached to it, and the mapping alone carries what one
+    /// handle writes to the other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapped_region_holds_no_descriptor_on_linux() {
+        let name = unique_name("shm_no_descriptor");
+        let mut made = ShmFile::create_or_open_named(&name, 4096).expect("the create");
+        let mut attached = ShmFile::create_or_open_named(&name, 4096).expect("the attach");
+        assert!(made.owns_name() && !attached.owns_name(), "the second handle did not attach");
+        assert_eq!(descriptors_on(&name), 0, "descriptors held on the region");
+        made.as_mut_slice()[100] = 0x5a;
+        assert_eq!(attached.as_mut_slice()[100], 0x5a, "the attached mapping did not see the write");
     }
 
     /// The SID of an AppContainer profile created on the Windows host.
@@ -1136,13 +1386,149 @@ mod tests {
         assert!(made.owns_name(), "the failed open made nothing, so this call made the region");
     }
 
-    /// An open that asks for more than the region holds is refused
-    /// rather than mapping past its end.
+    /// An open that asks for more than the region holds is refused with
+    /// both lengths rather than mapping past its end. 16384 bytes is a
+    /// whole number of pages on every host, so each reports the size the
+    /// region was made with.
     #[test]
     fn opening_a_region_smaller_than_asked_is_refused() {
         let name = unique_name("shm_short");
-        let _made = ShmFile::create_or_open_named(&name, 4096).expect("create");
-        assert!(ShmFile::open_named_in(&name, 1 << 20, ShmNamespace::Session).is_err());
+        let _made = ShmFile::create_or_open_named(&name, 16384).expect("create");
+        let Err(e) = ShmFile::open_named_in(&name, 1 << 20, ShmNamespace::Session) else {
+            panic!("a region of 16384 bytes opened at 1 MiB");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(
+            crate::layout::Mismatch::carried_by(&e),
+            Some(crate::layout::Mismatch::new("length", 16384, 1 << 20)),
+            "{e}"
+        );
+    }
+
+    /// An object larger than the whole shared memory filesystem is refused
+    /// at creation with ENOSPC, before anything is mapped, and its name goes
+    /// with it. tmpfs refuses such a reservation before allocating a page.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_object_its_filesystem_cannot_hold_is_refused_at_creation() {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statvfs(c"/dev/shm".as_ptr(), &mut st) }, 0, "statvfs /dev/shm");
+        let total = st.f_blocks as usize * st.f_frsize as usize;
+        assert!(total > 0, "/dev/shm reports no size, so no object is too big for it");
+        let name = unique_name("shm_nospace");
+        let Err(e) = ShmFile::create_or_open_named(&name, total + (1 << 20)) else {
+            panic!("an object larger than /dev/shm's {total} bytes was created");
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
+        let made = ShmFile::create_or_open_named(&name, 4096).expect("the create after it");
+        assert!(made.owns_name(), "the refused create left its name behind");
+    }
+
+    /// An attach reserves only what its object's fstat shows unbacked: the
+    /// region its creator made and reserved shows every byte backed, and a
+    /// new object shows none, nor on Linux one only truncated to its length.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn an_attach_reserves_only_what_its_object_has_not_backed() {
+        let stat = |fd: i32| {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0, "fstat: {}", io::Error::last_os_error());
+            st
+        };
+        let size = 3 * 4096 + 100;
+        let name = unique_name("shm_backed");
+        let made = ShmFile::create_or_open_named(&name, size).expect("the create");
+        let attached = ShmFile::create_or_open_named(&name, size).expect("the attach");
+        assert!(made.owns_name() && !attached.owns_name(), "the second handle did not attach");
+        let public = std::ffi::CString::new(platform_name(&name, ShmNamespace::Session)).expect("a name without NUL");
+        let looked = unsafe { libc::shm_open(public.as_ptr(), libc::O_RDONLY, 0o600) };
+        assert!(looked >= 0, "shm_open: {}", io::Error::last_os_error());
+        let backed = backed_bytes(&stat(looked));
+        unsafe { libc::close(looked) };
+        assert!(backed >= size as u64, "the creator's region shows {backed} of {size} bytes backed");
+
+        let bare = std::ffi::CString::new(platform_name(&unique_name("shm_bare"), ShmNamespace::Session))
+            .expect("a name without NUL");
+        let fd = unsafe { libc::shm_open(bare.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
+        assert!(fd >= 0, "shm_open: {}", io::Error::last_os_error());
+        let fresh = stat(fd);
+        #[cfg(target_os = "linux")]
+        let truncated = {
+            assert_eq!(unsafe { libc::ftruncate(fd, size as libc::off_t) }, 0, "ftruncate: {}", io::Error::last_os_error());
+            stat(fd)
+        };
+        unsafe {
+            libc::close(fd);
+            libc::shm_unlink(bare.as_ptr());
+        }
+        assert_eq!(backed_bytes(&fresh), 0, "a new object shows bytes backed");
+        #[cfg(target_os = "linux")]
+        assert!(
+            backed_bytes(&truncated) < size as u64,
+            "an object only truncated shows {} of {size} bytes backed",
+            backed_bytes(&truncated)
+        );
+    }
+
+    /// Two creators of one name at different sizes, racing: the first to
+    /// publish sets the length, a larger ask against a shorter object is
+    /// refused with both lengths, and the last byte of every mapping stays
+    /// writable, which a truncate by the other creator would take away.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn creators_of_two_sizes_never_shrink_the_object_one_published() {
+        let (small, large) = (16384usize, 1usize << 20);
+        for round in 0..64 {
+            let name = unique_name(&format!("shm_two_sizes_{round}"));
+            let gate = std::sync::Barrier::new(2);
+            let results = std::thread::scope(|s| {
+                let racer = |size| {
+                    let (name, gate) = (&name, &gate);
+                    s.spawn(move || {
+                        gate.wait();
+                        (size, ShmFile::create_or_open_named(name, size))
+                    })
+                };
+                let (a, b) = (racer(small), racer(large));
+                [a.join().expect("a creator"), b.join().expect("a creator")]
+            });
+            let mut held = Vec::new();
+            for (size, made) in results {
+                match made {
+                    Ok(handle) => held.push(handle),
+                    Err(e) => {
+                        assert_eq!(size, large, "only the larger ask can be refused: {e}");
+                        assert_eq!(
+                            crate::layout::Mismatch::carried_by(&e),
+                            Some(crate::layout::Mismatch::new("length", small as u64, large as u64)),
+                            "{e}"
+                        );
+                    }
+                }
+            }
+            assert!(!held.is_empty(), "the smaller ask always gets a mapping");
+            for handle in &mut held {
+                let last = handle.len() - 1;
+                handle.as_mut_slice()[last] = 1;
+            }
+        }
+    }
+
+    /// A Windows section keeps the size it was created with, so a create
+    /// that finds a shorter one of its name is refused with both lengths.
+    #[cfg(windows)]
+    #[test]
+    fn a_create_over_a_shorter_section_is_refused_with_both_lengths() {
+        let name = unique_name("shm_short_create");
+        let _made = ShmFile::create_or_open_named(&name, 16384).expect("create");
+        let Err(e) = ShmFile::create_or_open_named(&name, 1 << 20) else {
+            panic!("a section of 16384 bytes mapped at 1 MiB");
+        };
+        assert_eq!(
+            crate::layout::Mismatch::carried_by(&e),
+            Some(crate::layout::Mismatch::new("length", 16384, 1 << 20)),
+            "{e}"
+        );
     }
 
     /// The handle that made a region owns its name, and a handle asked to

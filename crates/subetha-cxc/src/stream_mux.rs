@@ -90,17 +90,10 @@ pub struct StreamData {
     pub fin: bool,
 }
 
-/// Derive a per-connection id from the wall clock and local port (the same shape
-/// the single-stream transport uses, so the two are interchangeable on the wire).
+/// The single-stream transport's connection id for `local_port`, so the two
+/// transports are interchangeable on the wire.
 fn derive_conn_id(local_port: u16) -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut x = nanos ^ ((local_port as u64) << 48);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
+    crate::sens_rlc::derive_conn_id(local_port)
 }
 
 /// The RLC transport's buffer sizing, so a refusal is counted in

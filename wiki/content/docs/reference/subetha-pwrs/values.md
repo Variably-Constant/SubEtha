@@ -16,30 +16,32 @@ slot, payload then zeros, rather than only what was pushed.
 
 ## Coordination
 
-### A lock hold, and what a refused one looks like
+### Claiming a role, and what a refused claim looks like
 
 ```powershell
-$l = New-SubEthaRWLock -Path 'C:\ipc\lock'
-$w = $l.Write()
+$e = New-SubEthaLeaderElection -Path 'C:\ipc\leader'
+$claimed = $e.TryClaim()
+$other = [uint32] ($e.Leader() + 1)
 @(
-  "Write()              -> " + (Show-Value $w)
-  "Readers()            -> " + (Show-Value $l.Readers())
-  "TryWrite() held      -> " + (Show-Value $l.TryWrite())
-  "WriteFor(0.2) held   -> " + (Show-Value $l.WriteFor(0.2))
+  "TryClaim()           -> " + (Show-Value $claimed)
+  "IsLeader()           -> " + (Show-Value $e.IsLeader())
+  "TryClaim(3, other)   -> " + (Show-Value $e.TryClaim(3, $other))
+  "Beat()               -> " + (Show-Value $e.Beat())
+  "StepDown()           -> " + (Show-Value $e.StepDown())
+  "Leader()             -> " + (Show-Value $e.Leader())
 )
-$w.Release()
-$l.Dispose()
+$e.Dispose()
 ```
 
 Answers:
 
 ```
-Write()              -> [SubEtha.Hold]
-  Write = $true
-  Held = $true
-Readers()            -> 0
-TryWrite() held      -> $null
-WriteFor(0.2) held   -> $null
+TryClaim()           -> $true
+IsLeader()           -> $true
+TryClaim(3, other)   -> $false
+Beat()               -> $true
+StepDown()           -> $true
+Leader()             -> $null
 ```
 
 ## Probabilistic
@@ -191,8 +193,8 @@ $other = [BitConverter]::GetBytes([uint64]999)
   "Get(k)               -> " + (Show-Value $m.Get($k))
   "Get(absent)          -> " + (Show-Value $m.Get($other))
   "Contains(k)          -> " + (Show-Value $m.Contains($k))
-  "Count()              -> " + (Show-Value $m.Count())
-  "Remove(k)            -> " + (Show-Value $m.Remove($k))
+  "Count                -> " + (Show-Value $m.Count)
+  "Take(k)              -> " + (Show-Value $m.Take($k))
   "Get(k) after remove  -> " + (Show-Value $m.Get($k))
 )
 $m.Dispose()
@@ -207,9 +209,37 @@ Insert(k, v) again   -> Updated  [SubEtha.InsertOutcome]
 Get(k)               -> byte[8] : 70, 0, 0, 0, 0, 0, 0, 0
 Get(absent)          -> $null
 Contains(k)          -> $true
-Count()              -> 1
-Remove(k)            -> byte[8] : 70, 0, 0, 0, 0, 0, 0, 0
+Count                -> 1
+Take(k)              -> byte[8] : 70, 0, 0, 0, 0, 0, 0, 0
 Get(k) after remove  -> $null
+```
+
+### A set: what an insert answers, and what a move does to the version
+
+```powershell
+$s = New-SubEthaUniversal -Path 'C:\ipc\set' -Capacity 64
+@(
+  "Insert(7)            -> " + (Show-Value $s.Insert(7))
+  "Insert(7) again      -> " + (Show-Value $s.Insert(7))
+  "InsertMany(7,8,9)    -> " + (Show-Value $s.InsertMany([uint64[]] @(7, 8, 9)))
+  "Strategy(), Version()-> " + (Show-Value $s.Strategy()) + ', ' + (Show-Value $s.Version())
+  $s.MigrateTo([SubEtha.SetStrategy]::Map)
+  "after MigrateTo(Map) -> " + (Show-Value $s.Strategy()) + ', ' + (Show-Value $s.Version())
+  $s.Clear()
+  "after Clear()        -> " + (Show-Value $s.Strategy()) + ', ' + (Show-Value $s.Version()) + ', Count ' + (Show-Value $s.Count())
+)
+$s.Dispose()
+```
+
+Answers:
+
+```
+Insert(7)            -> $true
+Insert(7) again      -> $false
+InsertMany(7,8,9)    -> 2
+Strategy(), Version()-> List  [SubEtha.SetStrategy], 0
+after MigrateTo(Map) -> Map  [SubEtha.SetStrategy], 1
+after Clear()        -> Map  [SubEtha.SetStrategy], 2, Count 0
 ```
 
 ## Transports

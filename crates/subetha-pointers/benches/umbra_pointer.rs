@@ -213,11 +213,24 @@ fn scan_scattered_cache_miss(c: &mut Criterion) {
     });
 }
 
+fn construct_with_content_prefix(c: &mut Criterion) {
+    c.bench_function("umbra_ptr.with_content_prefix/8_bytes", |b| {
+        b.iter(|| UmbraPointer::with_content_prefix(black_box(0xBEEF_u64)));
+    });
+    c.bench_function("umbra_ptr.with_content_prefix/128_bytes", |b| {
+        b.iter(|| UmbraPointer::with_content_prefix(black_box([0xBEEF_u64; 16])));
+    });
+    c.bench_function("umbra_ptr.with_content_prefix/512_bytes", |b| {
+        b.iter(|| UmbraPointer::with_content_prefix(black_box([0xBEEF_u64; 64])));
+    });
+}
+
 criterion_group!(
     benches,
     scan_late_match,
     scan_full_miss,
     scan_cache_pressure,
     scan_scattered_cache_miss,
+    construct_with_content_prefix,
 );
 criterion_main!(benches);

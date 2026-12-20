@@ -46,10 +46,30 @@ pub mod strategy {
     pub const SPECULATIVE: u32 = 2;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SharedAsyncError {
     Once(SharedOnceError),
     AllWorkersDied,
+}
+
+impl std::fmt::Display for SharedAsyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Once(e) => write!(f, "once cell: {e}"),
+            Self::AllWorkersDied => {
+                write!(f, "every worker panicked before one resolved the value")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SharedAsyncError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Once(e) => Some(e),
+            Self::AllWorkersDied => None,
+        }
+    }
 }
 
 impl From<SharedOnceError> for SharedAsyncError {
@@ -138,15 +158,9 @@ impl<T: Copy + Send + Sync + 'static> SharedAsyncPointer<T> {
             return v;
         }
         let computed = f();
-        if !self.cell.set(computed) {
-            // `set` reports false both when the cell is already published and
-            // when another caller holds it mid-init, where the value is not yet
-            // readable. Wait for the winner to publish before reading.
-            while !self.cell.is_initialized() {
-                std::hint::spin_loop();
-            }
-        }
-        let v = self.cell.get().expect("INITIALIZED after set or read-back");
+        // The cell publishes `computed` unless a value is published first,
+        // and hands back whichever value won.
+        let v = self.cell.get_or_init(move || computed);
         self.ring_sidecar.push_op(
             crate::sidecar_ops::async_pointer::OP_GET_OR_FETCH,
             if was_resolved { 0 } else { 1 }, // cold-fetch path
@@ -454,6 +468,35 @@ mod tests {
         });
         assert_eq!(r, 17);
         assert_eq!(runs.load(Ordering::Acquire), 1);
+        drop(sap);
+        std::fs::remove_file(&p).expect("the cell is unmapped and its file removable");
+    }
+
+    /// A lazy caller never waits on another caller's computation: while one
+    /// caller's closure is still running, another publishes its own value
+    /// at once, and the slower caller is handed the value that won.
+    #[test]
+    fn a_lazy_caller_never_waits_on_another_callers_computation() {
+        let p = tmp("lazy-no-wait");
+        let sap = Arc::new(SharedAsyncPointer::<u64>::create(&p).unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let slow = {
+            let sap = Arc::clone(&sap);
+            thread::spawn(move || {
+                sap.get_or_lazy(|| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    1u64
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(sap.get_or_lazy(|| 2), 2, "the second caller published its own value");
+        assert!(began.elapsed() < Duration::from_secs(1), "it waited {:?}", began.elapsed());
+        release_tx.send(()).unwrap();
+        assert_eq!(slow.join().unwrap(), 2, "the slower caller is handed the value that won");
         drop(sap);
         std::fs::remove_file(&p).expect("the cell is unmapped and its file removable");
     }

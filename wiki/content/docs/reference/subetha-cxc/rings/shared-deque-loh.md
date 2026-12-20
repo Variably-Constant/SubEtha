@@ -111,7 +111,7 @@ migration amortizes over many items per cache-line bounce.
 The trade-off vs Chase-Lev MMF:
 
 - **Owner push** drops from one Release-store on `bottom` per item
-  to a plain `Vec::push` (~3 ns) on the stager.
+  to a plain `Vec::push` on the stager.
 - **Migration** is one compare-and-swap on `tail` plus `batch`
   Release-stores on per-slot sequence numbers.
 - **Thief steal** is one CAS on `head` plus a sequence-number check

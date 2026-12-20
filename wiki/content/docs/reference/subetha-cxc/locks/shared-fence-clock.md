@@ -121,6 +121,13 @@ new_log = match new_phys:
    wall strictly dominates:          0
 ```
 
+### At the logical ceiling
+
+A step from a logical counter already at `u64::MAX` has no reading
+after it to answer, and a remote clock can carry that counter.
+`tick` and `merge` panic there in every build; `checked_tick` and
+`checked_merge` answer `None` and leave the slot as it was.
+
 ### compute_global_fence
 
 ```text

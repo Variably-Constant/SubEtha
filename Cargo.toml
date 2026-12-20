@@ -12,11 +12,12 @@ members = [
     "crates/subetha-spec-c",
     "crates/subetha-py",
     "crates/subetha-pwrs",
+    "crates/subetha-wiki-tests",
     "xtask",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -27,27 +28,27 @@ categories = ["concurrency", "asynchronous"]
 readme = "README.md"
 
 [workspace.dependencies]
-subetha-core = { path = "crates/subetha-core", version = "0.6.0" }
-subetha-sidecar = { path = "crates/subetha-sidecar", version = "0.6.0" }
-subetha-pointers = { path = "crates/subetha-pointers", version = "0.6.0" }
-subetha-cxc = { path = "crates/subetha-cxc", version = "0.6.0" }
-subetha-ffi = { path = "crates/subetha-ffi", version = "0.6.0" }
+subetha-core = { path = "crates/subetha-core", version = "0.7.0" }
+subetha-sidecar = { path = "crates/subetha-sidecar", version = "0.7.0" }
+subetha-pointers = { path = "crates/subetha-pointers", version = "0.7.0" }
+subetha-cxc = { path = "crates/subetha-cxc", version = "0.7.0" }
+subetha-ffi = { path = "crates/subetha-ffi", version = "0.7.0" }
 
 # Production dependencies.
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 once_cell = "1.21.4"
-memmap2 = "0.9.11"
+memmap2 = "0.9.12"
 io-uring = "0.7.15"
 
 # Benchmarking competitors (dev-only)
 criterion = { version = "0.8.2", features = ["html_reports"] }
 crossbeam-channel = "0.5.17"
 crossbeam-deque = "0.8.8"
-interprocess = "2.4.4"
-ipc-channel = "0.23.0"
+interprocess = "2.4.7"
+ipc-channel = "0.23.1"
 iceoryx2 = "0.10.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 
 # QUIC bridge: subetha-cxc's optional `quic-bridge` feature (and `tls`,
 # `tcp-bridge`, `tcp-tls-bridge` for rustls and tokio). Crypto provider is
@@ -59,8 +60,8 @@ serde_json = "1.0.151"
 # AES-GCM kernels are where re-measuring aws-lc-rs makes sense.
 quinn = { version = "0.11.12", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-ring", "bloom"] }
 rcgen = "0.14.10"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "time"] }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26.5", default-features = false, features = ["ring"] }
 
 # Symbols are for debugging on the machine that built the thing, not for

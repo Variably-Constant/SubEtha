@@ -1,8 +1,9 @@
 //! `SharedNaNValue` - 64-bit NaN-boxed heterogeneous value cell.
 //!
 //! Packs `f64 | i32 | u32 | bool | nil | OffsetPtr<T>` into a single
-//! `u64`, distinguishing types via the IEEE 754 NaN bit patterns the
-//! FPU never produces during normal computation.
+//! `u64`, distinguishing types via IEEE 754 NaN bit patterns: every
+//! boxed value is a negative quiet NaN with its tag and payload in the
+//! mantissa.
 //!
 //! # Encoding
 //!
@@ -12,13 +13,13 @@
 //! ```
 //!
 //! The boxed prefix is `0xFFF8_0000_0000_0000` (sign=1 + all-ones
-//! exponent + qNaN bit). Real float NaNs from computation usually
-//! have sign=0, so we don't collide with them. To be safe, every
-//! `from_f64(NaN)` canonicalizes the bit pattern to
-//! `0x7FF8_0000_0000_0000` (positive canonical qNaN) so the stored
+//! exponent + qNaN bit). It is also the NaN an x86 invalid operation
+//! produces, `0.0 / 0.0` among them, and those bits read as nil. So
+//! every `from_f64(NaN)` canonicalizes the bit pattern to
+//! `0x7FF8_0000_0000_0000` (positive canonical qNaN), and the stored
 //! bits never look boxed when they aren't.
 //!
-//! # Type tags (3 bits, 8 slots; 6 used, 2 reserved)
+//! # Type tags (3 bits, 8 slots; 5 used here, 1 by `SharedNaNTaggedValue`, 2 free)
 //!
 //! | tag | meaning   | payload encoding              |
 //! |-----|-----------|-------------------------------|
@@ -36,8 +37,9 @@
 //! When tag = 4 (OffsetPtr), the payload is a 32-bit index, not a
 //! virtual address. Same `u64` bit pattern resolves to the same
 //! pointer in every process that maps the underlying SharedRegion.
-//! That's what makes this primitive cross-process safe where V8 /
-//! SpiderMonkey NaN boxing is single-process only.
+//! That's what makes this primitive cross-process safe where NaN
+//! boxing in an interpreter such as SpiderMonkey holds addresses, which
+//! mean nothing in another process.
 //!
 //! # Use cases
 //!
@@ -137,7 +139,9 @@ impl SharedNaNValue {
     }
 
     /// Construct from raw bits. Useful for serialization /
-    /// cross-process passing.
+    /// cross-process passing. The bits are not checked: a NaN from
+    /// arithmetic can read as boxed (`0.0 / 0.0` on x86 reads as nil), so
+    /// a float goes through [`from_f64`](Self::from_f64).
     #[inline]
     pub const fn from_raw(raw: u64) -> Self { Self { raw } }
 
@@ -264,8 +268,22 @@ mod tests {
         }
     }
 
+    /// An x86 invalid operation yields the boxed prefix's own bits.
     #[test]
-    fn f64_nan_canonicalised() {
+    fn a_nan_from_arithmetic_stays_a_float() {
+        let zero = std::hint::black_box(0.0_f64);
+        let n = SharedNaNValue::from_f64(zero / zero);
+        assert!(n.is_f64());
+        assert_eq!(n.raw(), CANONICAL_QNAN);
+    }
+
+    #[test]
+    fn the_bare_boxed_prefix_reads_as_nil() {
+        assert_eq!(SharedNaNValue::from_raw(BOXED_PREFIX), SharedNaNValue::NIL);
+    }
+
+    #[test]
+    fn f64_nan_canonicalized() {
         // A specific NaN input gets canonicalized; we lose the
         // specific bit pattern but the result is still .is_nan().
         let n = SharedNaNValue::from_f64(f64::NAN);

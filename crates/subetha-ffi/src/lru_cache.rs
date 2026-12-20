@@ -5,17 +5,21 @@
 //! padded or truncated, because a key silently changed names a different
 //! entry.
 //!
+//! Any number of processes put, touch, remove and evict at once, and none
+//! waits on another, live or dead. A put and a touch mark an entry
+//! referenced; eviction passes a marked entry once, clearing the mark, and
+//! evicts the first unmarked entry it reaches, so the entry evicted is close
+//! to the least recently used one rather than exactly it.
+//!
 //! Reads come in two forms and the difference is the point of the cache.
-//! `subetha_lru_get` leaves recency alone, so a caller inspecting entries
-//! does not reorder them; `subetha_lru_get_and_touch` promotes what it
-//! reads, which is what a cache in use wants. Choosing the wrong one does
-//! not corrupt anything, it just evicts the wrong entry later.
+//! `subetha_lru_get` leaves an entry's mark as it was, so a caller inspecting
+//! entries does not change what is evicted; `subetha_lru_get_and_touch` marks
+//! what it reads, which is what a cache in use wants. Choosing the wrong one
+//! does not corrupt anything, it just evicts the wrong entry later.
 
 use std::ffi::c_char;
 
 use subetha_cxc::raw_lru_cache::{RawLruCache, RawLruError};
-use subetha_cxc::shared_hash_map::MapError;
-use subetha_cxc::shared_linked_list::LinkedListError;
 
 use crate::error::{
     fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_MAP_FULL, SUBETHA_E_RING_IO,
@@ -61,28 +65,12 @@ fn code_for(e: RawLruError) -> i32 {
         RawLruError::ZeroCapacity => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "a cache of zero entries holds nothing")
         }
-        RawLruError::Map(MapError::Full) => {
-            fail(SUBETHA_E_MAP_FULL, "the cache's index is full")
+        RawLruError::Full => {
+            fail(SUBETHA_E_MAP_FULL, "every frame of the cache is being filled by a live writer")
         }
-        RawLruError::Map(MapError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the cache on disk was built with different key or value sizes",
-        ),
-        RawLruError::Map(MapError::IoError(k)) => {
-            fail(SUBETHA_E_RING_IO, format!("the cache's index could not be reached: {k:?}"))
-        }
-        RawLruError::Map(other) => {
-            fail(SUBETHA_E_RING_IO, format!("the cache's index refused: {other:?}"))
-        }
-        RawLruError::List(LinkedListError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the cache on disk was built with different key or value sizes",
-        ),
-        RawLruError::List(LinkedListError::IoError(k)) => {
-            fail(SUBETHA_E_RING_IO, format!("the cache's order could not be reached: {k:?}"))
-        }
-        RawLruError::List(other) => {
-            fail(SUBETHA_E_RING_IO, format!("the cache's order refused: {other:?}"))
+        e @ RawLruError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        RawLruError::IoError(e) => {
+            fail(SUBETHA_E_RING_IO, format!("the cache could not be reached: {e}"))
         }
     }
 }
@@ -122,7 +110,7 @@ unsafe fn read_arguments(
 /// Create an LRU cache under `base_path`, holding `capacity` entries of
 /// `key_size` and `value_size` bytes.
 ///
-/// Two files are made beside that prefix: the index and the recency order.
+/// One file is made beside that prefix, holding the index and the entries.
 ///
 /// # Safety
 /// `base_path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -149,7 +137,7 @@ pub unsafe extern "C" fn subetha_lru_create(
     })
 }
 
-/// Attach to a cache another process created under `base_path`. The files
+/// Attach to a cache another process created under `base_path`. The file
 /// must exist and have been built with the same shape.
 ///
 /// # Safety
@@ -177,8 +165,8 @@ pub unsafe extern "C" fn subetha_lru_open(
     })
 }
 
-/// Store `value` under `key` at the most recent end, evicting the least
-/// recent entry first where the cache is full.
+/// Store `value` under `key`, marked referenced, evicting first where the
+/// cache is full and the key is new.
 ///
 /// `replaced` is set to true where the key was already present and its
 /// value overwritten. It may be null when the caller does not care.
@@ -217,7 +205,7 @@ pub unsafe extern "C" fn subetha_lru_put(
     })
 }
 
-/// Read the value for `key` into `value_out` without changing its recency.
+/// Read the value for `key` into `value_out`, leaving its mark as it was.
 ///
 /// `found` is set to whether the cache held it. When it did not, nothing
 /// is written to `value_out`.
@@ -237,8 +225,8 @@ pub unsafe extern "C" fn subetha_lru_get(
     unsafe { lru_read(handle, key, key_len, value_out, value_len, found, false) }
 }
 
-/// Read the value for `key` into `value_out` and move it to the most
-/// recent end.
+/// Read the value for `key` into `value_out` and mark it referenced, so
+/// eviction passes it once.
 ///
 /// # Safety
 /// As [`subetha_lru_get`].
@@ -301,7 +289,7 @@ unsafe fn lru_read(
     })
 }
 
-/// Whether the cache holds `key`, without changing its recency.
+/// Whether the cache holds `key`, leaving its mark as it was.
 ///
 /// # Safety
 /// `key` points to at least `key_len` bytes; `present` is a valid pointer.
@@ -331,18 +319,19 @@ pub unsafe extern "C" fn subetha_lru_contains(
     })
 }
 
-/// Move `key` to the most recent end without reading its value.
+/// Mark `key` referenced, so eviction passes it once, without reading its
+/// value.
 ///
-/// `promoted` is set to whether the cache held it, and may be null.
+/// `touched` is set to whether the cache held it, and may be null.
 ///
 /// # Safety
-/// `key` points to at least `key_len` bytes; `promoted` is null or valid.
+/// `key` points to at least `key_len` bytes; `touched` is null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_lru_touch(
     handle: subetha_handle,
     key: *const u8,
     key_len: u64,
-    promoted: *mut bool,
+    touched: *mut bool,
 ) -> i32 {
     with_lru(handle, |c| {
         let key = match unsafe { bytes(key, key_len as usize) } {
@@ -351,9 +340,9 @@ pub unsafe extern "C" fn subetha_lru_touch(
         };
         match c.cache.touch(key) {
             Ok(hit) => {
-                if !promoted.is_null() {
+                if !touched.is_null() {
                     // Checked non-null; the caller guarantees it is writable.
-                    unsafe { *promoted = hit };
+                    unsafe { *touched = hit };
                 }
                 SUBETHA_OK
             }
@@ -408,7 +397,8 @@ pub unsafe extern "C" fn subetha_lru_remove(
     })
 }
 
-/// Drop the least recently used entry, writing its key and value out.
+/// Evict the entry eviction reaches first unmarked, writing its key and
+/// value out.
 ///
 /// `evicted` is set to whether there was anything to evict.
 ///
@@ -484,7 +474,7 @@ pub unsafe extern "C" fn subetha_lru_read_stats(
     })
 }
 
-/// Push both of the cache's files to disk and wait for them.
+/// Push the cache's file to disk and wait for it.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_lru_flush(handle: subetha_handle) -> i32 {
     with_lru(handle, |c| match c.cache.flush() {

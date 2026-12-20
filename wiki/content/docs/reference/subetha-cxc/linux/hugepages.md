@@ -39,14 +39,14 @@ unrelated processes map by path.
 
 | Call | Behavior |
 |---|---|
-| `SharedHugepageRegion::create(path, pages, size)` | Obtain the region: initialize the file only when the path does not yet exist, otherwise attach with its contents in place. Racing creators elect one initializer; the rest wait on the exact byte size, which is the ready signal because a hugetlbfs region carries no header. A different page count is refused. |
+| `SharedHugepageRegion::create(path, pages, size)` | Obtain the region: initialize the file only when the path does not yet exist, otherwise attach with its contents in place. Racing creators each size a file under a staging name in the same mount and one link publishes it, so the path only ever shows its final length; the rest attach to the published file and none waits. A hugetlbfs region carries no header, so its exact byte size is the page-count record, and a different page count is refused. |
 | `SharedHugepageRegion::reset(path, pages, size)` | Truncate and reinitialize, for a caller that owns the path. |
 | `SharedHugepageRegion::open(path, pages, size)` | Map an existing region. The exact byte size is checked, same as attach. |
 | `region.as_mut_slice()` / `as_slice()` / `len()` | As above. |
 
-The elected creator owns the path and unlinks it on drop; an attacher
-or an `open` does not, so a peer's drop never removes the region out
-from under the creator.
+The caller that publishes the file owns the path and unlinks it on
+drop; an attacher or an `open` does not, so a peer's drop never
+removes the region out from under the owner.
 
 ## Falling back gracefully
 

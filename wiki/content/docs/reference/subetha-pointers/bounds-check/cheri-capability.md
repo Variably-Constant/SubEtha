@@ -171,9 +171,10 @@ The `perms` field is a bitmask, so a cap can carry combinations
 - Sealing is independent of the permission bits: a sealed cap with
   Read+Write perms is still unreadable.
 
-The architectural use case for sealing: temporarily disable a
-capability without revoking it. The unsealed form can be reissued
-later by code holding the sealed version.
+A seal disables one value of a capability until `unsealed()`. It
+lives in that value, so a copy made earlier stays unsealed, and
+`unsealed()` takes no authority, so a seal guards against a mistake
+rather than an adversary.
 
 ---
 
@@ -275,25 +276,26 @@ returns `Result<_, CapabilityError>`. The five error variants are
 
 ## Worked examples
 
-### Sealing as temporary revocation
+### Parking a capability sealed
 
-A cap given to a child component can be sealed when the parent
-wants to suspend access temporarily, without revoking the cap:
+A holder can park a capability sealed, in a table say, and unseal it
+when access is allowed again:
 
 ```rust
 let (cap, _slice) = ReadableCapability::from_slice(
     storage.as_slice(), Perm::Read as u32,
 );
-// Pass `cap` to a child component.
 
-// Later, parent wants to suspend access:
-let sealed = cap.sealed();
-// Child's reads now fail with CapabilityError::Sealed.
+let parked = cap.sealed();
+assert!(parked.read().is_err());  // CapabilityError::Sealed
 
-// Parent unseals when access is allowed again:
-let active = sealed.unsealed();
-// Child can use `active` to read again.
+let active = parked.unsealed();
+assert_eq!(active.read().unwrap(), storage[0]);
 ```
+
+This suspends the value that was sealed and nothing else: a
+`ReadableCapability` is `Copy` when `T` is, so one already handed to
+another component keeps reading, and nothing here revokes it.
 
 ### Narrowing a region
 
@@ -310,8 +312,8 @@ let mut child_cap = root.narrow(
     Perm::Read as u32 | Perm::Write as u32,
 ).unwrap();
 child_cap.write(7).unwrap();
-// child_cap reads and writes only its 16-byte sub-region, and `root`
-// is unusable until child_cap is dropped.
+// child_cap reads and writes the u64 at the start of its 16-byte
+// sub-region, and `root` is unusable until child_cap is dropped.
 ```
 
 ### Taking the Box back
@@ -368,27 +370,21 @@ isolates to ~40%, not the ~140% the read-only floor would show.
 
 ### Owned construct + drop (1 000 cycles)
 
-This group is **dominated by allocator free-list reuse**: each
-sub-bench allocates and frees 1 000 boxes of the same size in a
-tight loop, so the system allocator's thread cache serves every
-request from a hot free list. The per-cycle times are therefore
-sub-nanosecond and noisy (the `baseline_box_new_drop` 95% interval
-spans ~265-289 ns for the whole 1 000-cycle loop). Read these as
-"the owned wrapper is in the same band as a plain Box", not as
-stable point estimates.
+Each arm passes its allocation through `black_box`, so the allocate
+and the free stay in the timed loop. Three rounds on the same host,
+while other work kept 8 to 23 of its 24 hardware threads busy; each
+row gives the middle round and the range of the three.
 
-| Contender | Time (1 000 cycles) | Notes |
-|---|---|---|
-| `baseline_box_new_drop` | **277 ns** (noisy, ~265-289) | `let b = Box::new(i); black_box(*b);` |
-| `owned_readable_construct_then_drop` | **255 ns** | Box + capability + read + drop. |
-| `owned_writable_construct_write_drop` | **251 ns** | Box + capability + write + read + drop. |
+| Contender | Time (1 000 cycles) | Range | Notes |
+|---|---:|---:|---|
+| `baseline_box_new_drop` | **32.8 us** | 32.2-34.5 us | `let b = black_box(Box::new(i)); black_box(*b);` |
+| `owned_readable_construct_then_drop` | **32.4 us** | 31.8-34.2 us | Box + capability + read + drop. |
+| `owned_writable_construct_write_drop` | **33.5 us** | 32.1-33.5 us | Box + capability + write + read + drop. |
 
-**Reading the results:** both owned wrappers measured at or below
-the noisy `baseline_box_new_drop`; because the allocator cache
-dominates, the relative order of the three sub-benches shifts run to
-run. The conclusion is "the owned wrapper adds no allocation beyond
-the Box it holds", not a fixed multiplier. For cold-allocation cost,
-benchmark with a non-caching allocator or randomized sizes.
+**Reading the results:** about 33 ns a cycle for all three, and their
+intervals overlapped in every round. The allocate and the free take
+nearly all of a cycle; the capability's checks do not show above them,
+and the owned wrapper adds no allocation beyond the `Box` it holds.
 
 ---
 
@@ -399,7 +395,7 @@ benchmark with a non-caching allocator or randomized sizes.
 | **Read-only sub-view of an allocation** | `ReadableCapability::from_slice` | No write method means no accidental writes; the cap holds the borrow. |
 | **Single-writer mutable region** | `WritableCapability::from_slice_mut` | The cap holds the unique borrow; one writer at a time at compile time. |
 | **Heap value with owned lifetime** | `OwnedReadable/WritableCapability::new` | The Box is freed with the owner; lent caps cannot outlive it. |
-| **Suspend-resume access** | `cap.sealed()` / `cap.unsealed()` | Temporary revocation without losing the cap. |
+| **Park a capability** | `cap.sealed()` / `cap.unsealed()` | The sealed value refuses every access until unsealed; copies made earlier are unaffected. |
 | **Hand a sub-region to a callee** | `cap.narrow(...)` | Returns a capability over a smaller range; downgrades perms. |
 | **Promote a writable to read-only** | `cap.as_readable()` or `cap.narrow_readable(...)` | Type-level guarantee that the callee cannot write. |
 | **Take the value back out** | `owned.into_box()` | Returns the Box; the value re-enters standard ownership. |
@@ -420,6 +416,9 @@ All confirmed against the source or the bench:
   use a different primitive.
 - **No Execute path.** `CapabilityPermission::Execute = 4` is
   declared but no `execute()` method exists.
+- **A capability reads and writes one `T`, at its address.** `read`
+  and `write` take no offset, so reaching another element of a region
+  takes a `narrow`.
 - **24-byte size is fixed.** Verified by
   `readable_layout_is_24_bytes` and `writable_layout_is_24_bytes`.
   Three times a bare pointer; significant in slot tables with
@@ -434,7 +433,7 @@ All confirmed against the source or the bench:
   are part of the doctests: a capability kept past its slice, one
   kept past its owner, and two writable capabilities alive over one
   region each fail to compile.
-- **Readable cap is 3x slower than direct slice access** in the
+- **Readable cap is ~1.75x slower than direct slice access** in the
   bench. The checks earn that in workloads where the borrow checker
   can't see the access pattern (e.g. capability tables,
   cross-component handoffs).

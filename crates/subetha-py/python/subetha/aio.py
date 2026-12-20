@@ -14,14 +14,6 @@ which sleeps rather than spins and releases the interpreter while it
 sleeps, and run it on a worker thread. What comes back is bytes, which
 belong to nobody.
 
-**A hold cannot be handed back.** A lock hold and a semaphore permit
-belong to the thread that took them, and the binding refuses a release
-from anywhere else rather than quietly releasing somebody else's. So
-there is no `acquire` here that answers a permit. `with_write_lock`,
-`with_read_lock` and `with_permit` take the hold and run the caller's
-work on the same worker thread instead, which is sound and is what the
-hold is for.
-
 **A link has no wait to borrow.** `SensReceiver` cannot leave the thread
 that made it, and it answers with whatever it could rebuild each time it
 is asked rather than waiting. `poll` therefore asks on this thread and
@@ -58,9 +50,6 @@ __all__ = [
     "recv",
     "send",
     "wait",
-    "with_permit",
-    "with_read_lock",
-    "with_write_lock",
     "poll",
 ]
 
@@ -122,78 +111,6 @@ async def send(channel, item, timeout=None):
         return True if channel.send_for(item, timeout=seconds) else None
 
     return bool(await _until(attempt, timeout))
-
-
-async def _holding(take, work, timeout):
-    """Take a hold and run `work` under it, all on one worker thread.
-
-    The hold never crosses a thread, which is the whole point: the
-    binding refuses a release from a thread other than the one that
-    took it, so a hold handed back to a coroutine could not be given
-    back at all.
-    """
-    loop = asyncio.get_running_loop()
-    deadline = None if timeout is None else loop.time() + timeout
-
-    def attempt(seconds):
-        held = take(seconds)
-        if held is None:
-            return None
-        try:
-            # Both the work and the release happen here, on the thread
-            # that took the hold. The tuple is so a work result of None
-            # is still an answer rather than "ask again".
-            return (work(),)
-        finally:
-            held.release()
-            # Drop the name as well as the hold. Work that raises puts
-            # this frame in the exception's traceback, which would carry
-            # the hold back to the event loop's thread and have it
-            # collected there, and a hold may not be collected anywhere
-            # but the thread that took it.
-            del held
-
-    while True:
-        if deadline is None:
-            slice_seconds = _SLICE_SECONDS
-        else:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return None
-            slice_seconds = min(_SLICE_SECONDS, remaining)
-        got = await asyncio.to_thread(attempt, slice_seconds)
-        if got is not None:
-            return got
-
-
-async def with_permit(semaphore, work, timeout=None):
-    """Run `work()` holding a permit, and answer what it returned.
-
-    The permit is taken and given back on one worker thread, so `work`
-    runs there too and must not touch the event loop. Answers None when
-    `timeout` seconds pass without a permit, which is why `work` should
-    answer something other than None when it needs telling apart.
-    """
-    got = await _holding(
-        lambda seconds: semaphore.acquire_for(timeout=seconds), work, timeout
-    )
-    return None if got is None else got[0]
-
-
-async def with_read_lock(lock, work, timeout=None):
-    """Run `work()` holding the read side of an `RWLock`."""
-    got = await _holding(
-        lambda seconds: lock.read_for(timeout=seconds), work, timeout
-    )
-    return None if got is None else got[0]
-
-
-async def with_write_lock(lock, work, timeout=None):
-    """Run `work()` holding the write side of an `RWLock`."""
-    got = await _holding(
-        lambda seconds: lock.write_for(timeout=seconds), work, timeout
-    )
-    return None if got is None else got[0]
 
 
 async def wait(notifier, timeout=None):

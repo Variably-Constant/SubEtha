@@ -36,11 +36,62 @@ def reach(obj, name):
 
 
 def test_the_sized_families_report_their_element_size(scratch):
-    assert reach(subetha.Vec(scratch("vec"), capacity=4, element_size=8), "element_size") == 8
+    assert reach(subetha.Vec(scratch("vec"), capacity=4, writers=1, element_size=8), "element_size") == 8
     assert reach(subetha.Stack(scratch("stack"), capacity=4, element_size=8), "element_size") == 8
     assert reach(subetha.Deque(scratch("deque"), capacity=4, element_size=8), "element_size") == 8
     assert reach(subetha.Slab(scratch("slab"), capacity=4, element_size=8), "element_size") == 8
     assert reach(subetha.LinkedList(scratch("list"), capacity=4, element_size=8), "element_size") == 8
+
+
+def test_a_vec_and_a_slab_report_the_layout_they_were_made_with(scratch):
+    vec_path = scratch("vec-layout")
+    vec = subetha.Vec(vec_path, capacity=4, writers=3, element_size=8, alignment=16, tag=0x5645_4354)
+    assert (vec.writers, vec.element_size, vec.alignment, vec.tag) == (3, 8, 16, 0x5645_4354)
+    again = subetha.Vec.open(vec_path, vec.capacity, vec.writers, vec.element_size, vec.alignment, vec.tag)
+    assert (again.writers, again.alignment, again.tag) == (3, 16, 0x5645_4354)
+
+    slab_path = scratch("slab-layout")
+    slab = subetha.Slab(slab_path, capacity=4, element_size=8, alignment=16, tag=0x534C_4142)
+    assert (slab.element_size, slab.alignment, slab.tag) == (8, 16, 0x534C_4142)
+    reader = subetha.Slab.open_read_only(
+        slab_path, slab.capacity, slab.element_size, slab.alignment, slab.tag
+    )
+    assert (reader.alignment, reader.tag) == (16, 0x534C_4142)
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.Slab.open_read_only(slab_path, slab.capacity, slab.element_size, slab.alignment, 0)
+
+    plain = subetha.Slab(scratch("slab-plain"), capacity=4, element_size=8)
+    assert (plain.alignment, plain.tag) == (1, 0)
+
+
+def test_the_other_layout_families_report_the_layout_they_were_made_with(scratch):
+    region_path = scratch("region-layout")
+    region = subetha.Region(region_path, capacity=4, slot_size=8, alignment=16, tag=0x5245_4731)
+    assert (region.slot_size, region.alignment, region.tag) == (8, 16, 0x5245_4731)
+    again = subetha.Region(region_path, region.capacity, region.slot_size, region.alignment, region.tag)
+    assert (again.alignment, again.tag) == (16, 0x5245_4731)
+
+    stack_path = scratch("stack-layout")
+    stack = subetha.Stack(stack_path, capacity=4, element_size=8, alignment=16, tag=0x5354_4B31)
+    assert (stack.alignment, stack.tag) == (16, 0x5354_4B31)
+    opened = subetha.Stack.open(stack_path, stack.capacity, stack.element_size, stack.alignment, stack.tag)
+    assert (opened.alignment, opened.tag) == (16, 0x5354_4B31)
+
+    deque_path = scratch("deque-layout")
+    deque = subetha.Deque(deque_path, capacity=4, element_size=8, alignment=16, tag=0x4451_5531)
+    assert (deque.alignment, deque.tag) == (16, 0x4451_5531)
+    thief = subetha.Deque.open_as_thief(deque_path, deque.element_size, deque.alignment, deque.tag)
+    assert (thief.alignment, thief.tag) == (16, 0x4451_5531)
+
+    list_path = scratch("list-layout")
+    linked = subetha.LinkedList(list_path, capacity=4, element_size=8, alignment=16, tag=0x4C53_5431)
+    assert (linked.alignment, linked.tag) == (16, 0x4C53_5431)
+    reopened = subetha.LinkedList.open(
+        list_path, linked.capacity, linked.element_size, linked.alignment, linked.tag
+    )
+    assert (reopened.alignment, reopened.tag) == (16, 0x4C53_5431)
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.LinkedList.open(list_path, linked.capacity, linked.element_size, linked.alignment, 0)
 
 
 def test_the_keyed_families_report_their_key_size(scratch):
@@ -79,7 +130,6 @@ def test_the_queues_report_the_largest_item_they_take(scratch):
 
 
 def test_the_valued_families_report_the_largest_value_they_take(scratch):
-    assert reach(subetha.OwnerLease(scratch("lease"), value=b"v"), "max_value_bytes") > 0
     assert reach(subetha.Reservoir(scratch("res"), capacity=4), "max_value_bytes") > 0
     assert reach(subetha.HandleTable(scratch("handles"), capacity=4), "max_value_bytes") > 0
     assert reach(subetha.VersionChain(scratch("chain"), capacity=4), "max_value_bytes") > 0
@@ -101,6 +151,33 @@ def test_the_sketches_report_their_shape(scratch):
     hll = subetha.HyperLogLog(scratch("hll"))
     assert reach(hll, "precision") > 0
     assert reach(hll, "n_registers") == 1 << reach(hll, "precision")
+
+
+def test_a_writeback_request_returns_and_leaves_the_data_in_place(scratch):
+    graph = subetha.Graph(scratch("graph-wb"), max_nodes=4, max_edges=4)
+    node = graph.add_node(7)
+    graph.flush_async()
+    assert graph.node_value(node) == 7
+
+    handles = subetha.HandleTable(scratch("handles-wb"), capacity=4)
+    handle = handles.insert(b"kept")
+    handles.flush_async()
+    assert handles.get(handle) == b"kept"
+
+    sample = subetha.Reservoir(scratch("reservoir-wb"), capacity=4)
+    sample.record(b"seen")
+    sample.flush_async()
+    assert sample.snapshot() == [b"seen"]
+
+    tile = subetha.TimePointTile(scratch("tile-wb"))
+    lane = tile.insert(3, b"point")
+    tile.flush_async()
+    assert tile.at(lane) == (3, b"point")
+
+    chain = subetha.VersionChain(scratch("chain-wb"), capacity=4)
+    chain.push(1, b"first")
+    chain.flush_async()
+    assert chain.current == (1, b"first")
 
 
 # --- read-only attachment -------------------------------------------------
@@ -128,7 +205,7 @@ def test_a_slab_opened_read_only_reads_what_the_writer_set(scratch):
 
 
 def test_a_vec_reports_whether_it_may_be_written(scratch):
-    assert reach(subetha.Vec(scratch("vec-w"), capacity=4, element_size=2), "writable") is True
+    assert reach(subetha.Vec(scratch("vec-w"), capacity=4, writers=1, element_size=2), "writable") is True
 
 
 # --- membership, spelled out ----------------------------------------------
@@ -208,13 +285,6 @@ def test_an_adaptive_queue_sends_with_a_deadline(scratch):
     assert queue.send_for(b"item", 1.0) is True
 
 
-def test_a_read_hold_is_taken_when_the_lock_is_free(scratch):
-    lock = subetha.RWLock(scratch("rw"))
-    hold = lock.try_read()
-    assert hold is not None, "an uncontended lock gives the read hold"
-    hold.release()
-
-
 # --- the coordination families --------------------------------------------
 
 
@@ -229,11 +299,6 @@ def test_a_lazy_value_reports_whether_it_is_ready(scratch):
     lazy.claim()
     lazy.publish(b"abcd")
     assert reach(lazy, "ready") is True
-
-
-def test_a_semaphore_reports_its_waiters(scratch):
-    sem = subetha.Semaphore(scratch("sem"), initial=1)
-    assert reach(sem, "waiters") == 0
 
 
 def test_the_epoch_table_reports_and_frees_a_dead_ticket(scratch):

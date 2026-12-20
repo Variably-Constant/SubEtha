@@ -56,7 +56,7 @@ impl std::task::Wake for Task {
 }
 
 /// A worker's parking spot: its thread, recorded when the worker starts,
-/// and whether it has announced a park no push has yet answered.
+/// and whether it has announced a park no push has yet acted on.
 #[derive(Default)]
 struct Spot {
     thread: OnceLock<Thread>,
@@ -84,7 +84,7 @@ impl ReadyQueue {
         }
     }
 
-    /// Unparks one worker whose announced park no push has answered yet.
+    /// Unparks one worker whose announced park no push has acted on yet.
     fn unpark_one(&self) {
         for spot in self.spots.iter() {
             if spot.parked.load(Ordering::Relaxed) && spot.parked.swap(false, Ordering::Acquire) {
@@ -109,7 +109,7 @@ impl ReadyQueue {
             }
             // The count rises before the spot is marked, and whoever clears
             // the mark reads it with Acquire before lowering the count, so
-            // each decrement follows the increment it answers and the count
+            // each decrement follows the increment it pairs with and the count
             // never wraps below zero.
             self.parked.fetch_add(1, Ordering::Relaxed);
             spot.parked.store(true, Ordering::Release);
@@ -117,7 +117,7 @@ impl ReadyQueue {
             if self.queue.is_empty() && !self.shutdown.load(Ordering::Relaxed) {
                 std::thread::park();
             }
-            // Withdraw the announcement, unless a push has answered it.
+            // Withdraw the announcement, unless a push has acted on it.
             if spot.parked.swap(false, Ordering::Acquire) {
                 self.parked.fetch_sub(1, Ordering::Relaxed);
             }

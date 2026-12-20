@@ -30,11 +30,9 @@ PowerShell, made by `New-SubEthaHashMap`.
 | LIFO stack | `SharedTreiberStack` | `Stack` |
 | shared mutable cell | `SharedCell` | `Cell` |
 | one-shot init | `SharedOnceCell` | `LazyValue` |
-| atomic word | `SharedAtomicU32`, `SharedAtomicU64`, `SharedAtomicBool` | `Atomic`, 64 bits |
+| atomic word | `SharedAtomicU32`, `SharedAtomicU64`, `SharedAtomicBool` | `AtomicU32`, `Atomic`, `AtomicBool` |
 | key/value lookup | `SharedHashMap` | `HashMap` |
 | LRU cache (bounded, eviction) | `SharedLRUCache` | `LruCache` |
-| mutual exclusion (reader/writer) | `SharedRWLock` | `RWLock` |
-| counting semaphore | `SharedSemaphore` | `Semaphore` |
 | rate limit (token bucket) | `SharedRateLimiter` | `RateLimiter` |
 | logical clock (Lamport / hybrid) | `SharedFenceClock` | `FenceClock` |
 
@@ -88,7 +86,6 @@ across the participants.
 | Role pair | Primitive | Python / PowerShell |
 |---|---|---|
 | liveness signal across processes | `HeartbeatTable`, `SharedLeaderElection` | `Heartbeat`, `LeaderElection` |
-| owner of a resource + lease holders | `OwnerLease` | `OwnerLease` |
 | epoch barrier (all participants synchronize) | `EpochBarrier` | `EpochBarrier` |
 | failover (work reassignment on dead peer) | `FailoverWatchdog` | not bound |
 | priority fan-out | `PriorityFanout` | not bound |

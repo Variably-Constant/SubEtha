@@ -31,20 +31,14 @@ subetha-sidecar = { workspace = true }
 subetha-pointers = { workspace = true }
 
 # The stable ABI is a feature here rather than fixed, because a
-# free-threaded interpreter has none to build against: that ABI arrives
-# in 3.15. A wheel for such an interpreter is built with the `abi3`
-# feature off and serves that one version.
-pyo3 = { version = "0.29.2", default-features = false, features = ["macros"] }
+# free-threaded interpreter has a stable ABI of its own, abi3t, from 3.15
+# on, and none before: a wheel for a free-threaded 3.14 is built with
+# neither ABI feature and serves that one version.
+pyo3 = { version = "0.30.1", default-features = false, features = ["macros"] }
 
 # Only the network bridges need a runtime, and only their features pull
 # it in. A wheel built without them links no async machinery at all.
 tokio = { workspace = true, optional = true }
-
-[build-dependencies]
-# Sets this crate's own cfg flags from the interpreter PyO3 found, which
-# is how the module can tell a caller whether it was built for one with
-# no lock.
-pyo3-build-config = "0.29.2"
 
 [features]
 # Linking against the interpreter is correct when building a wheel and
@@ -52,10 +46,14 @@ pyo3-build-config = "0.29.2"
 # interpreter symbols. maturin turns it on; `cargo test` leaves it off.
 default = ["abi3"]
 extension-module = ["pyo3/extension-module"]
-# One wheel for every interpreter from 3.11 up. Leave it out to build
-# for a free-threaded interpreter, which has no stable ABI to target
-# until 3.15; that wheel serves the one version it was built against.
+# One wheel for every interpreter with the lock from 3.11 up. Leave it
+# out to build for a free-threaded interpreter.
 abi3 = ["pyo3/abi3-py311"]
+# One wheel for every free-threaded interpreter from 3.15 up, built with
+# `abi3` off. A free-threaded interpreter before 3.15 has no stable ABI,
+# so its wheel is built with neither feature and serves the one version
+# it was built against.
+abi3t = ["pyo3/abi3t-py315"]
 # The bridge that carries a ring's items over a TCP connection. Off by
 # default: it pulls tokio, and a process sharing memory with another on
 # the same host needs none of it.

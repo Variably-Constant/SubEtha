@@ -8,9 +8,11 @@
 //! cross-proc:  target: OffsetPtr<T>    (4 bytes, byte-stable)
 //! ```
 //!
-//! Everything else stays identical: 16-byte slot, u32 prefix at the
-//! same offset, SIMD-friendly array layout for prefix-shortcircuit
-//! scans, prefix derived from content (first 4 bytes or hash).
+//! The rest carries over: a 16-byte slot, a u32 prefix at a fixed
+//! offset (4 here, 8 in-process, the target being shorter), a fixed
+//! stride across an array for prefix-shortcircuit scans, and a prefix
+//! derived from content (the first 4 bytes of the `Marshal` encoding,
+//! or a hash).
 //!
 //! # Why a separate primitive
 //!
@@ -37,13 +39,15 @@
 //!                         the OffsetPtr through the region
 //! ```
 //!
-//! The architectural win is identical to the in-process Umbra: 95 %
-//! of prefix mismatches reject without paying the cache miss to
-//! load the underlying T from the region MMF.
+//! The win is the in-process Umbra's: a prefix mismatch rejects
+//! without paying the cache miss to load the underlying T from the
+//! region MMF.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
+
+use subetha_core::{Marshal, MarshalError};
 
 use crate::shared_region::{OffsetPtr, RegionError, SharedRegion};
 
@@ -66,15 +70,17 @@ use crate::shared_region::{OffsetPtr, RegionError, SharedRegion};
 /// can use to attach typed metadata to the pointer. Access via the
 /// [`UmbraExtension`] trait + `set_ext` / `ext` methods:
 ///
-/// - **Guard 1 (compile-time size)**: `set_ext<E>` and `ext<E>`
-///   both monomorphize a const-assertion that
-///   `size_of::<E>() <= 7`. Larger types fail to compile.
+/// - **Guard 1 (compile-time)**: `set_ext<E>` and `ext<E>` both
+///   monomorphize a const-assertion that `E::PAYLOAD_BYTES <= 7` and
+///   `E::TAG != 0`. Anything else fails to compile.
 /// - **Guard 2 (runtime tag)**: each `UmbraExtension` declares a
-///   unique `TAG: u8` constant. `ext<E>()` returns `None` if the
+///   unique `TAG: u8` constant. `ext<E>()` returns `Ok(None)` if the
 ///   pointer's tag does not match `E::TAG`, preventing two
 ///   consumers from interpreting the same bytes differently.
-/// - **Guard 3 (type bound)**: `E: Copy + 'static` ensures no
-///   Drop side effects and no lifetimes to manage.
+/// - **Guard 3 (type bound)**: `E: Marshal + Copy + 'static`. The
+///   payload holds `E`'s encoding, so no padding byte is read and no
+///   alignment applies, and `E` has no Drop side effects and no
+///   lifetimes to manage.
 #[repr(C, align(16))]
 #[derive(Debug)]
 pub struct SharedUmbraPointer<T: Copy + 'static> {
@@ -82,8 +88,10 @@ pub struct SharedUmbraPointer<T: Copy + 'static> {
     /// region itself is held by the caller; this pointer is just
     /// the cross-process-stable address.
     pub target: OffsetPtr<T>,
-    /// 4-byte content prefix derived from the target's bytes (or a
-    /// 4-byte hash). Constant for the lifetime of the pointer.
+    /// 4-byte prefix: the first 4 bytes of the target's `Marshal`
+    /// encoding, a 4-byte hash of it, or a key the caller supplied.
+    /// Set at construction; nothing recomputes it when the value
+    /// changes.
     pub prefix: u32,
     /// User extension tag. 0 means "no extension set"; non-zero
     /// values are caller-defined per `UmbraExtension::TAG`.
@@ -97,30 +105,46 @@ pub struct SharedUmbraPointer<T: Copy + 'static> {
 /// Marker trait for user-defined extension types stored in
 /// SharedUmbraPointer's reserved bytes. Each implementor declares
 /// a unique `TAG` so different consumers don't misinterpret each
-/// other's payloads.
+/// other's payloads, and the payload holds its `Marshal` encoding.
+///
+/// A type with no `Marshal` encoding does not qualify: its padding
+/// bytes hold no value to read.
+///
+/// ```compile_fail
+/// use subetha_cxc::shared_umbra_pointer::UmbraExtension;
+/// #[derive(Clone, Copy)]
+/// #[repr(C)]
+/// struct Padded { tag: u8, id: u16 }
+/// impl UmbraExtension for Padded { const TAG: u8 = 1; }
+/// ```
 ///
 /// # Implementor responsibility
 ///
 /// `TAG` is globally unique across all `UmbraExtension`
 /// implementations that may be present in the same shared memory.
-/// Two implementations sharing a `TAG` value will silently
-/// misinterpret each other's payloads. Reserve `TAG` values in your
-/// application by registering them in a central location (e.g. a
-/// doc comment listing claimed tags).
+/// Two implementations sharing a `TAG` value read each other's
+/// payloads as their own: a wrong value, or `Err` when the bytes do
+/// not decode. Reserve `TAG` values in your application by registering
+/// them in a central location (e.g. a doc comment listing claimed
+/// tags).
 ///
-/// `TAG` 0 is reserved for "no extension set".
-pub trait UmbraExtension: Copy + 'static {
+/// `TAG` 0 means "no extension set" and fails to compile.
+pub trait UmbraExtension: Marshal + Copy + 'static {
     const TAG: u8;
 }
 
-/// Compile-time size guard. Monomorphization of `CHECK` triggers a
-/// `const` assertion that the extension fits in 7 bytes.
-struct ExtSizeCheck<E>(PhantomData<E>);
-impl<E> ExtSizeCheck<E> {
-    const CHECK: () = assert!(
-        std::mem::size_of::<E>() <= 7,
-        "UmbraExtension type must fit in 7 bytes (1 byte reserved for tag)",
-    );
+/// Compile-time guard. Monomorphization of `CHECK` triggers a `const`
+/// assertion that the extension's encoding fits in 7 bytes and that
+/// its tag is not the one meaning "no extension set".
+struct ExtCheck<E>(PhantomData<E>);
+impl<E: UmbraExtension> ExtCheck<E> {
+    const CHECK: () = {
+        assert!(
+            E::PAYLOAD_BYTES <= 7,
+            "UmbraExtension encoding must fit in 7 bytes (1 byte reserved for tag)",
+        );
+        assert!(E::TAG != 0, "UmbraExtension::TAG 0 means no extension set");
+    };
 }
 
 impl<T: Copy + 'static> Clone for SharedUmbraPointer<T> {
@@ -138,8 +162,7 @@ impl<T: Copy + 'static> PartialEq for SharedUmbraPointer<T> {
 impl<T: Copy + 'static> Eq for SharedUmbraPointer<T> {}
 
 impl<T: Copy + 'static> Default for SharedUmbraPointer<T> {
-    /// NIL pointer with zero prefix. Zero-bytes representation,
-    /// safe to write into freshly-zeroed MMF storage.
+    /// [`NIL`](Self::NIL): no target, zero prefix, no extension.
     fn default() -> Self { Self::NIL }
 }
 
@@ -151,9 +174,9 @@ impl<T: Copy + 'static> SharedUmbraPointer<T> {
         &[subetha_core::Axis::ContentPrefix],
     );
 
-    /// NIL sentinel: target is `OffsetPtr::NIL` and prefix is 0;
-    /// extension tag is 0 (unset). Equivalent to a freshly-zeroed
-    /// 16-byte slot.
+    /// NIL sentinel: target is `OffsetPtr::NIL` (`u32::MAX`), prefix is
+    /// 0 and extension tag is 0 (unset). A zeroed 16-byte slot is not
+    /// NIL: its target is slot 0.
     pub const NIL: Self = Self {
         target: OffsetPtr::NIL,
         prefix: 0,
@@ -174,49 +197,30 @@ impl<T: Copy + 'static> SharedUmbraPointer<T> {
         }
     }
 
-    /// Write a typed extension. Sets the tag to `E::TAG` and copies
-    /// the value bytes into the payload. Caller guarantees
-    /// `E::TAG` is globally unique.
+    /// Write a typed extension. Sets the tag to `E::TAG` and encodes
+    /// the value into the payload, zero-filling what the encoding
+    /// leaves. Caller guarantees `E::TAG` is globally unique.
     pub fn set_ext<E: UmbraExtension>(&mut self, value: E) {
-        // Monomorphization-time size check: fails to compile if
-        // size_of::<E>() exceeds 7.
-        let _check: () = ExtSizeCheck::<E>::CHECK;
+        // Monomorphization-time check: fails to compile if the encoding
+        // exceeds 7 bytes or the tag is 0.
+        let _check: () = ExtCheck::<E>::CHECK;
         self.ext_tag = E::TAG;
         self.ext_payload = [0; 7];
-        // SAFETY: E: Copy + 'static (no Drop, no lifetimes); we
-        // write size_of::<E>() bytes (<= 7) into the 7-byte
-        // payload. The cast to *const u8 is a standard byte-copy.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                &value as *const E as *const u8,
-                std::mem::size_of::<E>(),
-            )
-        };
-        self.ext_payload[..bytes.len()].copy_from_slice(bytes);
+        value.marshal(&mut self.ext_payload);
     }
 
-    /// Read a typed extension. Returns `None` if no extension is
-    /// set (tag=0) or if the stored tag does not match `E::TAG`.
-    ///
-    /// # Safety
-    ///
-    /// Even with tag validation, this is `unsafe` because the
-    /// tag-uniqueness contract is on the caller. Two
-    /// `UmbraExtension` implementations sharing a `TAG` value will
-    /// silently misinterpret each other's payloads. The payload
-    /// bytes must also be a valid representation of `E` (relevant
-    /// for enums with restricted discriminants).
-    pub unsafe fn ext<E: UmbraExtension>(&self) -> Option<E> {
-        let _check: () = ExtSizeCheck::<E>::CHECK;
-        if self.ext_tag == 0 || self.ext_tag != E::TAG {
-            return None;
+    /// Read a typed extension. `Ok(None)` if no extension is set
+    /// (tag=0) or the stored tag does not match `E::TAG`; `Err` if it
+    /// matches and the payload does not decode as `E`, which means two
+    /// implementations share a tag. The tag-uniqueness contract stays
+    /// on the caller: a shared tag whose payload does decode gives a
+    /// wrong value.
+    pub fn ext<E: UmbraExtension>(&self) -> Result<Option<E>, MarshalError> {
+        let _check: () = ExtCheck::<E>::CHECK;
+        if self.ext_tag != E::TAG {
+            return Ok(None);
         }
-        // SAFETY: tag validated; size compile-time-bounded;
-        // E: Copy + 'static. Read first size_of::<E>() bytes from
-        // payload as E.
-        let mut buf = [0u8; 7];
-        buf.copy_from_slice(&self.ext_payload);
-        Some(unsafe { std::ptr::read(buf.as_ptr() as *const E) })
+        E::unmarshal(&self.ext_payload).map(Some)
     }
 
     /// Clear the extension. Tag and payload set to 0.
@@ -235,13 +239,32 @@ impl<T: Copy + 'static> SharedUmbraPointer<T> {
     pub fn ext_payload_raw(&self) -> &[u8; 7] { &self.ext_payload }
 
     /// Allocate `value` in `region` and build a pointer whose prefix
-    /// is the first 4 bytes of the in-memory representation of T
-    /// (little-endian native). Useful when T's first bytes are a
-    /// meaningful key field (row IDs, packet headers).
+    /// is the first 4 bytes of its `Marshal` encoding, zero-filled when
+    /// the encoding is shorter. Integers encode little-endian, so an
+    /// integer's prefix is its low 4 bytes on every host. Useful when
+    /// the encoding starts with a meaningful key field (row IDs, packet
+    /// headers).
+    ///
+    /// A type with no `Marshal` encoding does not qualify: its padding
+    /// bytes hold no value to read.
+    ///
+    /// ```compile_fail
+    /// use subetha_cxc::{SharedRegion, SharedUmbraPointer};
+    /// #[derive(Clone, Copy)]
+    /// #[repr(C)]
+    /// struct Padded { tag: u8, id: u32 }
+    /// fn build(region: &SharedRegion<Padded>) {
+    ///     let _pointer = SharedUmbraPointer::from_region_alloc_content_prefix(
+    ///         region, Padded { tag: 1, id: 2 },
+    ///     );
+    /// }
+    /// ```
     pub fn from_region_alloc_content_prefix(
         region: &SharedRegion<T>, value: T,
-    ) -> Result<Self, RegionError> {
-        let prefix = content_prefix_of(&value);
+    ) -> Result<Self, RegionError>
+    where T: Marshal,
+    {
+        let prefix = subetha_core::marshal::encoded_prefix(&value);
         let ptr = region.allocate(value)?;
         Ok(Self::new(ptr, prefix))
     }
@@ -249,6 +272,9 @@ impl<T: Copy + 'static> SharedUmbraPointer<T> {
     /// Allocate `value` in `region` and build a pointer whose prefix
     /// is the low 32 bits of `std::hash::DefaultHasher` applied to
     /// `value`. Near-perfect rejection rate; requires `T: Hash`.
+    /// `DefaultHasher`'s algorithm may change between Rust releases, so
+    /// processes built with different toolchains can derive different
+    /// prefixes for one value.
     pub fn from_region_alloc_hash_prefix(
         region: &SharedRegion<T>, value: T,
     ) -> Result<Self, RegionError>
@@ -295,22 +321,6 @@ impl<T: Copy + 'static> SharedUmbraPointer<T> {
     }
 }
 
-/// Compute the content prefix (first 4 bytes of T's in-memory
-/// representation, padded with zero if T is smaller than 4 bytes).
-#[inline]
-fn content_prefix_of<T: Copy>(value: &T) -> u32 {
-    let mut buf = [0u8; 4];
-    let n = std::mem::size_of::<T>().min(4);
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            value as *const T as *const u8,
-            buf.as_mut_ptr(),
-            n,
-        );
-    }
-    u32::from_le_bytes(buf)
-}
-
 /// Compute the hash prefix (low 32 bits of DefaultHasher(value)).
 #[inline]
 fn hash_prefix_of<T: Hash>(value: &T) -> u32 {
@@ -341,12 +351,20 @@ mod tests {
     }
 
     #[test]
-    fn nil_is_all_zero() {
+    fn nil_has_no_target_and_a_zero_prefix() {
         let n: SharedUmbraPointer<u64> = SharedUmbraPointer::NIL;
         assert!(n.is_nil());
         assert_eq!(n.prefix, 0);
         let default: SharedUmbraPointer<u64> = SharedUmbraPointer::default();
         assert_eq!(default, n);
+    }
+
+    #[test]
+    fn a_zeroed_slot_is_slot_zero_not_nil() {
+        // SAFETY: every field of the slot accepts zero bytes.
+        let zeroed: SharedUmbraPointer<u64> = unsafe { std::mem::zeroed() };
+        assert!(!zeroed.is_nil());
+        assert_eq!(zeroed.target, OffsetPtr::new(0));
     }
 
     #[test]
@@ -378,9 +396,31 @@ mod tests {
         let u = SharedUmbraPointer::from_region_alloc_content_prefix(
             &region, value,
         ).unwrap();
-        // On little-endian: first 4 bytes of 0xBEEF = 0xEF 0xBE 0x00 0x00.
+        // The encoding is little-endian on every host: 0xEF 0xBE 0x00 0x00.
         assert_eq!(u.prefix, 0x0000_BEEF);
         assert_eq!(u.resolve(&region).unwrap(), value);
+        drop(region);
+    }
+
+    /// In memory `(u8, u32)` holds three padding bytes after the `u8`;
+    /// the prefix comes from its encoding, which holds none.
+    #[test]
+    fn content_prefix_reads_a_pair_without_its_padding() {
+        let p = tmp("content-pair");
+        let region: SharedRegion<(u8, u32)> = SharedRegion::create(&p, 4).unwrap();
+        let value = (0xAB_u8, 0x0403_0201_u32);
+        let u = SharedUmbraPointer::from_region_alloc_content_prefix(&region, value).unwrap();
+        assert_eq!(u.prefix, 0x0302_01AB);
+        assert_eq!(u.resolve(&region).unwrap(), value);
+        drop(region);
+    }
+
+    #[test]
+    fn content_prefix_zero_fills_a_short_encoding() {
+        let p = tmp("content-short");
+        let region: SharedRegion<u8> = SharedRegion::create(&p, 4).unwrap();
+        let u = SharedUmbraPointer::from_region_alloc_content_prefix(&region, 0xAB_u8).unwrap();
+        assert_eq!(u.prefix, 0xAB);
         drop(region);
     }
 
@@ -483,24 +523,83 @@ mod tests {
     // ============== Extension API tests ==============
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(C)]
     struct RegionId(u32);
+
+    // SAFETY: the encoding is a u32's.
+    unsafe impl Marshal for RegionId {
+        const PAYLOAD_BYTES: usize = u32::PAYLOAD_BYTES;
+        fn marshal(&self, dst: &mut [u8]) {
+            self.0.marshal(dst);
+        }
+        fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+            u32::unmarshal(src).map(Self)
+        }
+    }
 
     impl UmbraExtension for RegionId {
         const TAG: u8 = 1;
     }
 
     // Note: an 8-byte extension type like `struct MvccEpoch(u64)`
-    // would fail the compile-time size guard
-    // (`ExtSizeCheck::<MvccEpoch>::CHECK` fires the const_assert).
+    // would fail the compile-time guard
+    // (`ExtCheck::<MvccEpoch>::CHECK` fires the const assertion).
     // Tests use the 6-byte Epoch48 variant below to stay within
     // the 7-byte payload budget.
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[repr(C)]
     struct Epoch48([u8; 6]);  // 6 bytes - fits in 7
+
+    // SAFETY: the encoding is six bytes.
+    unsafe impl Marshal for Epoch48 {
+        const PAYLOAD_BYTES: usize = 6;
+        fn marshal(&self, dst: &mut [u8]) {
+            self.0.marshal(dst);
+        }
+        fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+            <[u8; 6]>::unmarshal(src).map(Self)
+        }
+    }
+
     impl UmbraExtension for Epoch48 {
         const TAG: u8 = 2;
+    }
+
+    /// Four bytes with a padding byte in memory, three when encoded.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Paired(u8, u16);
+
+    // SAFETY: the encoding is the pair's.
+    unsafe impl Marshal for Paired {
+        const PAYLOAD_BYTES: usize = 3;
+        fn marshal(&self, dst: &mut [u8]) {
+            (self.0, self.1).marshal(dst);
+        }
+        fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+            <(u8, u16)>::unmarshal(src).map(|(a, b)| Self(a, b))
+        }
+    }
+
+    impl UmbraExtension for Paired {
+        const TAG: u8 = 3;
+    }
+
+    /// Shares `Epoch48`'s tag, as a colliding consumer would.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Flag(bool);
+
+    // SAFETY: the encoding is a bool's.
+    unsafe impl Marshal for Flag {
+        const PAYLOAD_BYTES: usize = bool::PAYLOAD_BYTES;
+        fn marshal(&self, dst: &mut [u8]) {
+            self.0.marshal(dst);
+        }
+        fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+            bool::unmarshal(src).map(Self)
+        }
+    }
+
+    impl UmbraExtension for Flag {
+        const TAG: u8 = Epoch48::TAG;
     }
 
     #[test]
@@ -519,8 +618,17 @@ mod tests {
         );
         p.set_ext(RegionId(42));
         assert_eq!(p.ext_tag(), RegionId::TAG);
-        let r: Option<RegionId> = unsafe { p.ext::<RegionId>() };
-        assert_eq!(r, Some(RegionId(42)));
+        assert_eq!(p.ext::<RegionId>(), Ok(Some(RegionId(42))));
+    }
+
+    #[test]
+    fn the_payload_holds_the_encoding_without_padding() {
+        let mut p: SharedUmbraPointer<u64> = SharedUmbraPointer::new(
+            OffsetPtr::new(7), 0xABCD,
+        );
+        p.set_ext(Paired(0xAA, 0x2211));
+        assert_eq!(p.ext_payload_raw(), &[0xAA, 0x11, 0x22, 0, 0, 0, 0]);
+        assert_eq!(p.ext::<Paired>(), Ok(Some(Paired(0xAA, 0x2211))));
     }
 
     #[test]
@@ -530,8 +638,7 @@ mod tests {
         );
         p.set_ext(RegionId(42));
         // Wrong type for the stored tag.
-        let r: Option<Epoch48> = unsafe { p.ext::<Epoch48>() };
-        assert_eq!(r, None,
+        assert_eq!(p.ext::<Epoch48>(), Ok(None),
             "ext::<Epoch48>() must return None when stored tag is RegionId::TAG");
     }
 
@@ -540,8 +647,16 @@ mod tests {
         let p: SharedUmbraPointer<u64> = SharedUmbraPointer::new(
             OffsetPtr::new(7), 0,
         );
-        let r: Option<RegionId> = unsafe { p.ext::<RegionId>() };
-        assert_eq!(r, None);
+        assert_eq!(p.ext::<RegionId>(), Ok(None));
+    }
+
+    #[test]
+    fn ext_reports_a_shared_tag_whose_payload_does_not_decode() {
+        let mut p: SharedUmbraPointer<u64> = SharedUmbraPointer::new(
+            OffsetPtr::new(7), 0,
+        );
+        p.set_ext(Epoch48([7; 6]));
+        assert_eq!(p.ext::<Flag>(), Err(MarshalError::InvalidEncoding));
     }
 
     #[test]
@@ -564,11 +679,9 @@ mod tests {
         p.set_ext(RegionId(1));
         p.set_ext(Epoch48([1, 2, 3, 4, 5, 6]));
         assert_eq!(p.ext_tag(), Epoch48::TAG);
-        let r: Option<Epoch48> = unsafe { p.ext::<Epoch48>() };
-        assert_eq!(r, Some(Epoch48([1, 2, 3, 4, 5, 6])));
+        assert_eq!(p.ext::<Epoch48>(), Ok(Some(Epoch48([1, 2, 3, 4, 5, 6]))));
         // Old RegionId is gone.
-        let old: Option<RegionId> = unsafe { p.ext::<RegionId>() };
-        assert_eq!(old, None);
+        assert_eq!(p.ext::<RegionId>(), Ok(None));
     }
 
     #[test]
@@ -593,7 +706,7 @@ mod tests {
         let p_vec = tmp("compose-vec");
         let region: SharedRegion<u64> = SharedRegion::create(&p_region, 256).unwrap();
         let pointers: SharedVec<SharedUmbraPointer<u64>> =
-            SharedVec::create(&p_vec, 256).unwrap();
+            SharedVec::create(&p_vec, 256, 1).unwrap();
         for i in 0..50u64 {
             let u = SharedUmbraPointer::from_region_alloc_hash_prefix(
                 &region, i * 10,
@@ -618,9 +731,8 @@ mod tests {
         drop(pointers);
     }
 
-    /// The signature catalog lets `MmfDispatcher` route by
-    /// `provided.satisfies(required)` containment, which a pointer
-    /// declaring no axis at all would silently drop out of.
+    /// A pointer declaring no axis at all would fail
+    /// `provided.satisfies(required)` for any axis required of it.
     #[test]
     fn signature_engages_the_content_prefix_axis() {
         let sig = SharedUmbraPointer::<u32>::SIGNATURE;
@@ -628,8 +740,8 @@ mod tests {
         assert!(sig.contains(subetha_core::Axis::ContentPrefix));
     }
 
-    /// Two pointers with the same signature are indistinguishable to a
-    /// containment-based router, so the catalog must separate them.
+    /// Two pointers with the same signature could not be told apart by
+    /// `satisfies`, so the catalog separates them.
     #[test]
     fn signature_differs_from_the_async_pointer() {
         assert_ne!(

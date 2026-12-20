@@ -87,67 +87,6 @@ def test_a_wait_can_be_cancelled(scratch):
     assert asyncio.run(main()) == "canceled"
 
 
-def test_work_runs_under_a_permit(scratch):
-    gate = subetha.Semaphore(scratch("sem"), initial=1, max_permits=1)
-
-    async def main():
-        # The permit is held while this runs and given back after, all
-        # on the thread that took it.
-        answer = await aio.with_permit(gate, lambda: gate.available, timeout=5)
-        return answer, gate.available
-
-    while_held, after = asyncio.run(main())
-    assert while_held == 0, "the permit was held while the work ran"
-    assert after == 1, "and given back after"
-
-
-def test_work_under_a_permit_gives_up_when_none_is_free(scratch):
-    gate = subetha.Semaphore(scratch("sem"), initial=1, max_permits=1)
-    taken = gate.acquire()
-
-    async def main():
-        return await aio.with_permit(gate, lambda: "ran", timeout=0.2)
-
-    assert asyncio.run(main()) is None, "a timeout answers None, and the work never ran"
-    taken.release()
-
-
-def test_work_runs_under_a_write_hold(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-
-    async def main():
-        answer = await aio.with_write_lock(lock, lambda: "done", timeout=5)
-        return answer, lock.readers
-
-    answer, readers = asyncio.run(main())
-    assert answer == "done"
-    assert readers == 0, "the hold was given back"
-
-
-def test_work_runs_under_a_read_hold(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-
-    async def main():
-        return await aio.with_read_lock(lock, lambda: lock.readers, timeout=5)
-
-    assert asyncio.run(main()) >= 1, "the read hold was in place while the work ran"
-
-
-def test_a_hold_is_given_back_when_the_work_raises(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-
-    def explode():
-        raise RuntimeError("the work went wrong")
-
-    async def main():
-        with pytest.raises(RuntimeError):
-            await aio.with_write_lock(lock, explode, timeout=5)
-        # If the hold had leaked, this would time out instead.
-        return await aio.with_write_lock(lock, lambda: "second", timeout=2)
-
-    assert asyncio.run(main()) == "second"
-
-
 def test_polling_a_link_answers_when_something_arrives(scratch):
     reader = subetha.SensReceiver(("127.0.0.1", 0), max_item_size=64)
     writer = subetha.SensSender(("127.0.0.1", 0), reader.local_addr, max_item_size=64)
@@ -176,10 +115,9 @@ def test_polling_a_quiet_link_answers_empty(scratch):
 
 
 def test_waiting_on_a_notifier_leaves_the_loop_running(scratch):
-    """The signal arrives and the loop kept ticking while it was awaited.
-
-    Counting the ticks is the point: a wait that blocked the loop would
-    return the same answer with none of them.
+    """The signal arrives, and it is sent only after the loop has ticked
+    three times while the wait was awaited, so a wait that blocked the loop
+    never sees it and answers False after its timeout.
     """
     notifiers = subetha.NotifierSet(scratch("notify"))
     waiter = notifiers.attach()
@@ -193,19 +131,20 @@ def test_waiting_on_a_notifier_leaves_the_loop_running(scratch):
                 await asyncio.sleep(0.01)
                 ticks += 1
 
-        async def signal_shortly():
-            await asyncio.sleep(0.1)
+        async def signal_after_three_ticks():
+            while ticks < 3:
+                await asyncio.sleep(0.01)
             notifiers.signal()
 
         ticker = asyncio.create_task(tick())
-        sender = asyncio.create_task(signal_shortly())
+        sender = asyncio.create_task(signal_after_three_ticks())
         arrived = await aio.wait(waiter, timeout=10)
         await sender
         ticker.cancel()
         return arrived, ticks
 
     arrived, ticks = asyncio.run(main())
-    assert arrived is True
+    assert arrived is True, "the signal sent after three ticks of the loop never arrived"
     assert ticks >= 3, "the loop must have run other work while waiting"
 
 

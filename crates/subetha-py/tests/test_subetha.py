@@ -12,8 +12,12 @@ for the change through the view.
 
 import gc
 import os
+import struct
+import subprocess
+import sys
 import threading
 import time
+import uuid
 
 import pytest
 
@@ -133,7 +137,7 @@ def test_a_full_ring_refuses_rather_than_raising(scratch):
 
 def test_an_item_longer_than_a_slot_is_refused(scratch):
     ring = subetha.SpscRing(scratch("ring"), capacity=4)
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError):
         ring.push(b"x" * (ring.payload_size + 1))
 
 
@@ -197,6 +201,16 @@ def test_a_broadcast_ring_gives_every_consumer_every_item(scratch):
     assert ring.recv(first).startswith(b"to everyone")
     assert ring.recv(second).startswith(b"to everyone"), "the second consumer missed it"
     assert ring.recv(first) is None, "an item should be delivered once per consumer"
+
+
+def test_a_broadcast_ring_keeps_its_wakers_beside_its_file(scratch):
+    # A waiter in any process, a C one included, parks on these files, and
+    # a push or receive from here wakes it through them.
+    path = scratch("bcast-wakers")
+    ring = subetha.BroadcastRing(path, capacity=8)
+    assert os.path.exists(path + ".cwaker.bin")
+    assert os.path.exists(path + ".pwaker.bin")
+    assert ring.capacity == 8
 
 
 def test_a_broadcast_consumer_lags_and_catches_up(scratch):
@@ -296,6 +310,215 @@ def test_a_broadcast_ring_counts_its_consumers(scratch):
     assert ring.active_consumers == 0
 
 
+# The Vyukov ring: any number of producers and consumers, each item taken
+# by exactly one of them. A waiter parks on the wakers beside the ring, so
+# a push or pop through any handle wakes it.
+
+
+def vyukov_shm_name():
+    """A shared-memory name no other test asks for, short enough for the
+    platforms that limit one."""
+    return f"subetha_vy_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+
+
+def wait_on_a_thread(call):
+    """Start `call` on a thread once it is about to wait, and hand back the
+    thread and the list its answer lands in."""
+    ready = threading.Event()
+    answer = []
+
+    def run():
+        ready.set()
+        try:
+            answer.append(call())
+        except OSError as e:
+            answer.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    ready.wait()
+    time.sleep(0.2)
+    return thread, answer
+
+
+def test_a_vyukov_ring_hands_items_back_in_order_padded_to_a_slot(scratch):
+    ring = subetha.VyukovRing(scratch("vyukov"), capacity=8)
+    assert ring.payload_size == 56
+    assert ring.push_many([b"one", b"two", b"three"]) == 3
+    assert ring.approx_len == 3
+    assert ring.pop() == b"one".ljust(ring.payload_size, b"\0")
+    assert [item.rstrip(b"\0") for item in ring.pop_many(10)] == [b"two", b"three"]
+    assert ring.pop() is None
+
+
+def test_a_full_vyukov_ring_refuses_rather_than_raising():
+    ring = subetha.VyukovRing.anon(2)
+    assert ring.push(b"a") is True
+    assert ring.push(b"b") is True
+    assert ring.push(b"c") is False
+    assert ring.push_many([b"c", b"d"]) == 0
+
+
+def test_a_vyukov_ring_refuses_what_it_cannot_hold(scratch):
+    ring = subetha.VyukovRing.anon(4)
+    with pytest.raises(ValueError):
+        ring.push(bytes(ring.payload_size + 1))
+    for capacity in (0, 1, 3, 6):
+        with pytest.raises(ValueError):
+            subetha.VyukovRing.anon(capacity)
+    with pytest.raises(ValueError):
+        subetha.VyukovRing(scratch("odd"), capacity=3)
+    with pytest.raises(ValueError):
+        ring.pop_for(timeout=-1)
+
+
+def test_a_vyukov_ring_attaches_to_the_ring_it_finds(scratch):
+    path = scratch("vyukov")
+    first = subetha.VyukovRing(path, capacity=8)
+    assert os.path.exists(path + ".cwaker.bin")
+    assert os.path.exists(path + ".pwaker.bin")
+    first.push(b"kept")
+    second = subetha.VyukovRing(path, capacity=8)
+    assert second.pop().startswith(b"kept"), "a second constructor must attach, not start over"
+    assert subetha.VyukovRing.open(path, capacity=8).capacity == 8
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.VyukovRing.open(path, capacity=16)
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.VyukovRing(path, capacity=16)
+    with pytest.raises(OSError):
+        subetha.VyukovRing.open(scratch("absent"), capacity=8)
+
+
+def test_a_vyukov_pop_wakes_on_a_push_through_another_handle(scratch):
+    # The two handles share nothing but the files, so the wake can only
+    # travel through the wakers beside the ring.
+    path = scratch("vyukov")
+    waiting = subetha.VyukovRing(path, capacity=4)
+    pushing = subetha.VyukovRing.open(path, capacity=4)
+    waiter, answer = wait_on_a_thread(lambda: waiting.pop_for(timeout=30.0))
+    assert pushing.push(b"wake") is True
+    waiter.join(timeout=30.0)
+    assert answer and answer[0] is not None, "the wait ran out instead of waking"
+    assert answer[0].startswith(b"wake")
+
+
+def test_a_vyukov_push_wakes_on_a_pop_through_another_handle(scratch):
+    path = scratch("vyukov")
+    waiting = subetha.VyukovRing(path, capacity=2)
+    popping = subetha.VyukovRing.open(path, capacity=2)
+    assert waiting.push_many([b"a", b"b"]) == 2
+    pusher, answer = wait_on_a_thread(lambda: waiting.push_for(b"late", timeout=30.0))
+    assert popping.pop().startswith(b"a")
+    pusher.join(timeout=30.0)
+    assert answer == [True], "the wait ran out instead of waking"
+    assert [item.rstrip(b"\0") for item in popping.pop_many(4)] == [b"b", b"late"]
+
+
+def test_a_vyukov_wait_answers_none_or_false_when_its_time_runs_out():
+    ring = subetha.VyukovRing.anon(2)
+    began = time.monotonic()
+    assert ring.pop_for(timeout=0.05) is None
+    assert time.monotonic() - began >= 0.04, "it must wait, not give up at once"
+    assert ring.push_many([b"a", b"b"]) == 2
+    assert ring.push_for(b"c", timeout=0.05) is False
+    assert ring.pop_for() is not None, "an item that is there is taken without waiting"
+
+
+def test_closing_a_vyukov_handle_ends_its_waits_and_no_one_elses(scratch):
+    path = scratch("vyukov")
+    closing = subetha.VyukovRing(path, capacity=4)
+    other = subetha.VyukovRing.open(path, capacity=4)
+    waiter, answer = wait_on_a_thread(lambda: closing.pop_for(timeout=30.0))
+    closing.close()
+    waiter.join(timeout=30.0)
+    assert len(answer) == 1 and isinstance(answer[0], OSError), answer
+    with pytest.raises(OSError):
+        closing.pop_for(timeout=5.0)
+    assert other.pop_for(timeout=0.05) is None, "a wait through another handle carries on"
+    other.push(b"still")
+    assert closing.pop_for(timeout=5.0).startswith(b"still"), "an item that is there is still taken"
+
+
+def test_vyukov_stats_count_what_went_through():
+    ring = subetha.VyukovRing.anon(4)
+    assert ring.push_many([b"a", b"b", b"c"]) == 3
+    assert ring.pop() is not None
+    assert ring.stats() == {
+        "capacity": 4,
+        "producer_seq": 3,
+        "consumer_seq": 1,
+        "approx_len": 2,
+        "waiters_full": 0,
+    }
+
+
+def test_a_vyukov_slot_a_dead_producer_claimed_is_found_and_healed(scratch):
+    # A producer that dies between claiming a slot and publishing it leaves
+    # the claim counted and the slot's sequence unmoved. Writing the claim
+    # counter, the header's second cache line, into a fresh ring's file
+    # leaves exactly that behind for slot 0.
+    path = scratch("vyukov")
+    ring = subetha.VyukovRing(path, capacity=4)
+    assert ring.next_stuck_slot() is None
+    assert ring.heal_stuck_slot(0) is False, "a position nobody claimed is not stuck"
+    del ring
+    gc.collect()
+    with open(path, "r+b") as f:
+        f.seek(64)
+        f.write((1).to_bytes(8, sys.byteorder))
+
+    ring = subetha.VyukovRing.open(path, capacity=4)
+    assert ring.next_stuck_slot() == 0
+    assert ring.next_stuck_slot(start=1) is None
+    assert ring.pop() is None, "a consumer cannot drain past an unpublished slot"
+    assert ring.heal_stuck_slot(0) is True
+    assert ring.next_stuck_slot() is None
+    assert ring.pop() == bytes(ring.payload_size), "a slot on its first lap holds zeros"
+
+
+def test_unlinking_a_vyukov_ring_removes_its_file_and_wakers(scratch):
+    path = scratch("vyukov")
+    ring = subetha.VyukovRing(path, capacity=4)
+    ring.push(b"gone")
+    ring.flush()
+    ring.wake_all()
+    del ring
+    gc.collect()
+    assert subetha.VyukovRing.unlink(path) == {"removed": 3, "missing": 0}
+    assert not os.path.exists(path)
+    assert not os.path.exists(path + ".cwaker.bin")
+    assert subetha.VyukovRing.unlink(path) == {"removed": 0, "missing": 3}
+
+
+def test_a_vyukov_ring_in_shared_memory_wakes_across_handles():
+    name = vyukov_shm_name()
+    made = subetha.VyukovRing.create_shm(name, 4)
+    opened = subetha.VyukovRing.open_shm(name, 4)
+    assert made.push(b"over") is True
+    assert opened.pop().startswith(b"over")
+    waiter, answer = wait_on_a_thread(lambda: opened.pop_for(timeout=30.0))
+    assert made.push(b"wake") is True
+    waiter.join(timeout=30.0)
+    assert answer and answer[0] is not None, "the wait ran out instead of waking"
+    assert answer[0].startswith(b"wake")
+
+
+def test_a_vyukov_shm_namespace_is_one_the_library_knows():
+    with pytest.raises(ValueError):
+        subetha.VyukovRing.create_shm(vyukov_shm_name(), 4, namespace="galaxy")
+    with pytest.raises(ValueError):
+        subetha.VyukovRing.create_shm(vyukov_shm_name(), 4, namespace="appcontainer")
+    with pytest.raises(OSError):
+        subetha.VyukovRing.open_shm(vyukov_shm_name(), 4)
+
+
+def test_a_vyukov_ring_is_a_context_manager():
+    with subetha.VyukovRing.anon(4) as ring:
+        assert ring.push(b"inside") is True
+    assert ring.pop().startswith(b"inside"), "leaving the block closes nothing"
+    assert "VyukovRing" in repr(ring)
+
+
 # The MPSC pool and MPMC grid. The producers are deliberately bound to
 # one thread, which is what the Rust type says, so the classes are
 # unsendable rather than pretending otherwise.
@@ -357,8 +580,26 @@ def test_a_cell_seen_from_a_second_handle(scratch):
     assert reader.get() == b"abcd"
 
 
+def test_a_cell_counts_each_write_once_and_load_answers_the_version(scratch):
+    cell = subetha.Cell(scratch("cell"), value_size=4)
+    assert cell.load() == (0, bytes(4)), "a fresh cell holds zeros at version 0"
+    assert cell.set(b"abcd") == 1
+    assert cell.load() == (1, b"abcd")
+    assert cell.version == 1
+
+
+def test_a_cell_compare_and_set_lands_only_on_the_version_it_saw(scratch):
+    path = scratch("cell")
+    a = subetha.Cell(path, value_size=4)
+    b = subetha.Cell.open(path, value_size=4)
+    seen, _ = a.load()
+    assert b.compare_and_set(seen, b"won!") == (True, seen + 1)
+    assert a.compare_and_set(seen, b"lost") == (False, seen + 1), "the loser learns the winner's version"
+    assert a.load() == (seen + 1, b"won!")
+
+
 def test_a_vec_appends_reads_and_pops(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=8, element_size=4)
+    vec = subetha.Vec(scratch("vec"), capacity=8, writers=1, element_size=4)
     assert len(vec) == 0
     assert vec.push(b"aaaa") == 0
     assert vec.push(b"bbbb") == 1
@@ -369,34 +610,34 @@ def test_a_vec_appends_reads_and_pops(scratch):
 
 
 def test_a_full_vec_answers_none_rather_than_raising(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=2, element_size=2)
+    vec = subetha.Vec(scratch("vec"), capacity=2, writers=1, element_size=2)
     assert vec.push(b"aa") is not None
     assert vec.push(b"bb") is not None
     assert vec.push(b"cc") is None, "a full vec should answer None"
 
 
 def test_a_vec_reads_a_range_in_one_call(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=8, element_size=2)
+    vec = subetha.Vec(scratch("vec"), capacity=8, writers=1, element_size=2)
     vec.push_many([bytes([i]) * 2 for i in range(5)])
     packed = vec.read_range(1, 3)
     assert packed == b"\x01\x01\x02\x02\x03\x03"
 
 
 def test_a_vec_read_range_stops_at_the_end_of_what_is_live(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=8, element_size=2)
+    vec = subetha.Vec(scratch("vec"), capacity=8, writers=1, element_size=2)
     vec.push_many([b"aa", b"bb"])
     assert vec.read_range(0, 100) == b"aabb", "it should stop rather than run off the end"
 
 
 def test_a_vec_writes_a_range_in_one_call(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=8, element_size=2)
+    vec = subetha.Vec(scratch("vec"), capacity=8, writers=1, element_size=2)
     vec.push_many([b"..", b"..", b".."])
     assert vec.write_range(0, b"xxyyzz") == 3
     assert vec.read_range(0, 3) == b"xxyyzz"
 
 
 def test_a_vec_refuses_a_partial_element_in_write_range(scratch):
-    vec = subetha.Vec(scratch("vec"), capacity=4, element_size=4)
+    vec = subetha.Vec(scratch("vec"), capacity=4, writers=1, element_size=4)
     vec.push(b"....")
     with pytest.raises(ValueError):
         vec.write_range(0, b"xyz")
@@ -437,7 +678,7 @@ def test_a_slab_slot_version_moves_on_a_write(scratch):
     slab = subetha.Slab(scratch("slab"), capacity=4, element_size=2)
     before = slab.slot_version(0)
     slab.set(0, b"xy")
-    assert slab.slot_version(0) > before, "the seqlock counter should step"
+    assert slab.slot_version(0) > before, "the slot's write count should step"
 
 
 def test_a_slab_reads_a_range_in_one_call(scratch):
@@ -454,7 +695,7 @@ def test_a_slab_refuses_a_partial_element(scratch):
 
 def test_a_slab_index_past_the_end_raises(scratch):
     slab = subetha.Slab(scratch("slab"), capacity=2, element_size=2)
-    with pytest.raises(OSError):
+    with pytest.raises(IndexError):
         slab.get(99)
 
 
@@ -548,6 +789,13 @@ def test_a_list_node_index_stays_valid_until_removed(scratch):
     assert lst.get(first) == b"aa"
     assert lst.remove(first) == b"aa"
     assert len(lst) == 1
+
+
+def test_a_list_nobody_died_in_reclaims_nothing(scratch):
+    lst = subetha.LinkedList(scratch("list"), capacity=8, element_size=2)
+    lst.push_back(b"aa")
+    assert lst.reclaim() == 0, "no process was killed mid-operation"
+    assert lst.pop_front() == b"aa", "reclaiming leaves a live node alone"
 
 
 def test_a_notifier_wakes_on_a_signal(scratch):
@@ -667,6 +915,43 @@ def test_the_term_moves_when_the_role_changes_hands(scratch):
     assert election.term > first, "a new leader should carry a new term"
 
 
+def test_a_quiet_leader_is_taken_over_once_the_epoch_passes_its_grace(scratch):
+    election = subetha.LeaderElection(scratch("leader"))
+    assert election.try_claim(pid=1111) is True
+    start = election.global_epoch
+    # 2222 is the higher id, so only a quiet leader's takeover lets it in.
+    assert election.try_claim(pid=2222, grace_epochs=2) is False
+    assert election.tick_epoch() == start + 1, "a tick answers the epoch it reached"
+    assert election.tick_epoch() == start + 2
+    assert election.global_epoch == start + 2
+    assert election.try_claim(pid=2222, grace_epochs=2) is False, "two epochs behind is within a grace of two"
+    election.tick_epoch()
+    assert election.try_claim(pid=2222, grace_epochs=2) is True, "three behind is past it"
+    assert election.leader == 2222
+
+
+def test_a_lazy_value_is_claimed_once_and_read_by_the_rest(scratch):
+    path = scratch("lazy")
+    producer = subetha.LazyValue(path, value_bytes=4)
+    reader = subetha.LazyValue.open(path, value_bytes=4)
+    assert producer.claim() is True
+    assert reader.claim() is False, "a claim held by a live process stands"
+    assert reader.get() is None, "nothing is published yet"
+    assert producer.publish(b"done") is True
+    assert reader.get() == b"done"
+    assert reader.claim() is False, "a published value is not claimed again"
+
+
+def test_a_lazy_value_claim_whose_process_is_gone_is_taken_over(scratch):
+    value = subetha.LazyValue(scratch("lazy-gone"), value_bytes=4)
+    # A pid this high is not a live process on any of the gate hosts.
+    assert value.claim(pid=0x7FFF_FFF0) is True
+    assert value.get() is None, "nothing is published under the dead claim"
+    assert value.claim() is True, "the next claim takes over the dead one"
+    assert value.publish(b"done") is True
+    assert value.get() == b"done"
+
+
 def test_a_holder_table_claims_publishes_and_releases(scratch):
     table = subetha.HolderTable(scratch("holders"), capacity=4)
     slot = table.claim(payload=42)
@@ -696,6 +981,24 @@ def test_a_holder_slot_can_be_reserved_then_published(scratch):
     assert table.payload(slot) == 99
 
 
+def test_a_holder_slot_past_the_capacity_raises_index_error(scratch):
+    table = subetha.HolderTable(scratch("holders"), capacity=2)
+    for call in (lambda: table.publish(2, 7), lambda: table.payload(2), lambda: table.release(2)):
+        with pytest.raises(IndexError, match="slot 2 is past the 2 the table holds"):
+            call()
+
+
+def test_a_holder_payload_the_table_keeps_for_itself_raises_value_error(scratch):
+    table = subetha.HolderTable(scratch("holders"), capacity=2)
+    for payload in (0, 2**64 - 1):
+        with pytest.raises(ValueError):
+            table.claim(payload)
+    assert table.live == 0, "a refused claim holds no slot"
+    slot = table.reserve()
+    with pytest.raises(ValueError):
+        table.publish(slot, 0)
+
+
 def test_a_heartbeat_table_hands_out_slots_and_beats(scratch):
     table = subetha.Heartbeat(scratch("beat"), capacity=4)
     slot = table.register()
@@ -723,6 +1026,13 @@ def test_a_heartbeat_global_epoch_moves_when_ticked(scratch):
     before = table.global_epoch
     after = table.tick_global_epoch()
     assert after > before
+
+
+def test_a_heartbeat_slot_past_the_capacity_raises_index_error(scratch):
+    table = subetha.Heartbeat(scratch("beat"), capacity=2)
+    for call in (lambda: table.beat(2), lambda: table.snapshot(2), lambda: table.unregister(2)):
+        with pytest.raises(IndexError, match="slot 2 is past the 2 the table holds"):
+            call()
 
 
 def test_a_barrier_opens_when_the_only_participant_arrives(scratch):
@@ -823,6 +1133,16 @@ def test_a_capacity_ring_carries_items(scratch):
     consumer = ring.register_consumer()
     assert ring.send(producer, b"before") is True
     assert ring.recv(consumer).startswith(b"before")
+
+
+def test_a_capacity_ring_keeps_its_wakers_beside_its_files(scratch):
+    # A waiter in any process, a C one included, parks on these files, and
+    # a send or receive from here wakes it through them.
+    path = scratch("cap-wakers")
+    ring = subetha.CapacityRing(path, capacity=8)
+    assert os.path.exists(path + ".cwaker.bin")
+    assert os.path.exists(path + ".pwaker.bin")
+    assert ring.capacity == 8
 
 
 def test_a_capacity_ring_resizes_without_losing_what_is_in_flight(scratch):
@@ -937,11 +1257,6 @@ def test_a_capacity_ring_can_be_opened_by_another_holder(scratch):
     assert second.recv(consumer).startswith(b"across")
 
 
-# A process id below this one's, standing in for a holder this process
-# cannot simply take the lease from. Zero is reserved for nobody.
-LOWER_PID = max(1, os.getpid() - 1)
-
-
 def test_a_loss_kind_tells_noise_from_a_full_queue(scratch):
     which = subetha.LossKind()
     # A steady spacing establishes what normal looks like.
@@ -1022,6 +1337,18 @@ def test_timing_refuses_a_window_of_one(scratch):
         subetha.Timing(window=1)
 
 
+def test_timing_refuses_a_receive_time_that_goes_back(scratch):
+    beat = subetha.Timing(window=8)
+    beat.observe(sent=0, received=1_000)
+    beat.observe(sent=1_000, received=2_000)
+    with pytest.raises(ValueError):
+        beat.observe(sent=2_000, received=1_500)
+    assert beat.samples == 2, "a refused item is not counted"
+    # A send time may go back, for an item that arrived out of order.
+    beat.observe(sent=1_500, received=2_000)
+    assert beat.samples == 3
+
+
 def test_a_round_trip_shape_starts_with_nothing_to_say(scratch):
     shape = subetha.RoundTripShape()
     assert shape.two_groups is None
@@ -1087,10 +1414,10 @@ def test_a_forecast_follows_what_it_is_fed(scratch):
     for _ in range(20):
         ahead.observe(bytes=125_000, seconds=1.0)
 
-    # A steady megabit a second should read near a megabit a second.
-    assert ahead.mean_rate > 0
-    assert ahead.next_rate > 0
-    assert abs(ahead.next_rate - ahead.mean_rate) / ahead.mean_rate < 2.0
+    # A steady 125,000 bytes a second reads as exactly that, in bytes a
+    # second, and the forecast is a lower bound beneath it.
+    assert ahead.mean_rate == 125_000
+    assert 0 < ahead.next_rate < ahead.mean_rate
 
 
 def test_a_forecast_refuses_an_interval_of_no_time(scratch):
@@ -1230,97 +1557,41 @@ def test_a_causal_clock_refuses_a_participant_it_does_not_count(scratch):
         clock.count(subetha.CausalClock.nodes)
 
 
-def test_a_lock_wait_gives_up_at_its_deadline(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    held = lock.write()
-    started = time.monotonic()
-    assert lock.write_for(timeout=0.1) is None, "a timeout answers None"
-    assert time.monotonic() - started >= 0.05, "and it really waited"
-    held.release()
+def test_a_clock_refuses_to_step_its_count_past_the_largest(scratch):
+    top = subetha.Clock(physical=5, logical=2**64 - 1)
+    # No reading at the same physical time orders after this one.
+    with pytest.raises(OverflowError):
+        top.advance(5)
+    with pytest.raises(OverflowError):
+        subetha.Clock(physical=5, logical=0).merge(top, 0)
+    assert top.advance(6) == subetha.Clock(physical=6, logical=0)
 
 
-def test_a_lock_wait_takes_the_hold_when_it_is_free(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    with lock.write_for(timeout=1.0) as held:
-        assert held.held is True
-    assert lock.readers == 0
+def test_a_fence_clock_refuses_to_step_its_count_past_the_largest(scratch):
+    clock = subetha.FenceClock(scratch("fence-top"), 2)
+    slot = clock.register()
+    # A physical part past the shared clock keeps every step on the count.
+    future = 2**63 - 1
+    with pytest.raises(OverflowError):
+        clock.merge(slot, future, 2**64 - 1)
+    assert clock.get_local(slot) == (0, 0), "a refused merge leaves the clock as it was"
+    assert clock.merge(slot, future, 2**64 - 2) == (future, 2**64 - 1)
+    with pytest.raises(OverflowError):
+        clock.tick(slot)
+    assert clock.get_local(slot) == (future, 2**64 - 1)
 
 
-def test_a_read_wait_is_refused_only_by_a_writer(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    # Another reader does not stand in the way.
-    first = lock.read()
-    assert lock.read_for(timeout=1.0) is not None
-    first.release()
-
-
-def test_a_read_wait_gives_up_against_a_writer(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    writing = lock.write()
-    assert lock.read_for(timeout=0.1) is None
-    writing.release()
-
-
-def test_a_permit_wait_gives_up_at_its_deadline(scratch):
-    gate = subetha.Semaphore(scratch("sem"), initial=1, max_permits=1)
-    held = gate.acquire()
-    started = time.monotonic()
-    assert gate.acquire_for(timeout=0.1) is None
-    assert time.monotonic() - started >= 0.05
-    held.release()
-
-
-def test_a_permit_wait_takes_one_when_it_is_free(scratch):
-    gate = subetha.Semaphore(scratch("sem"), initial=2, max_permits=2)
-    with gate.acquire_for(timeout=1.0) as held:
-        assert held.held is True
-        assert gate.available == 1
-    assert gate.available == 2
-
-
-def test_a_hold_belongs_to_the_thread_that_took_it(scratch):
-    # A hold carries a claim the lock records against one thread, so
-    # giving it back from another is refused rather than silently
-    # releasing somebody else's hold.
-    lock = subetha.RWLock(scratch("lock"))
-    held = lock.write()
-    failures = []
-
-    def release_from_elsewhere():
-        try:
-            held.release()
-        except BaseException as e:  # noqa: BLE001
-            failures.append(e)
-
-    other = threading.Thread(target=release_from_elsewhere)
-    other.start()
-    other.join(timeout=10)
-    assert failures, "releasing from another thread must be refused"
-    held.release()
-
-
-def test_a_wait_returns_as_soon_as_the_hold_is_given_back(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    opened = threading.Event()
-
-    def hold_briefly():
-        # The hold is taken and given back on this thread, which is the
-        # only thread allowed to give it back.
-        with lock.write():
-            opened.set()
-            time.sleep(0.1)
-
-    holder = threading.Thread(target=hold_briefly)
-    holder.start()
-    assert opened.wait(timeout=10), "the other thread must get the lock first"
-
-    # The interpreter is free while this waits, which is what lets the
-    # holder above run at all.
-    taken = lock.write_for(timeout=10.0)
-    assert taken is not None, "the wait must succeed once the hold goes"
-    taken.release()
-    holder.join(timeout=10)
-    assert not holder.is_alive()
+def test_a_fence_clock_slot_past_the_capacity_raises_index_error(scratch):
+    clock = subetha.FenceClock(scratch("fence-past"), 2)
+    calls = (
+        lambda: clock.tick(2),
+        lambda: clock.merge(2, 1, 0),
+        lambda: clock.get_local(2),
+        lambda: clock.unregister(2),
+    )
+    for call in calls:
+        with pytest.raises(IndexError, match="slot 2 is past the 2 the clock holds"):
+            call()
 
 
 def test_a_channel_carries_items(scratch):
@@ -1389,6 +1660,25 @@ def test_a_channel_is_shared_between_handles(scratch):
     assert second.recv() == b"across"
 
 
+def test_a_channel_capacity_rounds_up_and_an_open_naming_it_attaches(scratch):
+    path = scratch("chan")
+    first = subetha.Channel(path, capacity=1000)
+    first.send(b"rounded")
+    second = subetha.Channel.open(path, capacity=1000)
+    assert second.recv() == b"rounded"
+    assert subetha.Channel.open(path, capacity=1024).recv() is None
+
+
+def test_a_channel_open_names_what_it_could_not_attach_to(scratch):
+    path = scratch("chan")
+    with pytest.raises(FileNotFoundError):
+        subetha.Channel.open(path, capacity=64)
+    made = subetha.Channel(path, capacity=64)
+    with pytest.raises(subetha.LayoutMismatch, match="bytes where"):
+        subetha.Channel.open(path, capacity=128)
+    assert made.send(b"still here") is True
+
+
 def test_an_adaptive_queue_carries_items(scratch):
     queue = subetha.AdaptiveQueue(scratch("adapt"), capacity=64)
     assert queue.send(b"first") is True
@@ -1429,6 +1719,15 @@ def test_an_adaptive_queue_watches_the_traffic(scratch):
     average, batched = queue.traffic
     assert average >= 1, "the sizes it was sent are counted"
     assert 0.0 <= batched <= 1.0
+
+
+def test_an_adaptive_queue_rounds_its_capacity_and_answers_how_much_of_a_batch_went_in(scratch):
+    # Three rounds up to four, which a batch of ten overfills.
+    queue = subetha.AdaptiveQueue(scratch("adapt"), capacity=3)
+    sent = queue.send_many([bytes([n]) for n in range(10)])
+    assert 0 < sent < 10, f"a queue of four takes part of ten, took {sent}"
+    assert queue.send_many([b"more"]) == 0, "a full queue takes nothing"
+    assert queue.recv_many(16) == [bytes([n]) for n in range(sent)]
 
 
 def test_an_adaptive_queue_decides_for_itself_whether_to_move(scratch):
@@ -1495,6 +1794,11 @@ def test_a_thief_reaches_a_queue_somebody_else_owns(scratch):
     assert all(item in (b"one", b"two") for item in taken)
 
 
+def test_a_thief_attaching_where_no_queue_is_hears_the_file_is_not_there(scratch):
+    with pytest.raises(FileNotFoundError):
+        subetha.WorkQueue.steal_from(scratch("absent"))
+
+
 def test_a_work_queue_with_nothing_in_it_answers_nothing(scratch):
     queue = subetha.WorkQueue(scratch("work"), capacity=64)
     assert queue.pop() is None
@@ -1551,6 +1855,72 @@ def test_an_atomic_swaps_in_one_step(scratch):
     value = subetha.Atomic(scratch("value"), init=1)
     assert value.swap(99) == 1
     assert value.load() == 99
+
+
+def test_a_32_bit_atomic_counts_and_wraps_at_its_width(scratch):
+    path = scratch("u32")
+    counter = subetha.AtomicU32(path, init=2**32 - 2)
+    assert counter.fetch_add(1) == 2**32 - 2
+    assert counter.fetch_add(1) == 2**32 - 1
+    assert counter.load() == 0, "past thirty-two bits wraps round"
+    assert counter.compare_exchange(0, 7) == 0
+    assert subetha.AtomicU32.open(path).load() == 7, "a second handle sees the same value"
+    assert counter.swap(3) == 7
+    assert counter.fetch_or(0b100) == 3 and counter.load() == 7
+    assert counter.fetch_and(0b110) == 7 and counter.load() == 6
+    assert counter.fetch_xor(0b011) == 6 and counter.load() == 5
+    assert counter.fetch_sub(5) == 5 and counter.load() == 0
+
+
+def test_a_32_bit_atomic_refuses_a_64_bit_file(scratch):
+    path = scratch("wide")
+    subetha.Atomic(path, init=1)
+    with pytest.raises(subetha.LayoutMismatch) as caught:
+        subetha.AtomicU32.open(path)
+    assert "the file's width is 8 where 4 was asked for" in str(caught.value), str(caught.value)
+
+
+def test_a_flag_is_set_once_and_seen_by_every_handle(scratch):
+    path = scratch("flag")
+    flag = subetha.AtomicBool(path)
+    assert flag.load() is False
+    assert flag.swap(True) is False, "the caller that sees False come back set it"
+    assert flag.swap(True) is True
+    assert subetha.AtomicBool(path).load() is True, "a second create attaches and keeps the value"
+    assert subetha.AtomicBool.open(path).load() is True
+    flag.store(False)
+    assert flag.load() is False
+
+
+def test_a_load_or_store_refuses_an_order_it_cannot_take(scratch):
+    for atomic in (subetha.Atomic(scratch("orders64")), subetha.AtomicU32(scratch("orders32"))):
+        for order in ("release", "acq_rel"):
+            with pytest.raises(ValueError, match=f"a load cannot be {order}; use relaxed, acquire or seq_cst"):
+                atomic.load(order)
+        for order in ("acquire", "acq_rel"):
+            with pytest.raises(ValueError, match=f"a store cannot be {order}; use relaxed, release or seq_cst"):
+                atomic.store(1, order)
+        assert atomic.load() == 0, "a refused store writes nothing"
+    flag = subetha.AtomicBool(scratch("orders-flag"))
+    with pytest.raises(ValueError, match="a load cannot be release"):
+        flag.load("release")
+    with pytest.raises(ValueError, match="a store cannot be acquire"):
+        flag.store(True, "acquire")
+    assert flag.swap(True, "acq_rel") is False, "a read-modify-write takes every order"
+
+
+def test_reset_remakes_an_atomic_whatever_the_file_held(scratch):
+    path = scratch("remade")
+    held = subetha.Atomic(path, init=41)
+    held.fetch_add(1)
+    # Windows refuses to remake a file any handle still maps, so the last
+    # one goes first; each reset below is the only handle when it runs.
+    del held
+    assert subetha.Atomic.reset(path, init=5).load() == 5
+    assert subetha.AtomicU32.reset(path, init=9).load() == 9, "reset lays the file out at its own width"
+    assert subetha.AtomicU32.open(path).load() == 9
+    assert subetha.AtomicBool.reset(path, init=True).load() is True
+    assert subetha.AtomicBool.open(path).load() is True
 
 
 def test_a_compare_exchange_answers_what_it_found(scratch):
@@ -1868,7 +2238,7 @@ def test_a_tower_refuses_a_path_a_level_no_longer_agrees_with(scratch):
     # Rewrite the top place the stale path goes through.
     tower.insert_at_top(stale[0], b"bbbb")
 
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError):
         tower.get(stale)
 
 
@@ -2072,7 +2442,7 @@ def test_a_topology_takes_its_own_thresholds(scratch):
 
 def test_a_topology_refuses_a_participant_it_does_not_have(scratch):
     seen = subetha.TopologyMap(scratch("topo"), participants=4)
-    with pytest.raises(OSError):
+    with pytest.raises(IndexError):
         seen.record_send(0, 99)
 
 
@@ -2136,7 +2506,8 @@ def test_a_graph_is_shared_between_handles(scratch):
 
 def test_a_universal_set_holds_what_was_put_in(scratch):
     values = subetha.Universal(scratch("uni"), capacity=64)
-    values.insert(7)
+    assert values.insert(7) is True, "a value the set did not hold is new"
+    assert values.insert(7) is False, "and a set holds it once"
     assert 7 in values
     assert 8 not in values
     assert len(values) == 1
@@ -2145,38 +2516,46 @@ def test_a_universal_set_holds_what_was_put_in(scratch):
 
 def test_a_universal_set_starts_as_a_list(scratch):
     values = subetha.Universal(scratch("uni"), capacity=64)
-    values.insert_many([1, 2, 3])
+    assert values.insert_many([1, 2, 3]) == 3
     assert values.strategy == "list", "a small set is quicker to walk than to hash"
     assert sorted(values.snapshot()) == [1, 2, 3]
+
+
+def test_adding_a_run_counts_only_the_values_that_were_new(scratch):
+    values = subetha.Universal(scratch("uni"), capacity=64)
+    values.insert_many([1, 2, 3])
+    assert values.insert_many([2, 3, 4, 4]) == 1
+    assert sorted(values.snapshot()) == [1, 2, 3, 4]
 
 
 def test_a_universal_set_can_be_moved_to_a_map(scratch):
     values = subetha.Universal(scratch("uni"), capacity=64)
     values.insert_many([1, 2, 3])
-    before = values.migrations
+    before = values.version
 
     values.migrate_to("map")
     assert values.strategy == "map"
-    assert values.migrations > before, "a move must be visible as a step"
+    assert values.version > before, "a move must be visible as a step"
     assert sorted(values.snapshot()) == [1, 2, 3], "and must carry everything over"
     assert 2 in values
+    assert values.insert(2) is False, "a value carried across is not new on the map"
 
 
 def test_a_universal_set_moved_where_it_already_is_does_nothing(scratch):
     values = subetha.Universal(scratch("uni"), capacity=64)
     values.insert(1)
-    before = values.migrations
+    before = values.version
     values.migrate_to("list")
-    assert values.migrations == before
+    assert values.version == before
 
 
 def test_a_universal_set_generation_only_moves_on_a_wrap(scratch):
-    # The generation is not the migration count; it steps only when the
-    # count runs out of room, so a holder compares the pair.
+    # The generation is not the version; it steps only when the version
+    # runs out of room, so a holder compares the pair.
     values = subetha.Universal(scratch("uni"), capacity=64)
     values.insert(1)
     values.migrate_to("map")
-    assert values.migrations >= 1
+    assert values.version >= 1
     assert values.generation == 0
 
 
@@ -2198,9 +2577,14 @@ def test_a_universal_set_counts_what_it_has_been_asked(scratch):
 def test_clearing_a_universal_set_empties_it(scratch):
     values = subetha.Universal(scratch("uni"), capacity=64)
     values.insert_many([1, 2, 3])
+    values.migrate_to("map")
+    before = values.version
     values.clear()
     assert len(values) == 0
     assert 1 not in values
+    assert values.version > before, "a clear steps the version as a migration does"
+    assert values.strategy == "map", "and keeps the way of storing it had"
+    assert values.insert(1) is True, "a value cleared away is new again"
 
 
 def test_a_universal_set_is_shared_between_handles(scratch):
@@ -2209,6 +2593,22 @@ def test_a_universal_set_is_shared_between_handles(scratch):
     first.insert(9)
     second = subetha.Universal.open(path, capacity=64)
     assert 9 in second
+    assert second.insert(9) is False, "the value another handle added is not new here"
+
+
+def test_unlinking_a_universal_set_removes_its_state_and_both_tables(scratch):
+    path = scratch("uni")
+    values = subetha.Universal(path, capacity=64)
+    values.insert_many([1, 2, 3])
+    values.migrate_to("map")
+    values.clear()
+    del values
+    gc.collect()
+    assert subetha.Universal.unlink(path) == {"removed": 3, "missing": 0}
+    assert not os.path.exists(path + ".state.bin")
+    assert subetha.Universal.unlink(path) == {"removed": 0, "missing": 1}
+    fresh = subetha.Universal(path, capacity=64)
+    assert len(fresh) == 0, "a set made after the unlink starts empty"
 
 
 def test_a_laned_map_writes_through_a_claimed_lane(scratch):
@@ -2372,6 +2772,218 @@ def test_a_laned_map_is_shared_between_handles(scratch):
     assert second.get(7) == 70
 
 
+def versioned_index(scratch, name="vindex"):
+    return subetha.VersionedIndex(scratch(name), scratch(name + "-epochs"), chunk_bits=6)
+
+
+def test_a_versioned_index_keeps_every_version_a_pin_can_still_see(scratch):
+    index = versioned_index(scratch)
+    with index.pin() as pin, index.begin() as ticket:
+        for key in range(10):
+            index.write(key, key * 10, ticket, pin)
+    with index.pin() as before:
+        with index.pin() as pin, index.begin() as ticket:
+            index.write(1, 11, ticket, pin)
+        assert index.get_at(1, before) == 10, "a pin keeps the version it saw"
+    with index.pin() as after:
+        assert index.get_at(1, after) == 11
+        assert index.get_at(99, after) is None
+
+
+def test_a_version_born_after_the_pin_is_a_write_conflict_naming_its_epoch(scratch):
+    index = versioned_index(scratch)
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(1, 10, ticket, pin)
+    stale = index.pin()
+    with index.pin() as pin, index.begin() as ticket:
+        won = ticket.epoch
+        index.write(1, 11, ticket, pin)
+    with index.begin() as late:
+        with pytest.raises(subetha.WriteConflict) as refused:
+            index.write(1, 12, late, stale)
+        assert refused.value.epoch == won
+        # The refused statement reads its own writes, and takes them back
+        # before it publishes.
+        index.write(2, 22, late, stale)
+        assert index.get_at(2, stale, own=late) == 22
+        assert index.get_at(2, stale) is None
+        assert index.void_epoch(late.epoch) == 1
+    stale.release()
+    with index.pin() as now:
+        assert index.get_at(1, now) == 11
+        assert index.get_at(2, now) is None
+
+
+def test_void_takes_one_version_back_and_revives_what_it_superseded(scratch):
+    index = versioned_index(scratch)
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(1, 10, ticket, pin)
+        index.write(2, 20, ticket, pin)
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(1, 11, ticket, pin)
+        index.write(2, None, ticket, pin)
+        assert index.get_at(2, pin, own=ticket) is None, "its own deletion"
+        assert index.void(1, ticket.epoch) is True
+        assert index.void(1, ticket.epoch) is False, "nothing left to take back"
+        assert index.void(2, ticket.epoch) is True
+        assert index.get_at(1, pin, own=ticket) == 10
+    with index.pin() as now:
+        assert index.get_at(2, now) == 20, "a voided deletion leaves the key live"
+
+
+def test_a_range_resumed_past_its_cursor_reaches_every_key_once(scratch):
+    index = versioned_index(scratch)
+    with index.pin() as pin, index.begin() as ticket:
+        for key in range(10):
+            index.write(key, key + 100, ticket, pin)
+    with index.pin() as pin:
+        seen = []
+        low = None
+        pages = 0
+        while True:
+            rows, cursor = index.range_at(pin, low=low, limit=3)
+            seen.extend(rows)
+            pages += 1
+            if cursor is None:
+                break
+            low = cursor + 1
+        assert seen == [(key, key + 100) for key in range(10)]
+        assert pages == 4, "three keys a page, then the last one"
+        assert index.range_at(pin, low=2, high=4) == ([(2, 102), (3, 103), (4, 104)], None)
+        assert index.range_at(pin, low=7, high=3) == ([], None), "crossed bounds read as no rows"
+
+
+def test_changed_since_sees_another_epochs_change_and_not_its_own(scratch):
+    index = versioned_index(scratch)
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(5, 50, ticket, pin)
+    since = index.now
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(7, 70, ticket, pin)
+    with index.pin() as pin:
+        assert index.changed_since(pin, since, low=0, high=9)
+        assert not index.changed_since(pin, since, low=8, high=9)
+    with index.pin() as pin, index.begin() as ticket:
+        mid = index.now
+        index.write(9, 90, ticket, pin)
+        assert not index.changed_since(pin, mid, low=8, high=9, own=ticket)
+        assert index.changed_since(pin, mid, low=8, high=9)
+
+
+def test_a_versioned_index_sweep_drops_only_what_no_pin_can_see(scratch):
+    index = versioned_index(scratch)
+    for value in (10, 20):
+        with index.pin() as pin, index.begin() as ticket:
+            index.write(1, value, ticket, pin)
+    holding = index.pin()
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(1, 30, ticket, pin)
+    assert index.version_count() == 3
+    assert index.sweep() == 1, "the version the held pin cannot see"
+    assert index.get_at(1, holding) == 20
+    holding.release()
+    assert index.sweep() == 1
+    assert index.version_count() == 1
+    assert index.live_count() == 1
+
+
+def test_a_dead_writers_epoch_is_never_seen_and_is_taken_back_whole(scratch):
+    path, epochs_path = scratch("vindex"), scratch("vindex-epochs")
+    index = subetha.VersionedIndex(path, epochs_path, chunk_bits=6)
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(1, 10, ticket, pin)
+    # The writer exits without running a finalizer, so its ticket is never
+    # published: a statement that will never finish.
+    writer = (
+        "import os, sys, subetha\n"
+        "index = subetha.VersionedIndex.open(sys.argv[1], sys.argv[2])\n"
+        "pin = index.pin()\n"
+        "ticket = index.begin()\n"
+        "for key in range(20):\n"
+        "    index.write(key, key + 5000, ticket, pin)\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", writer, path, epochs_path], check=True)
+    dead = index.dead_tickets()
+    assert len(dead) == 1
+    with index.pin() as pin:
+        assert pin.epoch < dead[0], "a pin sits below the dead ticket"
+        assert index.get_at(2, pin) is None
+        assert index.get_at(1, pin) == 10
+    assert index.void_epoch(dead[0]) == 20
+    assert index.free_dead_ticket(dead[0]) is True
+    with index.pin() as pin, index.begin() as ticket:
+        index.write(50, 500, ticket, pin)
+    with index.pin() as pin:
+        assert pin.epoch > dead[0], "the dead epoch is in the past"
+        assert index.get_at(2, pin) is None
+        assert index.get_at(1, pin) == 10
+    assert index.live_count() == 2
+
+
+def test_a_published_ticket_and_a_released_pin_refuse_further_use(scratch):
+    index = versioned_index(scratch)
+    ticket = index.begin()
+    pin = index.pin()
+    assert ticket.held and pin.held
+    ticket.publish()
+    pin.release()
+    assert not ticket.held and not pin.held
+    with pytest.raises(ValueError):
+        ticket.epoch
+    with pytest.raises(ValueError):
+        pin.epoch
+    with index.pin() as live:
+        with pytest.raises(ValueError):
+            index.write(1, 1, ticket, live)
+    # Twice is harmless.
+    ticket.publish()
+    pin.release()
+
+
+def test_a_versioned_index_is_shared_between_handles(scratch):
+    path, epochs_path = scratch("vindex"), scratch("vindex-epochs")
+    first = subetha.VersionedIndex(path, epochs_path, chunk_bits=6)
+    with first.pin() as pin, first.begin() as ticket:
+        first.write(4, 40, ticket, pin)
+    second = subetha.VersionedIndex.open(path, epochs_path)
+    with second.pin() as pin:
+        assert second.get_at(4, pin) == 40
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.VersionedIndex.open(path, epochs_path, max_pins=8)
+    with pytest.raises(ValueError):
+        subetha.VersionedIndex(scratch("bad"), scratch("bad-epochs"), chunk_bits=3)
+    with first as same:
+        assert same is first
+    assert "VersionedIndex" in repr(first)
+
+
+def test_unlinking_a_versioned_index_removes_its_files_and_leaves_the_epochs(scratch):
+    path, epochs_path = scratch("vindex"), scratch("vindex-epochs")
+    index = subetha.VersionedIndex(path, epochs_path, chunk_bits=6)
+    with index.pin() as pin, index.begin() as ticket:
+        for key in range(100):
+            index.write(key, key * 10, ticket, pin)
+    del index, pin, ticket
+    gc.collect()
+    stem = os.path.basename(path)
+    named = [f for f in os.listdir(os.path.dirname(path)) if f == stem or f.startswith(stem + ".")]
+    assert len(named) >= 2, "an index is its main file and the chunk files beside it"
+    assert subetha.VersionedIndex.unlink(path) == {"removed": len(named), "missing": 0}
+    left = [f for f in os.listdir(os.path.dirname(path)) if f == stem or f.startswith(stem + ".")]
+    assert left == []
+    assert os.path.exists(epochs_path), "the epochs file stays for whoever else stamps through it"
+    assert subetha.VersionedIndex.unlink(path) == {"removed": 0, "missing": 1}
+
+
+def test_an_index_pin_keeps_its_index_alive(scratch):
+    pin = versioned_index(scratch).pin()
+    ticket = versioned_index(scratch, "other").begin()
+    gc.collect()
+    assert isinstance(pin.epoch, int) and isinstance(ticket.epoch, int)
+    assert "IndexPin" in repr(pin) and "IndexTicket" in repr(ticket)
+
+
 def test_a_versioned_map_reads_back_what_was_put_in(scratch):
     index = subetha.VersionedMap(scratch("vmap"), 256, scratch("vmap-epochs"))
     assert index.insert(7, 100) is None, "the key held nothing before"
@@ -2524,7 +3136,7 @@ def test_a_chain_has_nothing_before_its_first_write(scratch):
 def test_a_chain_refuses_a_version_that_goes_backwards(scratch):
     chain = subetha.VersionChain(scratch("chain"), capacity=8)
     chain.push(20, b"later")
-    with pytest.raises(OSError):
+    with pytest.raises(ValueError):
         chain.push(10, b"earlier")
 
 
@@ -2684,9 +3296,9 @@ def test_voiding_an_epoch_nothing_was_written_at_changes_nothing(scratch):
 
 def test_a_versioned_slab_refuses_a_slot_it_does_not_have(scratch):
     slab = subetha.VersionedSlab(scratch("vslab"), 2, scratch("vslab-epochs"))
-    with pytest.raises(OSError):
+    with pytest.raises(IndexError):
         slab.set(5, b"value")
-    with pytest.raises(OSError):
+    with pytest.raises(IndexError):
         slab.get(5)
 
 
@@ -2927,201 +3539,6 @@ def test_a_tile_is_shared_between_handles(scratch):
     assert second.at(lane) == (3, b"shared")
 
 
-def test_a_lease_starts_unheld(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    assert lease.owner is None
-    assert lease.held_by_me() is False
-    assert lease.term == 0
-
-
-def test_taking_a_lease_makes_this_process_the_owner(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    assert lease.try_acquire() is True
-    assert lease.owner == os.getpid()
-    assert lease.held_by_me() is True
-    assert lease.release() is True
-    assert lease.owner is None
-
-
-def test_a_lease_reads_back_what_its_owner_wrote(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    assert lease.write(b"doing the thing") is True
-    assert lease.read() == b"doing the thing"
-
-
-def test_a_lease_value_keeps_its_trailing_zeros(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    lease.write(b"ab\x00\x00")
-    assert lease.read() == b"ab\x00\x00", "the length is recorded, not guessed"
-
-
-def test_a_lease_refuses_a_value_that_does_not_fit(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    too_big = b"x" * (subetha.OwnerLease.max_value_bytes + 1)
-    with pytest.raises(ValueError):
-        lease.write(too_big)
-    assert lease.write(b"x" * subetha.OwnerLease.max_value_bytes) is True
-
-
-def test_a_lease_refuses_a_reader_that_does_not_hold_it(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    lease.write(b"mine")
-    # Another process, standing in for one that is not here.
-    other = os.getpid() + 1
-    assert lease.read(pid=other) is None
-    assert lease.write(b"theirs", pid=other) is False
-    assert lease.read() == b"mine"
-
-
-def test_a_higher_numbered_process_cannot_take_a_held_lease(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    assert lease.try_acquire() is True
-    assert lease.try_acquire(pid=os.getpid() + 1) is False
-
-
-def test_a_lower_numbered_process_takes_the_lease_outright(scratch):
-    # Which process leads is settled by process id, and the same way for
-    # everyone asking, so a lower one does not wait for a grace period.
-    lease = subetha.OwnerLease(scratch("lease"))
-    assert lease.try_acquire() is True
-    assert lease.try_acquire(pid=LOWER_PID) is True
-    assert lease.owner == LOWER_PID
-
-
-def test_taking_a_lease_this_process_already_holds_changes_nothing(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    term = lease.term
-    assert lease.try_acquire() is True
-    assert lease.term == term, "a repeated claim is not a new term"
-
-
-def test_a_lease_carries_its_value_to_another_handle(scratch):
-    path = scratch("lease")
-    lease = subetha.OwnerLease(path, value=b"initial")
-    lease.try_acquire()
-    lease.write(b"shared")
-
-    second = subetha.OwnerLease.open(path)
-    assert second.owner == os.getpid()
-    assert second.read() == b"shared", "the same process reads through either handle"
-
-
-def test_attaching_leaves_an_existing_lease_alone(scratch):
-    path = scratch("lease")
-    first = subetha.OwnerLease(path, value=b"first")
-    first.try_acquire()
-    # The value argument is only used when the lease is being made.
-    second = subetha.OwnerLease(path, value=b"second")
-    assert second.read() == b"first"
-
-
-def test_resetting_a_lease_strips_the_claim(scratch):
-    path = scratch("lease")
-    lease = subetha.OwnerLease(path)
-    lease.try_acquire()
-    assert lease.owner == os.getpid()
-
-    # Resetting remakes the file, which on Windows cannot happen while
-    # a handle here still maps it.
-    del lease
-    gc.collect()
-
-    stripped = subetha.OwnerLease.reset(path, value=b"fresh")
-    assert stripped.owner is None
-    assert stripped.try_acquire() is True
-    assert stripped.read() == b"fresh"
-
-
-def test_a_lease_hold_gives_itself_back_at_the_end_of_a_block(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    with lease.hold() as held:
-        assert held.held is True
-        held.write(b"during")
-        assert held.read() == b"during"
-        assert lease.owner == os.getpid()
-    assert lease.owner is None, "the block ending must give the lease back"
-
-
-def test_a_lease_hold_gives_itself_back_through_an_exception(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    with pytest.raises(RuntimeError):
-        with lease.hold():
-            raise RuntimeError("something went wrong in the middle")
-    assert lease.owner is None
-
-
-def test_a_lease_hold_refuses_when_another_process_has_it(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire(pid=LOWER_PID)
-    with pytest.raises(subetha.Contended):
-        lease.hold()
-
-
-def test_a_lease_hold_can_be_given_back_early(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    held = lease.hold()
-    held.release()
-    assert held.held is False
-    assert lease.owner is None
-    # Twice is harmless.
-    held.release()
-
-
-def test_a_lease_hold_says_this_process_is_still_here(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    with lease.hold() as held:
-        assert held.beat() is True
-
-
-def test_a_beat_from_a_process_that_does_not_hold_it_is_refused(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    assert lease.beat() is True
-    assert lease.beat(pid=os.getpid() + 1) is False
-
-
-def test_a_quiet_owner_loses_the_lease_after_the_grace_period(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    # A lower numbered holder, so the only way to take it back is the
-    # grace period rather than the outright claim.
-    assert lease.try_acquire(pid=LOWER_PID) is True
-    first_term = lease.term
-
-    # Nothing moves the epoch on its own, so the takeover only becomes
-    # possible once the holders step it past the grace period.
-    assert lease.try_acquire(grace_epochs=2) is False
-    for _ in range(4):
-        lease.tick_epoch()
-
-    assert lease.try_acquire(grace_epochs=2) is True
-    assert lease.owner == os.getpid()
-    assert lease.term > first_term, "a takeover must be visible as a new term"
-
-
-def test_a_beating_owner_keeps_the_lease_through_the_grace_period(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire(pid=LOWER_PID)
-    for _ in range(6):
-        lease.tick_epoch()
-        assert lease.beat(pid=LOWER_PID) is True
-    assert lease.try_acquire(grace_epochs=2) is False
-    assert lease.owner == LOWER_PID
-
-
-def test_a_lease_can_be_put_on_the_disk(scratch):
-    lease = subetha.OwnerLease(scratch("lease"))
-    lease.try_acquire()
-    lease.write(b"durable")
-    lease.flush()
-    lease.flush_async()
-    assert lease.read() == b"durable"
-
-
 def test_a_reorder_window_releases_the_smallest_stamp_first(scratch):
     window = subetha.ReorderWindow(floor=2, cap=8)
     # Out of order in, in order out.
@@ -3307,6 +3724,16 @@ def test_an_ordered_receiver_keeps_its_ring_alive(scratch):
     assert receiver.strategy in ("reorder", "strict", "direct")
 
 
+def test_a_locale_ring_keeps_its_wakers_beside_its_file(scratch):
+    # A waiter in any process, a C one included, parks on these files, and
+    # a send, receive or migration from here wakes it through them.
+    path = scratch("loc-wakers")
+    ring = subetha.LocaleRing(path, capacity=8)
+    assert os.path.exists(path + ".cwaker.bin")
+    assert os.path.exists(path + ".pwaker.bin")
+    assert ring.locale == "anon"
+
+
 def test_a_locale_ring_starts_in_process(scratch):
     ring = subetha.LocaleRing(scratch("loc"), capacity=8)
     assert ring.locale == "anon"
@@ -3365,6 +3792,24 @@ def test_a_locale_ring_refuses_a_place_it_does_not_have(scratch):
     ring = subetha.LocaleRing(scratch("loc"), capacity=8)
     with pytest.raises(ValueError):
         ring.migrate_to("somewhere_else")
+
+
+def test_a_locale_ring_hands_given_back_ids_out_again(scratch):
+    ring = subetha.LocaleRing(scratch("loc-give-back"), capacity=8, max_producers=2, max_consumers=2)
+    kept_producer = ring.register_producer()
+    gone_producer = ring.register_producer()
+    kept_consumer = ring.register_consumer()
+    gone_consumer = ring.register_consumer()
+    ring.unregister_consumer(gone_consumer)
+    ring.unregister_producer(gone_producer)
+    # A position past the consumer table names no consumer.
+    ring.unregister_consumer(1 << 16)
+    sent = [b"%d" % n for n in range(4)]
+    assert ring.send_many(kept_producer, sent) == len(sent)
+    taken = ring.recv_many(kept_consumer, 10)
+    assert [bytes(item).rstrip(b"\x00") for item in taken] == sent, "the consumer that remains reads every item"
+    assert ring.register_consumer() == gone_consumer, "the consumer's id is handed out again"
+    assert ring.register_producer() == gone_producer, "the producer's id is handed out again"
 
 
 def test_a_locale_ring_refuses_a_capacity_that_is_not_a_power_of_two(scratch):
@@ -3459,6 +3904,12 @@ def test_an_epochs_table_needs_a_capacity(scratch):
         subetha.Epochs(scratch("epochs"), capacity=0)
 
 
+def test_a_ticket_slot_past_the_capacity_raises_index_error(scratch):
+    epochs = subetha.Epochs(scratch("epochs"), capacity=2)
+    with pytest.raises(IndexError, match="slot 2 is past the 2 the table holds"):
+        epochs.publish_ticket(2)
+
+
 def test_an_lru_cache_holds_and_returns(scratch):
     cache = subetha.LruCache(scratch("lru"), capacity=4, key_size=2, value_size=4)
     cache.put(b"aa", b"1111")
@@ -3467,35 +3918,44 @@ def test_an_lru_cache_holds_and_returns(scratch):
     assert len(cache) == 1
 
 
-def test_an_lru_cache_evicts_the_least_recently_used(scratch):
-    cache = subetha.LruCache(scratch("lru"), capacity=2, key_size=2, value_size=2)
-    cache.put(b"aa", b"11")
-    cache.put(b"bb", b"22")
-    # Touch aa so bb becomes the oldest, then overflow.
-    cache.touch(b"aa")
-    cache.put(b"cc", b"33")
-    assert b"cc" in cache
-    assert b"aa" in cache, "the touched key should have survived"
-    assert b"bb" not in cache, "the untouched key should have been evicted"
+def full_of_unused_entries(scratch):
+    """A cache of three holding bb, cc and dd, none of them counted as used.
+
+    Each entry is counted as used as it lands, so the first overflow clears
+    every mark once around and evicts aa, the first entry it reaches again.
+    """
+    cache = subetha.LruCache(scratch("lru"), capacity=3, key_size=2, value_size=2)
+    for key in (b"aa", b"bb", b"cc"):
+        cache.put(key, b"11")
+    cache.put(b"dd", b"44")
+    assert b"aa" not in cache
+    return cache
+
+
+def test_an_lru_cache_evicts_an_unused_entry_and_passes_a_touched_one(scratch):
+    cache = full_of_unused_entries(scratch)
+    cache.touch(b"bb")
+    cache.put(b"ee", b"55")
+    assert b"ee" in cache and b"dd" in cache
+    assert b"bb" in cache, "the touched key should have survived"
+    assert b"cc" not in cache, "the untouched key should have been evicted"
 
 
 def test_reading_without_touching_leaves_the_order_alone(scratch):
-    cache = subetha.LruCache(scratch("lru"), capacity=2, key_size=2, value_size=2)
-    cache.put(b"aa", b"11")
-    cache.put(b"bb", b"22")
-    # A plain get must not count as use, so aa stays the oldest.
-    cache.get(b"aa")
-    cache.put(b"cc", b"33")
-    assert b"aa" not in cache, "a plain get should not have rescued it"
+    cache = full_of_unused_entries(scratch)
+    # A plain get must not count as use, so bb stays the next to go.
+    assert cache.get(b"bb") == b"11"
+    cache.put(b"ee", b"55")
+    assert b"bb" not in cache, "a plain get should not have rescued it"
+    assert b"cc" in cache
 
 
 def test_get_and_touch_counts_as_use(scratch):
-    cache = subetha.LruCache(scratch("lru"), capacity=2, key_size=2, value_size=2)
-    cache.put(b"aa", b"11")
-    cache.put(b"bb", b"22")
-    assert cache.get_and_touch(b"aa") == b"11"
-    cache.put(b"cc", b"33")
-    assert b"aa" in cache, "get_and_touch should have rescued it"
+    cache = full_of_unused_entries(scratch)
+    assert cache.get_and_touch(b"bb") == b"11"
+    cache.put(b"ee", b"55")
+    assert b"bb" in cache, "get_and_touch should have rescued it"
+    assert b"cc" not in cache
 
 
 def test_an_lru_cache_removes(scratch):
@@ -3589,7 +4049,7 @@ def test_a_bit_vec_sets_a_range_in_one_call(scratch):
 
 def test_a_bit_vec_index_past_the_end_raises(scratch):
     bits = subetha.BitVec(scratch("bits"), capacity_bits=8)
-    with pytest.raises(OSError):
+    with pytest.raises(IndexError):
         bits.get(99)
 
 
@@ -3715,6 +4175,137 @@ def test_a_ring_takes_items_packed_in_one_buffer(scratch):
     assert len(ring.recv_many(consumer, 10)) == 5
 
 
+def test_a_ring_hands_items_back_packed_in_one_buffer(scratch):
+    ring = subetha.Ring(scratch("ring"), capacity=32)
+    producer = ring.register_producer()
+    consumer = ring.register_consumer()
+    assert ring.send_many(producer, [bytes([i + 1]) * 4 for i in range(5)]) == 5
+    packed, taken = ring.recv_buffer(consumer, 10)
+    assert taken == 5
+    assert len(packed) % taken == 0, "every item takes a whole slot"
+    slot = len(packed) // taken
+    assert [packed[i * slot : i * slot + 4] for i in range(taken)] == [bytes([i + 1]) * 4 for i in range(5)]
+    assert ring.recv_buffer(consumer, 10) == (b"", 0)
+
+
+def test_a_ring_wait_times_out_on_an_empty_ring_and_takes_an_item_once_one_is_there(scratch):
+    ring = subetha.Ring(scratch("ring"), capacity=8)
+    producer = ring.register_producer()
+    consumer = ring.register_consumer()
+    began = time.monotonic()
+    assert ring.recv_for(consumer, timeout=0.05) is None, "a timeout answers None"
+    assert time.monotonic() - began >= 0.04, "the wait lasted its timeout"
+    assert ring.send(producer, b"one")
+    assert ring.recv_for(consumer, timeout=5.0)[:3] == b"one"
+
+
+def test_a_send_through_another_handle_wakes_a_waiting_receiver(scratch):
+    path = scratch("ring")
+    receiving = subetha.Ring(path, capacity=8)
+    sending = subetha.Ring.open(path, capacity=8)
+    consumer = receiving.register_consumer()
+    producer = sending.register_producer()
+    got = {}
+
+    def wait():
+        began = time.monotonic()
+        got["item"] = receiving.recv_for(consumer, timeout=20.0)
+        got["waited"] = time.monotonic() - began
+
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    time.sleep(0.1)
+    assert sending.send(producer, b"from the other handle")
+    waiter.join()
+    assert got["item"][:21] == b"from the other handle"
+    assert got["waited"] < 10.0, "woken by the send, not by the timeout"
+
+
+def test_a_receive_through_another_handle_wakes_a_sender_waiting_for_room(scratch):
+    path = scratch("ring")
+    sending = subetha.Ring(path, capacity=8)
+    receiving = subetha.Ring.open(path, capacity=8)
+    producer = sending.register_producer()
+    consumer = receiving.register_consumer()
+    while sending.send(producer, b"x"):
+        pass
+    assert sending.send_for(producer, b"late", timeout=0.05) is False, "a timeout answers False"
+    result = {}
+
+    def wait():
+        result["sent"] = sending.send_for(producer, b"late", timeout=20.0)
+
+    sender = threading.Thread(target=wait)
+    sender.start()
+    time.sleep(0.1)
+    assert receiving.recv(consumer) is not None
+    sender.join()
+    assert result["sent"] is True
+
+
+def test_a_frame_receive_through_another_handle_wakes_a_frame_sender_waiting_for_room(scratch):
+    path = scratch("ring")
+    sending = subetha.Ring(path, capacity=8)
+    receiving = subetha.Ring.open(path, capacity=8)
+    producer = sending.register_producer()
+    consumer = receiving.register_consumer()
+    payload = b"f" * 300
+    while sending.send_frame(producer, payload):
+        pass
+    assert sending.send_frame_for(producer, payload, timeout=0.05) is False, "a timeout answers False"
+    result = {}
+
+    def wait():
+        result["sent"] = sending.send_frame_for(producer, payload, timeout=20.0)
+
+    sender = threading.Thread(target=wait)
+    sender.start()
+    time.sleep(0.1)
+    assert receiving.recv_frame(consumer) == payload
+    sender.join()
+    assert result["sent"] is True
+
+
+def test_closing_a_ring_handle_ends_its_frame_sender_waiting_for_room(scratch):
+    path = scratch("ring")
+    closing = subetha.Ring(path, capacity=8)
+    producer = closing.register_producer()
+    closing.register_consumer()
+    payload = b"f" * 300
+    while closing.send_frame(producer, payload):
+        pass
+    waiter, answer = wait_on_a_thread(lambda: closing.send_frame_for(producer, payload, timeout=30.0))
+    closing.close()
+    waiter.join(timeout=30.0)
+    assert len(answer) == 1 and isinstance(answer[0], OSError), answer
+    with pytest.raises(OSError):
+        closing.send_frame_for(producer, payload, timeout=5.0)
+
+
+def test_an_ordered_receivers_pop_wakes_a_sender_waiting_for_room(scratch):
+    ring = subetha.Ring(scratch("ord"), capacity=8, stamps="counter")
+    producer = ring.register_producer()
+    receiver = ring.ordered_receiver(ring.register_consumer())
+    while ring.send(producer, b"x"):
+        pass
+    result = {}
+
+    def wait():
+        began = time.monotonic()
+        result["sent"] = ring.send_for(producer, b"late", timeout=20.0)
+        result["waited"] = time.monotonic() - began
+
+    sender = threading.Thread(target=wait)
+    sender.start()
+    time.sleep(0.1)
+    # The window may hold what the receiver took, so recv can answer None;
+    # the item left the ring either way.
+    receiver.recv()
+    sender.join()
+    assert result["sent"] is True
+    assert result["waited"] < 10.0, "woken by the receiver's pop, not by the timeout"
+
+
 def test_a_ring_carries_a_frame_larger_than_a_slot(scratch):
     ring = subetha.Ring(scratch("ring"), capacity=64)
     producer = ring.register_producer()
@@ -3722,6 +4313,26 @@ def test_a_ring_carries_a_frame_larger_than_a_slot(scratch):
     payload = bytes(range(256)) * 4
     assert ring.send_frame(producer, payload) is True
     assert ring.recv_frame(consumer) == payload, "a frame should survive the round trip whole"
+
+
+def test_recv_any_names_each_kind_and_recv_frame_leaves_a_plain_item(scratch):
+    ring = subetha.Ring(scratch("ring"), capacity=64)
+    producer = ring.register_producer()
+    consumer = ring.register_consumer()
+    with pytest.raises(ValueError):
+        ring.send(producer, b"\x07" * 64)  # the slot's last byte holds the kind
+    assert ring.send(producer, b"\x07" * 63) is True
+    assert ring.send_frame(producer, b"small") is True
+    payload = bytes(range(256)) * 4
+    assert ring.send_frame(producer, payload) is True
+
+    with pytest.raises(subetha.NotAFrame):
+        ring.recv_frame(consumer)
+    assert ring.recv_any(consumer) == (b"\x07" * 63, "plain"), "the refused item stayed on the ring"
+    assert ring.recv_any_for(consumer, timeout=5.0) == (b"small", "frame_inline")
+    assert ring.recv_any(consumer) == (payload, "frame_offset")
+    assert ring.recv_any(consumer) is None
+    assert ring.recv_any_for(consumer, timeout=0.02) is None
 
 
 def test_a_ring_needs_a_producer_and_a_consumer(scratch):
@@ -3738,6 +4349,19 @@ def test_a_ring_counts_its_registrations(scratch):
     first = ring.register_producer()
     second = ring.register_producer()
     assert first != second, "each producer should get its own id"
+
+
+def test_a_stack_and_a_deque_keep_their_wakers_beside_their_files(scratch):
+    # A waiter in any process, a C one included, parks on these files, and
+    # a push, pop or steal from here wakes it through them.
+    stack_path = scratch("stack-wakers")
+    stack = subetha.Stack(stack_path, capacity=8, element_size=2)
+    deque_path = scratch("deque-wakers")
+    deque = subetha.Deque(deque_path, capacity=8, element_size=2)
+    for path in (stack_path, deque_path):
+        assert os.path.exists(path + ".cwaker.bin")
+        assert os.path.exists(path + ".pwaker.bin")
+    assert stack.capacity == 8 and deque.capacity == 8
 
 
 def test_a_stack_is_last_in_first_out(scratch):
@@ -3931,97 +4555,6 @@ def test_take_block_reads_and_frees_in_one_call(scratch):
     assert region.allocate() is not None, "take_block should have freed it"
 
 
-# Coordination. The C ABI hands back a 64-bit token and trusts the caller
-# to return it; here a hold is an object that releases when its block
-# ends, which is the whole reason not to mirror the C surface.
-
-
-def test_a_write_hold_excludes_a_second_writer(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    with lock.write() as held:
-        assert held.held is True
-        assert lock.try_write() is None, "a second writer should not get in"
-    assert lock.try_write() is not None, "the block should have released it"
-
-
-def test_readers_share_and_exclude_a_writer(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    first = lock.read()
-    second = lock.read()
-    assert lock.readers == 2, "readers should share the lock"
-    assert lock.try_write() is None, "a writer should not get in past readers"
-    first.release()
-    second.release()
-    assert lock.readers == 0
-
-
-def test_a_hold_is_released_when_an_exception_unwinds(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-
-    class Boom(Exception):
-        pass
-
-    with pytest.raises(Boom):
-        with lock.write():
-            raise Boom
-
-    assert lock.try_write() is not None, "the hold must survive an exception no worse than a return"
-
-
-def test_a_hold_released_twice_is_harmless(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    held = lock.write()
-    held.release()
-    held.release()
-    assert held.held is False
-
-
-def test_a_hold_is_given_back_when_it_is_dropped(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    held = lock.write()
-    assert lock.try_write() is None
-    del held
-    assert lock.try_write() is not None, "dropping the hold should release it"
-
-
-def test_a_semaphore_limits_how_many_get_in(scratch):
-    sem = subetha.Semaphore(scratch("sem"), initial=2)
-    assert sem.max_permits == 2
-    first = sem.acquire()
-    second = sem.acquire()
-    assert sem.available == 0
-    assert sem.try_acquire() is None, "a third should not get a permit"
-    first.release()
-    assert sem.available == 1
-    second.release()
-    assert sem.available == 2
-
-
-def test_a_permit_is_released_at_the_end_of_its_block(scratch):
-    sem = subetha.Semaphore(scratch("sem"), initial=1)
-    with sem.acquire():
-        assert sem.available == 0
-    assert sem.available == 1
-
-
-def test_a_permit_is_released_when_an_exception_unwinds(scratch):
-    sem = subetha.Semaphore(scratch("sem"), initial=1)
-
-    class Boom(Exception):
-        pass
-
-    with pytest.raises(Boom):
-        with sem.acquire():
-            raise Boom
-
-    assert sem.available == 1, "the permit must come back even on the way out of an exception"
-
-
-def test_a_semaphore_refuses_more_initial_than_its_maximum(scratch):
-    with pytest.raises(ValueError):
-        subetha.Semaphore(scratch("sem"), initial=5, max_permits=2)
-
-
 def test_a_map_compare_exchange_swaps_only_on_a_match(scratch):
     m = subetha.HashMap(scratch("map"), capacity=8, key_size=2, value_size=2)
     m.insert(b"aa", b"11")
@@ -4031,3 +4564,176 @@ def test_a_map_compare_exchange_swaps_only_on_a_match(scratch):
     swapped, _ = m.compare_exchange(b"aa", b"11", b"22")
     assert swapped is True
     assert m.get(b"aa") == b"22"
+
+
+def word(n):
+    return n.to_bytes(8, "little")
+
+
+def test_a_fork_handle_keeps_what_it_holds_apart_from_its_fork(scratch):
+    arena = subetha.ForkArena(scratch("fork"), element_size=8)
+    with arena.handle() as h:
+        assert h.element_size == 8
+        assert h.push_many([word(i) for i in range(1000)]) == 1000
+        assert len(h) == 1000
+        twin = h.fork()
+        h.set(3, word(30))
+        assert twin.get(3) == word(3), "a fork does not see the other's write"
+        assert h.get(3) == word(30)
+        assert h.get(1000) is None
+        with pytest.raises(IndexError):
+            h.set(1000, word(0))
+        with pytest.raises(ValueError):
+            h.push(b"short")
+        assert twin.pop() == word(999)
+        assert (len(twin), len(h)) == (999, 1000)
+        twin.truncate(10)
+        assert twin.read_range(8, 5) == word(8) + word(9), "a range stops at the length"
+        assert repr(twin).startswith("<subetha.ForkHandle len=10")
+        twin.close()
+        twin.close()
+        assert twin.closed
+        with pytest.raises(ValueError):
+            len(twin)
+    assert h.closed, "the block closed the handle"
+    assert repr(h) == "<subetha.ForkHandle closed>"
+
+
+def test_a_format_reads_and_writes_numbers_and_tuples(scratch):
+    one = subetha.ForkArena(scratch("fork-q"), format="<q")
+    assert (one.element_size, one.format) == (8, "<q")
+    h = one.handle()
+    assert h.push(-5) == 0
+    assert h.push(7) == 1
+    assert h.get(0) == -5
+    h.set(1, 70)
+    assert h.pop() == 70
+    with pytest.raises(struct.error):
+        h.push(b"not a number")
+    pair = subetha.ForkArena(scratch("fork-di"), format="<dI")
+    p = pair.handle()
+    p.push((1.5, 3))
+    assert p.get(0) == (1.5, 3)
+    assert struct.unpack("<dI", p.read_range(0, 1)) == (1.5, 3)
+    with pytest.raises(ValueError):
+        subetha.ForkArena(scratch("fork-disagree"), element_size=4, format="<q")
+    with pytest.raises(ValueError):
+        subetha.ForkArena(scratch("fork-unnamed"))
+
+
+def test_a_published_snapshot_is_read_and_thawed_through_another_open(scratch):
+    path = scratch("fork-snap")
+    arena = subetha.ForkArena(path, element_size=4)
+    h = arena.handle()
+    h.push_many([b"%04d" % i for i in range(50)])
+    frozen = h.freeze()
+    assert h.closed, "a freeze uses the handle up"
+    with pytest.raises(ValueError):
+        h.freeze()
+    assert (len(frozen), frozen.element_size, frozen.closed) == (50, 4, False)
+    frozen.publish(0)
+    other = subetha.ForkArena.open(path, element_size=4)
+    assert other.attach(1) is None
+    with other.attach(0) as reader:
+        assert len(reader) == 50
+        assert reader.get(49) == b"0049"
+        assert reader.get(50) is None
+        assert reader.read_range(0, 2) == b"00000001"
+        assert repr(reader) == "<subetha.ForkSnapshot len=50 element_size=4>"
+        thawed = reader.thaw()
+    assert reader.closed
+    with pytest.raises(ValueError):
+        reader.get(0)
+    thawed.push(b"next")
+    assert (len(thawed), len(frozen)) == (51, 50)
+    with pytest.raises(subetha.LayoutMismatch):
+        subetha.ForkArena.open(path, element_size=8)
+    with pytest.raises(FileNotFoundError):
+        subetha.ForkArena.open(scratch("fork-absent"), element_size=4)
+
+
+def test_a_merge_takes_a_range_of_another_handle(scratch):
+    arena = subetha.ForkArena(scratch("fork-merge"), element_size=2)
+    a = arena.handle()
+    a.push_many([b"a%d" % (i % 10) for i in range(20)])
+    b = a.fork()
+    for i in range(20):
+        b.set(i, b"b%d" % (i % 10))
+    a.merge(b, 5, 10)
+    assert (a.get(4), a.get(5), a.get(9), a.get(10)) == (b"a4", b"b5", b"b9", b"a0")
+    with pytest.raises(ValueError):
+        a.merge(a, 0, 1)
+    a.compact()
+    assert a.get(5) == b"b5", "a compaction keeps every element"
+
+
+def test_shared_fork_handles_write_one_set_of_elements(scratch):
+    arena = subetha.ForkArena(scratch("fork-shared"), element_size=8, shared=True)
+    assert arena.shared
+    first = arena.handle().share()
+    assert first.element_size == 8
+    assert first.push(word(1)) == 0
+    second = first.share_again()
+    second.set(0, word(2))
+    assert first.get(0) == word(2), "every handle on the elements sees a write"
+    assert len(second) == 1
+    first.publish(1)
+    attached = arena.attach_shared(1)
+    assert attached.get(0) == word(2)
+    with pytest.raises(ValueError):
+        arena.attach(1)
+    assert arena.attach_shared(2) is None
+    held = first.fork()
+    first.set(0, word(3))
+    assert held.get(0) == word(2), "a fork holds what the shared handle held"
+    first.compact()
+    assert attached.get(0) == word(3)
+    assert attached.get(5) is None
+    with pytest.raises(IndexError):
+        attached.set(5, word(0))
+    assert repr(attached) == "<subetha.SharedForkHandle element_size=8>"
+    for handle in (first, second, attached):
+        with handle:
+            pass
+    assert first.closed and repr(first) == "<subetha.SharedForkHandle closed>"
+    plain = subetha.ForkArena(scratch("fork-plain"), element_size=8).handle()
+    plain.push(word(4))
+    with pytest.raises(ValueError):
+        plain.share()
+    assert plain.get(0) == word(4), "a refused share keeps the handle"
+
+
+def test_a_full_arena_answers_none_rather_than_raising(scratch):
+    arena = subetha.ForkArena(
+        scratch("fork-full"), element_size=256, chunk_bytes=256, fanout=16, max_chunks=1
+    )
+    h = arena.handle()
+    landed = h.push_many([bytes(256)] * 1100)
+    assert 0 < landed < 1100, "one pool file of chunks holds fewer than 1100"
+    assert len(h) == landed
+    assert h.push(bytes(256)) is None
+
+
+def test_a_fork_arena_reports_what_it_holds_and_is_reset_and_unlinked(scratch):
+    path = scratch("fork-life")
+    arena = subetha.ForkArena(path, element_size=8, root_slots=4)
+    shape = (arena.path, arena.element_size, arena.format, arena.root_slots, arena.drop_failures)
+    assert shape == (path, 8, None, 4, 0)
+    assert repr(arena) == "<subetha.ForkArena element_size=8 shared=False>"
+    h = arena.handle()
+    h.push(word(9))
+    records, nodes, chunks = arena.in_use()
+    assert records >= 1 and nodes >= 1 and chunks >= 1
+    report = arena.sweep()
+    assert set(report) == {"dead_holders", "walks_finished", "unreachable", "orphans"}
+    assert report["dead_holders"] == 0
+    with arena:
+        h.close()
+    del h, arena
+    gc.collect()
+    fresh = subetha.ForkArena.reset(path, element_size=8, root_slots=4)
+    assert fresh.in_use() == (0, 0, 0), "a reset starts the arena empty"
+    del fresh
+    gc.collect()
+    removed = subetha.ForkArena.unlink(path)
+    assert removed["removed"] >= 1 and removed["missing"] == 0

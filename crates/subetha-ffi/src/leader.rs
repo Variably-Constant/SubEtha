@@ -9,8 +9,8 @@
 //! live processes always agrees on which of them deserves the role, and
 //! it takes one compare-exchange rather than a quorum.
 //!
-//! As with `subetha_owner_lease_*`, nothing advances the epoch on its
-//! own: something calls `subetha_leader_tick_epoch` at whatever rate it
+//! Nothing advances the epoch on its own: something calls
+//! `subetha_leader_tick_epoch` at whatever rate it
 //! wants a departed leader noticed at, and a leader keeps the role by
 //! calling `subetha_leader_beat` faster than that. The election term goes
 //! up on every handover, so a follower watching for a change in
@@ -58,6 +58,13 @@ pub struct subetha_leader_stats {
 pub(crate) struct LeaderObject {
     election: SharedLeaderElection,
     mode: u32,
+}
+
+impl LeaderObject {
+    /// The election as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.election
+    }
 }
 
 impl LeaderObject {
@@ -135,7 +142,7 @@ pub unsafe extern "C" fn subetha_leader_create(path: *const c_char, mode: u32, o
 }
 
 /// Attach to the election another process created at `path`; the file
-/// must exist. `SUBETHA_E_RING_IO` names an absent file.
+/// must exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -302,6 +309,24 @@ pub unsafe extern "C" fn subetha_leader_unlink(path: *const c_char, report: *mut
         let mut found = UnlinkReport::default();
         found.remove(path);
         unsafe { finish_unlink(found, report) }
+    })
+}
+
+/// This process's id, which is what a leadership claim and a heartbeat
+/// slot are made by. A C caller can reach its own platform's call for
+/// this; it is here so a program using the ABI needs nothing else.
+///
+/// # Safety
+/// `out` is a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn subetha_current_pid(out: *mut u32) -> i32 {
+    entry(|| {
+        if out.is_null() {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
+        }
+        // SAFETY: checked non-null; the caller guarantees it is writable.
+        unsafe { *out = std::process::id() };
+        SUBETHA_OK
     })
 }
 

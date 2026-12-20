@@ -35,7 +35,9 @@
 //! reservation instead of reading past it.
 
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::process_identity;
 
 /// A slot nothing holds.
 pub const HOLDER_FREE: u64 = 0;
@@ -50,9 +52,11 @@ pub const HOLDER_RESERVED: u64 = u64::MAX;
 pub struct HolderSlot {
     /// [`HOLDER_FREE`], [`HOLDER_RESERVED`], or the caller's payload.
     pub state: AtomicU64,
-    /// The process that claimed it, for the dead-holder reap.
-    pub owner_pid: AtomicU32,
-    _pad: [u8; 52],
+    /// The holder word (pid and process start stamp, see
+    /// `process_identity`) of the process that claimed it, for the
+    /// dead-holder reap; zero while the slot is free or mid-claim.
+    pub owner: AtomicU64,
+    _pad: [u8; 48],
 }
 
 const _: () = {
@@ -95,9 +99,16 @@ impl HolderTable {
         self.capacity
     }
 
+    /// The slot at index `i`.
+    ///
+    /// # Panics
+    /// If `i` is not below the capacity, in every build: past it the
+    /// offset leaves the table.
     #[inline]
     pub fn slot(&self, i: usize) -> &HolderSlot {
-        debug_assert!(i < self.capacity);
+        assert!(i < self.capacity, "slot {i} is past the {} the table holds", self.capacity);
+        // SAFETY: `i` is below the capacity, and `from_ptr`'s caller vouched
+        // for that many slots at `base`.
         unsafe { &*self.base.add(i) }
     }
 
@@ -110,7 +121,7 @@ impl HolderTable {
     /// reservation left standing blocks [`try_fold`](Self::try_fold)
     /// until the holder's process is found gone.
     pub fn reserve(&self) -> Option<usize> {
-        let pid = std::process::id();
+        let me = process_identity::current();
         for i in 0..self.capacity {
             let slot = self.slot(i);
             if slot.state.load(Ordering::Acquire) != HOLDER_FREE {
@@ -126,7 +137,7 @@ impl HolderTable {
                 )
                 .is_ok()
             {
-                slot.owner_pid.store(pid, Ordering::Release);
+                slot.owner.store(me, Ordering::Release);
                 return Some(i);
             }
         }
@@ -137,7 +148,8 @@ impl HolderTable {
     ///
     /// # Panics
     /// If `payload` is [`HOLDER_FREE`] or [`HOLDER_RESERVED`], which
-    /// would make a held slot read as free or as forever-forming.
+    /// would make a held slot read as free or as forever-forming, or if
+    /// `slot` is not below the capacity.
     pub fn publish(&self, slot: usize, payload: u64) {
         assert!(
             payload != HOLDER_FREE && payload != HOLDER_RESERVED,
@@ -148,7 +160,15 @@ impl HolderTable {
 
     /// Claim a slot and publish `payload` in one step, for a caller
     /// whose payload does not depend on anything read between the two.
+    ///
+    /// # Panics
+    /// If `payload` is [`HOLDER_FREE`] or [`HOLDER_RESERVED`], as
+    /// [`publish`](Self::publish) does, before any slot is reserved.
     pub fn claim(&self, payload: u64) -> Option<usize> {
+        assert!(
+            payload != HOLDER_FREE && payload != HOLDER_RESERVED,
+            "payload {payload} collides with a reserved state"
+        );
         let i = self.reserve()?;
         self.publish(i, payload);
         Some(i)
@@ -164,7 +184,8 @@ impl HolderTable {
     ///
     /// # Panics
     /// If `payload` is [`HOLDER_FREE`] or [`HOLDER_RESERVED`], as
-    /// [`publish`](Self::publish) does.
+    /// [`publish`](Self::publish) does, or if `i` is not below the
+    /// capacity.
     pub fn try_claim_slot(&self, i: usize, payload: u64) -> bool {
         assert!(
             payload != HOLDER_FREE && payload != HOLDER_RESERVED,
@@ -181,15 +202,18 @@ impl HolderTable {
         {
             return false;
         }
-        slot.owner_pid.store(std::process::id(), Ordering::Release);
+        slot.owner.store(process_identity::current(), Ordering::Release);
         slot.state.store(payload, Ordering::Release);
         true
     }
 
     /// Return a slot to the table.
+    ///
+    /// # Panics
+    /// If `slot` is not below the capacity.
     pub fn release(&self, slot: usize) {
         let s = self.slot(slot);
-        s.owner_pid.store(0, Ordering::Release);
+        s.owner.store(0, Ordering::Release);
         s.state.store(HOLDER_FREE, Ordering::Release);
     }
 
@@ -200,18 +224,21 @@ impl HolderTable {
     /// frees it this way without freeing a holder that claimed the slot
     /// since. Returns whether it freed the slot.
     ///
-    /// The pid goes to zero first, which marks the slot mid-claim: a reap
+    /// The owner goes to zero first, which marks the slot mid-claim: a reap
     /// leaves it alone, and no claim can start while its state is held.
     /// The state is then freed only if it is still `payload`; otherwise
-    /// the pid is put back.
+    /// the owner is put back.
+    ///
+    /// # Panics
+    /// If `slot` is not below the capacity.
     pub fn release_if(&self, slot: usize, pid: u32, payload: u64) -> bool {
         if pid == 0 || payload == HOLDER_FREE || payload == HOLDER_RESERVED {
             return false;
         }
         let s = self.slot(slot);
-        if s.owner_pid
-            .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        let owner = s.owner.load(Ordering::Acquire);
+        if process_identity::holder_pid(owner) != pid
+            || s.owner.compare_exchange(owner, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
         {
             return false;
         }
@@ -221,18 +248,21 @@ impl HolderTable {
         {
             return true;
         }
-        // The same process holds the slot under another payload. The pid
+        // The same process holds the slot under another payload. The owner
         // goes back unless a claim that followed the holder's own release
         // has already stamped its own.
         let _restored = s
-            .owner_pid
-            .compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+            .owner
+            .compare_exchange(0, owner, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
         false
     }
 
     /// The payload a slot holds, or `None` if it is free or still
     /// forming.
+    ///
+    /// # Panics
+    /// If `slot` is not below the capacity.
     pub fn payload(&self, slot: usize) -> Option<u64> {
         match self.slot(slot).state.load(Ordering::Acquire) {
             HOLDER_FREE | HOLDER_RESERVED => None,
@@ -271,8 +301,10 @@ impl HolderTable {
     /// many went.
     ///
     /// A slot outlives its process only when that process died holding
-    /// it, so it names a holder that will never release. A slot claimed
-    /// but not yet stamped with a pid is mid-claim, not dead, and is
+    /// it, so it names a holder that will never release. The holder is
+    /// judged by its pid and the start its claim recorded, so a pid the
+    /// system has handed to another process reads as gone. A slot claimed
+    /// but not yet stamped with an owner is mid-claim, not dead, and is
     /// left alone.
     pub fn reap_dead(&self) -> usize {
         let mut freed = 0;
@@ -282,8 +314,8 @@ impl HolderTable {
             if state == HOLDER_FREE {
                 continue;
             }
-            let pid = slot.owner_pid.load(Ordering::Acquire);
-            if pid == 0 || crate::peer_directory::process_alive(pid) {
+            let owner = slot.owner.load(Ordering::Acquire);
+            if owner == 0 || !process_identity::holder_gone(owner) {
                 continue;
             }
             if slot
@@ -321,12 +353,31 @@ mod tests {
         let mut buf: Vec<HolderSlot> = (0..capacity)
             .map(|_| HolderSlot {
                 state: AtomicU64::new(HOLDER_FREE),
-                owner_pid: AtomicU32::new(0),
-                _pad: [0; 52],
+                owner: AtomicU64::new(0),
+                _pad: [0; 48],
             })
             .collect();
         let table = unsafe { HolderTable::from_ptr(buf.as_mut_ptr() as *const u8, capacity) };
         Backing { _buf: buf, table }
+    }
+
+    /// A slot past the capacity panics in every build rather than reading
+    /// past the slots.
+    #[test]
+    #[should_panic(expected = "slot 4 is past the 4 the table holds")]
+    fn a_slot_past_the_capacity_panics_rather_than_leaving_the_table() {
+        let b = backing(4);
+        b.table.release(4);
+    }
+
+    /// A claim with a payload the table keeps for itself is refused before
+    /// it reserves anything, so the refusal leaves no slot held.
+    #[test]
+    fn a_claim_refused_for_its_payload_holds_no_slot() {
+        let b = backing(4);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.table.claim(HOLDER_RESERVED)));
+        assert!(refused.is_err(), "a reserved state is not a payload");
+        assert_eq!(b.table.live(), 0, "the refused claim reserved nothing");
     }
 
     #[test]
@@ -349,10 +400,10 @@ mod tests {
         let b = backing(1);
         let t = &b.table;
         assert_eq!(t.claim(7), Some(0));
-        let pid = t.slot(0).owner_pid.load(Ordering::Acquire);
+        let pid = process_identity::holder_pid(t.slot(0).owner.load(Ordering::Acquire));
         assert!(t.release_if(0, pid, 7), "the observed pair frees the slot");
         assert_eq!(t.payload(0), None);
-        assert_eq!(t.slot(0).owner_pid.load(Ordering::Acquire), 0);
+        assert_eq!(t.slot(0).owner.load(Ordering::Acquire), 0);
         assert_eq!(t.claim(9), Some(0), "the freed slot is claimable");
     }
 
@@ -363,13 +414,14 @@ mod tests {
         let b = backing(1);
         let t = &b.table;
         assert_eq!(t.claim(7), Some(0));
-        let pid = t.slot(0).owner_pid.load(Ordering::Acquire);
+        let owner = t.slot(0).owner.load(Ordering::Acquire);
+        let pid = process_identity::holder_pid(owner);
         t.release(0);
         assert_eq!(t.claim(9), Some(0));
         assert!(!t.release_if(0, pid, 7), "a new payload stays held");
         assert_eq!(t.payload(0), Some(9));
-        assert_eq!(t.slot(0).owner_pid.load(Ordering::Acquire), pid, "and keeps its pid");
-        t.slot(0).owner_pid.store(pid.wrapping_add(1), Ordering::Release);
+        assert_eq!(t.slot(0).owner.load(Ordering::Acquire), owner, "and keeps its owner");
+        t.slot(0).owner.store(process_identity::holder(pid.wrapping_add(1), 0), Ordering::Release);
         t.slot(0).state.store(7, Ordering::Release);
         assert!(!t.release_if(0, pid, 7), "the same payload under another process stays held");
         assert_eq!(t.payload(0), Some(7));
@@ -422,11 +474,29 @@ mod tests {
         t.claim(7).unwrap();
         let dead = t.slot(1);
         dead.state.store(9, Ordering::Release);
-        dead.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        dead.owner.store(process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         assert_eq!(t.live(), 2);
         assert_eq!(t.reap_dead(), 1);
         assert_eq!(t.live(), 1, "the live holder is untouched");
         assert_eq!(t.payload(0), Some(7));
+    }
+
+    /// A slot whose owner's pid names this live process but under another
+    /// start, as a pid the system handed on after its holder died, is
+    /// reaped; this process's own claim is not.
+    #[test]
+    fn a_slot_whose_pid_names_another_process_is_reaped() {
+        let b = backing(2);
+        let t = &b.table;
+        t.claim(7).unwrap();
+        let me = process_identity::current();
+        let other_start = process_identity::holder_stamp(me).wrapping_add(1).max(1);
+        let stale = t.slot(1);
+        stale.state.store(9, Ordering::Release);
+        stale.owner.store(process_identity::holder(process_identity::holder_pid(me), other_start), Ordering::Release);
+        assert_eq!(t.reap_dead(), 1);
+        assert_eq!(t.payload(0), Some(7), "this process's own claim stays");
+        assert_eq!(t.payload(1), None);
     }
 
     #[test]
@@ -435,7 +505,7 @@ mod tests {
         let t = &b.table;
         let dead = t.slot(0);
         dead.state.store(HOLDER_RESERVED, Ordering::Release);
-        dead.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        dead.owner.store(process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         assert_eq!(
             t.try_fold(0u64, |a, v| a + v),
             None,

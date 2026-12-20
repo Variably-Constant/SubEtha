@@ -37,17 +37,19 @@
  *   blob   - a content-addressed blob store: a hash map from a content
  *            hash to an arena reference, several writers storing
  *            overlapping sets, readers on the arena read-only.
- *   index  - a content index rebuilt generation by generation under an
- *            owner lease: a vec of records over an arena, reset at a
- *            fresh path, flushed, published through a counter, read
- *            read-only.
- *   mvcc   - a versioned map changed by writers while readers scan it
- *            under a pin from the shared epoch table.
+ *   index  - a content index rebuilt generation by generation by
+ *            indexers racing to publish: a vec of records over an arena,
+ *            reset at a fresh path, flushed, published by raising a
+ *            counter, read read-only.
+ *   mvcc   - a versioned index changed by writers, each change a
+ *            statement of its own, while readers scan it under a pin from
+ *            the shared epoch table.
  *   graph  - a graph store on a frame region: chains of edge pages with
  *            a version word per page, writers appending and pruning,
  *            readers walking.
  *   memory - a record store: ids in a strategy-switching set and records
- *            in a hash map, both under one reader-writer lock.
+ *            in a hash map, every writer adding to both at once, a record
+ *            before its id.
  *   stream - a cluster stream: sealed Sens-O-Matic streams from several
  *            sender processes into one receiver, more than one per
  *            process.
@@ -2202,22 +2204,19 @@ int subetha_workload_blob_reader(const char *base, uint32_t mode, uint32_t write
 }
 
 /* --------------------------------------------------------------- index --
- * A content index rebuilt whole, generation by generation, by whichever
- * indexer holds the owner lease: a vec of fixed records over an arena of
- * entry text, laid out with reset at a path the generation number names,
- * flushed, then published through a shared counter. Contenders tick the
- * lease's epoch while they wait, which is what would displace a holder
- * that died. Readers attach to a published generation read-only and check
- * every record against the text it names; a generation is never reset
- * under a reader because every generation has its own path. */
+ * A content index rebuilt whole, generation by generation, by indexers
+ * that race rather than take turns: each takes the next generation number
+ * from a shared counter with one fetch-and-add, lays a vec of fixed
+ * records over an arena of entry text out at a path that number names,
+ * flushes it, and publishes it by raising the published counter with a
+ * compare-and-swap that only moves it forward. A generation a later one
+ * has already passed is built and never published, and no indexer waits
+ * on another. Readers attach to a published generation read-only and
+ * check every record against the text it names; a generation is never
+ * reset under a reader because every generation has its own path. */
 #define INDEX_RECORD_BYTES 24
-#define INDEX_PAYLOAD_BYTES 16
-#define INDEX_GRACE_TICKS 300
-#define INDEX_TICK_US 10000
-#define INDEX_BEAT_EVERY 64
 #define INDEX_ENTRY_MIN 20
 #define INDEX_ENTRY_MAX 200
-#define INDEX_ACQUIRE_MS 60000
 #define INDEX_DONE 0xFFFFFFFFu
 
 static subetha_element_layout index_layout(void)
@@ -2226,9 +2225,9 @@ static subetha_element_layout index_layout(void)
     return layout;
 }
 
-static void index_paths(char *lease, char *gen, size_t cap, const char *base)
+static void index_paths(char *next, char *gen, size_t cap, const char *base)
 {
-    snprintf(lease, cap, "%s.lease", base);
+    snprintf(next, cap, "%s.next", base);
     snprintf(gen, cap, "%s.gen", base);
 }
 
@@ -2243,39 +2242,38 @@ static uint64_t index_arena_bytes(uint32_t entries)
     return (uint64_t)entries * INDEX_ENTRY_MAX + 4096;
 }
 
-/* Lay the lease and the generation counter out. */
+/* Lay the generation numbers and the published counter out. */
 int subetha_workload_index_create(const char *base, uint32_t mode)
 {
-    char lease_path[512], gen_path[512];
-    index_paths(lease_path, gen_path, sizeof lease_path, base);
-    uint8_t initial[INDEX_PAYLOAD_BYTES] = {0};
-    subetha_handle lease = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_owner_lease_create(lease_path, initial, sizeof initial, INDEX_PAYLOAD_BYTES, mode, &lease);
+    char next_path[512], gen_path[512];
+    index_paths(next_path, gen_path, sizeof next_path, base);
+    subetha_handle next = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
+    int32_t rc = subetha_atomic_u32_create(next_path, 0, mode, &next);
     if (rc != SUBETHA_OK) {
-        wl_detail("index create", "create the lease", rc);
+        wl_detail("index create", "create the generation numbers", rc);
         return 1;
     }
     rc = subetha_atomic_u32_create(gen_path, 0, mode, &gen);
     if (rc != SUBETHA_OK) {
-        wl_detail("index create", "create the generation counter", rc);
-        subetha_handle_destroy(lease);
+        wl_detail("index create", "create the published counter", rc);
+        subetha_handle_destroy(next);
         return 1;
     }
     int problems = 0;
-    if (subetha_handle_destroy(gen) != SUBETHA_OK || subetha_handle_destroy(lease) != SUBETHA_OK) {
+    if (subetha_handle_destroy(gen) != SUBETHA_OK || subetha_handle_destroy(next) != SUBETHA_OK) {
         problems++;
     }
     return problems;
 }
 
 /* Mark the index finished, so the readers stop waiting for another
- * generation. Returns the last lease term, which is the highest
- * generation number any indexer used. */
+ * generation. Returns how many generation numbers were taken, which is
+ * the highest generation any indexer built. */
 int subetha_workload_index_finish(const char *base, uint32_t mode, uint32_t *out_last_generation)
 {
-    char lease_path[512], gen_path[512];
-    index_paths(lease_path, gen_path, sizeof lease_path, base);
-    subetha_handle lease = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
+    char next_path[512], gen_path[512];
+    index_paths(next_path, gen_path, sizeof next_path, base);
+    subetha_handle next = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
     int problems = 0;
     int32_t rc = subetha_atomic_u32_open(gen_path, mode, &gen);
     if (rc == SUBETHA_OK) {
@@ -2285,120 +2283,91 @@ int subetha_workload_index_finish(const char *base, uint32_t mode, uint32_t *out
         wl_detail("index finish", "mark the counter done", rc);
         problems++;
     }
-    rc = subetha_owner_lease_open(lease_path, INDEX_PAYLOAD_BYTES, mode, &lease);
+    rc = subetha_atomic_u32_open(next_path, mode, &next);
     if (rc == SUBETHA_OK) {
-        subetha_owner_lease_stats stats;
-        rc = subetha_owner_lease_read_stats(lease, &stats);
-        if (rc == SUBETHA_OK) {
-            *out_last_generation = stats.lease_term + 1;
-        }
+        rc = subetha_atomic_u32_load(next, out_last_generation);
     }
     if (rc != SUBETHA_OK) {
-        wl_detail("index finish", "read the last term", rc);
+        wl_detail("index finish", "read the generation numbers", rc);
         problems++;
     }
     if (gen != SUBETHA_HANDLE_NONE && subetha_handle_destroy(gen) != SUBETHA_OK) {
         problems++;
     }
-    if (lease != SUBETHA_HANDLE_NONE && subetha_handle_destroy(lease) != SUBETHA_OK) {
+    if (next != SUBETHA_HANDLE_NONE && subetha_handle_destroy(next) != SUBETHA_OK) {
         problems++;
     }
     return problems;
 }
 
-/* Build `generations` generations of `entries` records each, holding the
- * lease for each build. items are records written, bytes the text
- * interned, retries the acquire attempts that found the lease held,
- * refusals the builds abandoned because the lease was lost, before the
- * build began or in the middle of it. */
+/* Raise the published counter to `generation` unless a later generation is
+ * already there, counting in `retries` each compare-and-swap another
+ * publish beat. 1 when the generation was published, 0 when a later one
+ * had passed it, -1 when the counter would not answer, its code in `rc`. */
+static int index_publish(subetha_handle gen, uint32_t generation, subetha_workload_stats *out, int32_t *rc)
+{
+    uint32_t current = 0;
+    if ((*rc = subetha_atomic_u32_load(gen, &current)) != SUBETHA_OK) {
+        return -1;
+    }
+    /* INDEX_DONE lies past every generation, so a finished index takes none. */
+    while (current < generation) {
+        bool swapped = false;
+        uint32_t found = 0;
+        if ((*rc = subetha_atomic_u32_compare_exchange(gen, current, generation, &found, &swapped)) != SUBETHA_OK) {
+            return -1;
+        }
+        if (swapped) {
+            return 1;
+        }
+        out->retries++;
+        current = found;
+    }
+    return 0;
+}
+
+/* Build `generations` generations of `entries` records each, each at the
+ * next generation number, and publish each. items are records written,
+ * bytes the text interned, retries the publishes another publish beat to
+ * the counter, refusals the generations a later one had already passed,
+ * total_ns the build times summed. */
 int subetha_workload_index_writer(const char *base, uint32_t mode, uint32_t entries, uint32_t generations,
                                   subetha_workload_stats *out)
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
-    char lease_path[512], gen_path[512];
-    index_paths(lease_path, gen_path, sizeof lease_path, base);
-    subetha_handle lease = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
-    uint32_t pid = 0;
-    int32_t rc = subetha_current_pid(&pid);
-    if (rc == SUBETHA_OK) {
-        rc = subetha_owner_lease_open(lease_path, INDEX_PAYLOAD_BYTES, mode, &lease);
-    }
+    char next_path[512], gen_path[512];
+    index_paths(next_path, gen_path, sizeof next_path, base);
+    subetha_handle next = SUBETHA_HANDLE_NONE, gen = SUBETHA_HANDLE_NONE;
+    int32_t rc = subetha_atomic_u32_open(next_path, mode, &next);
     if (rc == SUBETHA_OK) {
         rc = subetha_atomic_u32_open(gen_path, mode, &gen);
     }
     if (rc != SUBETHA_OK) {
-        wl_detail("index writer", "open the lease", rc);
-        if (lease != SUBETHA_HANDLE_NONE) {
-            subetha_handle_destroy(lease);
+        wl_detail("index writer", "open the counters", rc);
+        if (next != SUBETHA_HANDLE_NONE) {
+            subetha_handle_destroy(next);
         }
         return 1;
     }
     subetha_element_layout layout = index_layout();
     static uint8_t text[INDEX_ENTRY_MAX];
     uint64_t start = now_ns();
-    uint32_t built = 0;
-    while (built < generations && problems == 0) {
-        bool got = false;
-        uint64_t waited_from = now_ns();
-        for (;;) {
-            rc = subetha_owner_lease_try_acquire(lease, pid, INDEX_GRACE_TICKS, &got);
-            if (rc != SUBETHA_OK) {
-                wl_detail("index writer", "acquire the lease", rc);
-                problems++;
-                break;
-            }
-            if (got) {
-                break;
-            }
-            out->retries++;
-            uint64_t epoch = 0;
-            if ((rc = subetha_owner_lease_tick_epoch(lease, &epoch)) != SUBETHA_OK) {
-                wl_detail("index writer", "tick the epoch", rc);
-                problems++;
-                break;
-            }
-            if (now_ns() - waited_from > (uint64_t)INDEX_ACQUIRE_MS * 1000000ull) {
-                fprintf(stderr, "  index writer %u: no lease after %d ms\n", (unsigned)pid, INDEX_ACQUIRE_MS);
-                problems++;
-                break;
-            }
-            sleep_us(INDEX_TICK_US);
-        }
-        if (problems != 0) {
-            break;
-        }
-        note_round_trip(out, now_ns() - waited_from);
-        subetha_owner_lease_stats lstats;
-        if ((rc = subetha_owner_lease_read_stats(lease, &lstats)) != SUBETHA_OK) {
-            wl_detail("index writer", "read the term", rc);
+    for (uint32_t built = 0; built < generations && problems == 0; built++) {
+        uint64_t t0 = now_ns();
+        uint32_t taken = 0;
+        if ((rc = subetha_atomic_u32_fetch_add(next, 1, &taken)) != SUBETHA_OK) {
+            wl_detail("index writer", "take a generation number", rc);
             problems++;
             break;
         }
-        /* The term is read in a call of its own, and a lower pid takes the
-         * lease whenever it asks, so the lease can change hands between the
-         * acquire and this read; the term read is then the taker's, and two
-         * indexers would lay out one generation. Ownership confirmed after
-         * the read settles whose term it was: the owner becomes this pid
-         * again only through this pid's own acquire, so a term read while
-         * this pid still holds the lease is the term it took. */
-        subetha_owner_lease_stats confirm;
-        if ((rc = subetha_owner_lease_read_stats(lease, &confirm)) != SUBETHA_OK) {
-            wl_detail("index writer", "confirm the term", rc);
-            problems++;
-            break;
-        }
-        if (confirm.owner_pid != pid) {
-            out->refusals++;
-            continue;
-        }
-        /* Terms count from the first holder, so a generation number is
-         * a term plus one and never the counter's initial zero. */
-        uint32_t generation = lstats.lease_term + 1;
+        /* Numbers count from the first build, so a generation is never the
+         * published counter's initial zero. */
+        uint32_t generation = taken + 1;
         char vec_path[512], arena_path[512];
         index_generation_paths(vec_path, arena_path, sizeof vec_path, base, generation);
         subetha_handle vec = SUBETHA_HANDLE_NONE, arena = SUBETHA_HANDLE_NONE;
-        rc = subetha_vec_reset(vec_path, entries, &layout, mode, &vec);
+        rc = subetha_vec_reset(vec_path, entries, 1, &layout, mode, &vec);
         if (rc == SUBETHA_OK) {
             rc = subetha_arena_reset(arena_path, index_arena_bytes(entries), mode, &arena);
         }
@@ -2410,8 +2379,7 @@ int subetha_workload_index_writer(const char *base, uint32_t mode, uint32_t entr
             }
             break;
         }
-        int lost = 0;
-        for (uint32_t e = 0; e < entries && problems == 0 && !lost; e++) {
+        for (uint32_t e = 0; e < entries && problems == 0; e++) {
             size_t len = seeded_bytes((uint64_t)generation * 1000000ull + e, text, INDEX_ENTRY_MIN, INDEX_ENTRY_MAX);
             uint64_t reference = 0;
             if ((rc = subetha_arena_intern(arena, text, len, &reference)) != SUBETHA_OK) {
@@ -2436,56 +2404,34 @@ int subetha_workload_index_writer(const char *base, uint32_t mode, uint32_t entr
                 break;
             }
             out->bytes += len;
-            if (e % INDEX_BEAT_EVERY == INDEX_BEAT_EVERY - 1) {
-                bool still = false;
-                if ((rc = subetha_owner_lease_beat(lease, pid, &still)) != SUBETHA_OK) {
-                    wl_detail("index writer", "beat", rc);
-                    problems++;
-                    break;
-                }
-                if (!still) {
-                    lost = 1;
-                }
-            }
         }
-        if (problems == 0 && !lost) {
-            if (subetha_vec_flush(vec) != SUBETHA_OK || subetha_arena_flush(arena) != SUBETHA_OK) {
-                fprintf(stderr, "  index writer: a generation did not flush\n");
-                problems++;
-            }
-        }
-        if (problems == 0 && !lost) {
-            uint8_t payload[INDEX_PAYLOAD_BYTES];
-            put_u64(payload, generation);
-            put_u64(payload + 8, entries);
-            rc = subetha_owner_lease_write(lease, pid, payload, sizeof payload);
-            if (rc == SUBETHA_E_NOT_OWNER) {
-                lost = 1;
-            } else if (rc != SUBETHA_OK) {
-                wl_detail("index writer", "write the payload", rc);
-                problems++;
-            } else if ((rc = subetha_atomic_u32_store(gen, generation)) != SUBETHA_OK) {
-                wl_detail("index writer", "publish the generation", rc);
-                problems++;
-            } else {
-                out->items += entries;
-                built++;
-            }
-        }
-        if (lost) {
-            out->refusals++;
-        }
-        if (subetha_handle_destroy(arena) != SUBETHA_OK || subetha_handle_destroy(vec) != SUBETHA_OK) {
+        if (problems == 0 && (subetha_vec_flush(vec) != SUBETHA_OK || subetha_arena_flush(arena) != SUBETHA_OK)) {
+            fprintf(stderr, "  index writer: generation %u did not flush\n", (unsigned)generation);
             problems++;
         }
-        bool released = false;
-        if ((rc = subetha_owner_lease_release(lease, pid, &released)) != SUBETHA_OK) {
-            wl_detail("index writer", "release the lease", rc);
+        if (problems == 0) {
+            switch (index_publish(gen, generation, out, &rc)) {
+            case 1:
+                break;
+            case 0:
+                out->refusals++;
+                break;
+            default:
+                wl_detail("index writer", "publish the generation", rc);
+                problems++;
+                break;
+            }
+        }
+        if (problems == 0) {
+            out->items += entries;
+        }
+        note_round_trip(out, now_ns() - t0);
+        if (subetha_handle_destroy(arena) != SUBETHA_OK || subetha_handle_destroy(vec) != SUBETHA_OK) {
             problems++;
         }
     }
     out->elapsed_ns = now_ns() - start;
-    if (subetha_handle_destroy(gen) != SUBETHA_OK || subetha_handle_destroy(lease) != SUBETHA_OK) {
+    if (subetha_handle_destroy(gen) != SUBETHA_OK || subetha_handle_destroy(next) != SUBETHA_OK) {
         problems++;
     }
     return problems;
@@ -2499,8 +2445,8 @@ int subetha_workload_index_reader(const char *base, uint32_t mode, uint32_t entr
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
-    char lease_path[512], gen_path[512];
-    index_paths(lease_path, gen_path, sizeof lease_path, base);
+    char next_path[512], gen_path[512];
+    index_paths(next_path, gen_path, sizeof next_path, base);
     subetha_handle gen = SUBETHA_HANDLE_NONE;
     int32_t rc = subetha_atomic_u32_open(gen_path, mode, &gen);
     if (rc != SUBETHA_OK) {
@@ -2530,7 +2476,7 @@ int subetha_workload_index_reader(const char *base, uint32_t mode, uint32_t entr
         index_generation_paths(vec_path, arena_path, sizeof vec_path, base, current);
         subetha_handle vec = SUBETHA_HANDLE_NONE, arena = SUBETHA_HANDLE_NONE;
         uint64_t t0 = now_ns();
-        rc = subetha_vec_open_read_only(vec_path, entries, &layout, mode, &vec);
+        rc = subetha_vec_open_read_only(vec_path, entries, 1, &layout, mode, &vec);
         if (rc == SUBETHA_OK) {
             rc = subetha_arena_open_read_only(arena_path, index_arena_bytes(entries), mode, &arena);
         }
@@ -2597,42 +2543,51 @@ int subetha_workload_index_reader(const char *base, uint32_t mode, uint32_t entr
 }
 
 /* ---------------------------------------------------------------- mvcc --
- * A multi-version index: a versioned map whose writers keep updating,
+ * A multi-version index: a versioned index whose writers keep updating,
  * removing and re-inserting their own keys while readers scan it under a
- * pin from the shared epoch table, page by page in key order. The tree
- * beneath the map takes one writer at a time, so the writers hold the
- * write side of a shared lock around each change; readers hold nothing,
- * since the pin is what keeps their view. A re-insert over a tombstone a
- * pin still reaches is refused, and the writer sweeps and retries; a full
- * tree is swept the same way. Keys are 16 bytes, the key number
- * big-endian in the first 8 so byte order is key order; values are 64
- * bytes carrying the key, the round, the writer and a hash of the three. */
+ * pin from the shared epoch table, page by page in key order. Every change
+ * is a statement of its own - a ticket and a pin from the table, the write
+ * or the removal, the publish - and no writer waits on another. A write
+ * whose key gained a version from another epoch after its pin is refused
+ * as a conflict, which writers on disjoint keys never meet, so one is a
+ * problem. Each writer sweeps every MVCC_SWEEP_EVERY changes, dropping the
+ * versions no pin can reach. Keys are 16 bytes, the key number big-endian
+ * in the first 8 so byte order is key order; values are 64 bytes carrying
+ * the key, the round, the writer and a hash of the three. */
 #define MVCC_KEY_BYTES 16
 #define MVCC_VALUE_BYTES 64
 #define MVCC_MAX_PINS 16
 #define MVCC_PAGE 64
 #define MVCC_REMOVE_EVERY 7
-#define MVCC_RETRY_US 500
+#define MVCC_SWEEP_EVERY 256
 #define MVCC_RETRY_MS 30000
-#define MVCC_LOCK_MS 30000
 
-static void mvcc_paths(char *tree, char *epochs, char *lock, size_t cap, const char *base)
+static void mvcc_paths(char *index, char *epochs, size_t cap, const char *base)
 {
-    snprintf(tree, cap, "%s_tree", base);
+    snprintf(index, cap, "%s_index", base);
     snprintf(epochs, cap, "%s_epochs", base);
-    snprintf(lock, cap, "%s_wlock", base);
 }
 
-/* Take the write side of the writers' lock, waiting; a timeout is a
- * problem the caller reports. */
-static int32_t mvcc_write_hold(subetha_handle lock, uint64_t *hold)
+/* The epoch table and the index over it, laid out when `create` is set and
+ * attached otherwise; on a failure both handles are left empty and the
+ * code is returned. */
+static int32_t mvcc_open(const char *base, uint32_t mode, int create, subetha_handle *epochs, subetha_handle *index)
 {
-    return subetha_rwlock_write(lock, MVCC_LOCK_MS, hold);
-}
-
-static uint64_t mvcc_nodes(uint32_t writers, uint32_t keys)
-{
-    return (uint64_t)writers * keys / 4 + 128;
+    char index_path[512], epochs_path[512];
+    mvcc_paths(index_path, epochs_path, sizeof index_path, base);
+    *epochs = SUBETHA_HANDLE_NONE;
+    *index = SUBETHA_HANDLE_NONE;
+    int32_t rc = create ? subetha_epochs_create(epochs_path, MVCC_MAX_PINS, mode, epochs)
+                        : subetha_epochs_open(epochs_path, MVCC_MAX_PINS, mode, epochs);
+    if (rc == SUBETHA_OK) {
+        rc = create ? subetha_versioned_index_create(index_path, *epochs, MVCC_KEY_BYTES, MVCC_VALUE_BYTES, 0, mode, index)
+                    : subetha_versioned_index_open(index_path, *epochs, MVCC_KEY_BYTES, MVCC_VALUE_BYTES, mode, index);
+    }
+    if (rc != SUBETHA_OK && *epochs != SUBETHA_HANDLE_NONE) {
+        subetha_handle_destroy(*epochs);
+        *epochs = SUBETHA_HANDLE_NONE;
+    }
+    return rc;
 }
 
 static void mvcc_key(uint8_t *out, uint64_t k)
@@ -2666,172 +2621,147 @@ static int mvcc_value_ok(const uint8_t *value, uint64_t k)
     return get_u64(value) == k && fnv1a64(value, 24) == get_u64(value + 24);
 }
 
-/* Lay the map, its epoch table and the writers' lock out. */
-int subetha_workload_mvcc_create(const char *base, uint32_t mode, uint32_t writers, uint32_t keys)
+/* Lay the epoch table and the index out. */
+int subetha_workload_mvcc_create(const char *base, uint32_t mode)
 {
-    char tree_path[512], epochs_path[512], lock_path[512];
-    mvcc_paths(tree_path, epochs_path, lock_path, sizeof tree_path, base);
-    subetha_handle map = SUBETHA_HANDLE_NONE, lock = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_versioned_map_create(tree_path, mvcc_nodes(writers, keys), MVCC_KEY_BYTES, MVCC_VALUE_BYTES,
-                                              epochs_path, MVCC_MAX_PINS, mode, &map);
+    subetha_handle epochs, index;
+    int32_t rc = mvcc_open(base, mode, 1, &epochs, &index);
     if (rc != SUBETHA_OK) {
-        wl_detail("mvcc create", "create the map", rc);
-        return 1;
-    }
-    rc = subetha_rwlock_create(lock_path, mode, &lock);
-    if (rc != SUBETHA_OK) {
-        wl_detail("mvcc create", "create the writers' lock", rc);
-        subetha_handle_destroy(map);
+        wl_detail("mvcc create", "lay the index out", rc);
         return 1;
     }
     int problems = 0;
-    if (subetha_handle_destroy(lock) != SUBETHA_OK || subetha_handle_destroy(map) != SUBETHA_OK) {
+    if (subetha_handle_destroy(index) != SUBETHA_OK || subetha_handle_destroy(epochs) != SUBETHA_OK) {
         problems++;
     }
     return problems;
 }
 
-/* `rounds` rounds over this writer's `keys` keys. items are inserts,
- * refusals removes, retries the inserts refused for a reachable
- * tombstone or a full tree and tried again after a sweep, total_ns the
- * tombstones swept. */
-int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t writer, uint32_t writers, uint32_t keys,
-                                 uint32_t rounds, subetha_workload_stats *out)
+/* `rounds` rounds over this writer's `keys` keys, each change a statement
+ * of its own. items are writes, refusals removals, retries the versions
+ * the writer's sweeps dropped, total_ns the statements' times summed. A
+ * statement that meets a conflict takes back what it wrote and runs again,
+ * as the index's contract asks; how many did goes to stderr. */
+int subetha_workload_mvcc_writer(const char *base, uint32_t mode, uint32_t writer, uint32_t keys, uint32_t rounds,
+                                 subetha_workload_stats *out)
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
-    char tree_path[512], epochs_path[512], lock_path[512];
-    mvcc_paths(tree_path, epochs_path, lock_path, sizeof tree_path, base);
-    subetha_handle map = SUBETHA_HANDLE_NONE, lock = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_versioned_map_open(tree_path, mvcc_nodes(writers, keys), MVCC_KEY_BYTES, MVCC_VALUE_BYTES,
-                                            epochs_path, MVCC_MAX_PINS, mode, &map);
-    if (rc == SUBETHA_OK) {
-        rc = subetha_rwlock_open(lock_path, mode, &lock);
-    }
+    subetha_handle epochs, index;
+    int32_t rc = mvcc_open(base, mode, 0, &epochs, &index);
     if (rc != SUBETHA_OK) {
-        wl_detail("mvcc writer", "open the map", rc);
-        if (map != SUBETHA_HANDLE_NONE) {
-            subetha_handle_destroy(map);
-        }
+        wl_detail("mvcc writer", "open the index", rc);
         return 1;
     }
     uint64_t first = (uint64_t)writer * keys;
+    uint64_t changes = 0;
+    uint64_t reruns = 0;
     uint64_t start = now_ns();
     for (uint32_t round = 0; round < rounds && problems == 0; round++) {
         for (uint32_t i = 0; i < keys && problems == 0; i++) {
             uint64_t k = first + i;
             uint8_t key[MVCC_KEY_BYTES], value[MVCC_VALUE_BYTES];
             mvcc_key(key, k);
-            uint64_t hold = 0;
             /* Every seventh key is removed on an odd round and comes back
              * on the next, which is what meets a reader's pin. */
-            if (round % 2 == 1 && i % MVCC_REMOVE_EVERY == 0) {
-                uint8_t previous[MVCC_VALUE_BYTES];
-                size_t previous_len = 0;
-                if ((rc = mvcc_write_hold(lock, &hold)) != SUBETHA_OK) {
-                    wl_detail("mvcc writer", "take the write hold", rc);
-                    problems++;
-                    break;
-                }
-                rc = subetha_versioned_map_remove(map, key, sizeof key, previous, sizeof previous, &previous_len);
-                if (subetha_rwlock_unlock(lock, hold) != SUBETHA_OK) {
-                    fprintf(stderr, "  mvcc writer %u: the write hold did not release\n", (unsigned)writer);
-                    problems++;
-                    break;
-                }
-                if (rc != SUBETHA_OK) {
-                    wl_detail("mvcc writer", "remove a key", rc);
-                    problems++;
-                    break;
-                }
-                if (!mvcc_value_ok(previous, k)) {
-                    fprintf(stderr, "  mvcc writer %u: key %llu held a value that is not its own\n", (unsigned)writer,
-                            (unsigned long long)k);
-                    problems++;
-                    break;
-                }
-                out->refusals++;
-                continue;
-            }
+            int removing = round % 2 == 1 && i % MVCC_REMOVE_EVERY == 0;
             mvcc_value(value, k, round, writer);
             uint64_t t0 = now_ns();
-            for (;;) {
-                if ((rc = mvcc_write_hold(lock, &hold)) != SUBETHA_OK) {
-                    wl_detail("mvcc writer", "take the write hold", rc);
+            int conflicted;
+            do {
+                conflicted = 0;
+                uint64_t ticket = 0, pin = 0, conflict = 0;
+                if ((rc = subetha_epochs_begin(epochs, &ticket)) != SUBETHA_OK) {
+                    wl_detail("mvcc writer", "begin a statement", rc);
                     problems++;
                     break;
                 }
-                rc = subetha_versioned_map_insert(map, key, sizeof key, value, sizeof value);
-                int32_t swept = SUBETHA_OK;
-                if (rc == SUBETHA_E_WOULD_BLOCK || rc == SUBETHA_E_RING_FULL || rc == SUBETHA_E_MAP_FULL) {
-                    uint64_t freed = 0;
-                    swept = subetha_versioned_map_sweep(map, &freed);
-                }
-                if (subetha_rwlock_unlock(lock, hold) != SUBETHA_OK) {
-                    fprintf(stderr, "  mvcc writer %u: the write hold did not release\n", (unsigned)writer);
+                if ((rc = subetha_epochs_pin(epochs, &pin)) == SUBETHA_OK) {
+                    rc = removing ? subetha_versioned_index_delete(index, epochs, ticket, pin, key, sizeof key, &conflict)
+                                  : subetha_versioned_index_write(index, epochs, ticket, pin, key, sizeof key, value,
+                                                                  sizeof value, &conflict);
+                    if (rc == SUBETHA_E_WRITE_CONFLICT) {
+                        /* The key holds a version born after the pin. A pin
+                         * stays below every ticket still open, so while
+                         * another writer holds one, this writer's own earlier
+                         * statement reads as newer than the pin. The statement
+                         * takes back what it wrote, steps aside, and runs again. */
+                        conflicted = 1;
+                        reruns++;
+                        uint64_t epoch = 0, voided = 0;
+                        if (subetha_ticket_epoch(epochs, ticket, &epoch) != SUBETHA_OK ||
+                            subetha_versioned_index_void_epoch(index, epoch, &voided) != SUBETHA_OK) {
+                            fprintf(stderr, "  mvcc writer %u: the refused statement on key %llu was not taken back\n",
+                                    (unsigned)writer, (unsigned long long)k);
+                            problems++;
+                        }
+                    } else if (rc != SUBETHA_OK) {
+                        wl_detail("mvcc writer", removing ? "remove a key" : "write a key", rc);
+                        problems++;
+                    }
+                    if (subetha_pin_release(epochs, pin) != SUBETHA_OK) {
+                        fprintf(stderr, "  mvcc writer %u: the statement's pin did not go back\n", (unsigned)writer);
+                        problems++;
+                    }
+                } else {
+                    wl_detail("mvcc writer", "pin", rc);
                     problems++;
-                    break;
                 }
-                if (rc == SUBETHA_OK) {
-                    break;
-                }
-                if (rc != SUBETHA_E_WOULD_BLOCK && rc != SUBETHA_E_RING_FULL && rc != SUBETHA_E_MAP_FULL) {
-                    wl_detail("mvcc writer", "insert a key", rc);
+                /* Published whatever happened, so the ticket's slot goes back. */
+                if (subetha_ticket_publish(epochs, ticket) != SUBETHA_OK) {
+                    fprintf(stderr, "  mvcc writer %u: the statement did not publish\n", (unsigned)writer);
                     problems++;
-                    break;
                 }
-                out->retries++;
-                if (swept != SUBETHA_OK && swept != SUBETHA_E_RING_IO) {
-                    wl_detail("mvcc writer", "sweep", swept);
-                    problems++;
-                    break;
+                if (conflicted && problems == 0) {
+                    sleep_us(100);
                 }
-                if (now_ns() - t0 > (uint64_t)MVCC_RETRY_MS * 1000000ull) {
-                    fprintf(stderr, "  mvcc writer %u: key %llu refused for %d ms\n", (unsigned)writer,
-                            (unsigned long long)k, MVCC_RETRY_MS);
-                    problems++;
-                    break;
-                }
-                sleep_us(MVCC_RETRY_US);
-            }
+            } while (conflicted && problems == 0);
             if (problems != 0) {
                 break;
             }
             note_round_trip(out, now_ns() - t0);
-            out->items++;
-            out->bytes += MVCC_VALUE_BYTES;
+            if (removing) {
+                out->refusals++;
+            } else {
+                out->items++;
+                out->bytes += MVCC_VALUE_BYTES;
+            }
+            if (++changes % MVCC_SWEEP_EVERY == 0) {
+                uint64_t dropped = 0;
+                if ((rc = subetha_versioned_index_sweep(index, &dropped)) != SUBETHA_OK) {
+                    wl_detail("mvcc writer", "sweep", rc);
+                    problems++;
+                    break;
+                }
+                out->retries += dropped;
+            }
         }
     }
     out->elapsed_ns = now_ns() - start;
-    if (subetha_handle_destroy(lock) != SUBETHA_OK || subetha_handle_destroy(map) != SUBETHA_OK) {
+    if (reruns != 0) {
+        fprintf(stderr, "  mvcc writer %u: %llu statements ran again after a conflict\n", (unsigned)writer,
+                (unsigned long long)reruns);
+    }
+    if (subetha_handle_destroy(index) != SUBETHA_OK || subetha_handle_destroy(epochs) != SUBETHA_OK) {
         problems++;
     }
     return problems;
 }
 
-/* `scans` full scans of a map with entries in it, each under one pin,
- * paged MVCC_PAGE entries at a time; a scan that finds the map still
+/* `scans` full scans of an index with entries in it, each under one pin,
+ * paged MVCC_PAGE versions at a time; a scan that finds the index still
  * empty is not one of them, since the readers start before the writers
- * and what they are for is the map changing under them. items are
+ * and what they are for is the index changing under them. items are
  * entries checked, retries pages, bytes entry bytes copied out. */
 int subetha_workload_mvcc_reader(const char *base, uint32_t mode, uint32_t writers, uint32_t keys, uint32_t scans,
                                  subetha_workload_stats *out)
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
-    char tree_path[512], epochs_path[512], lock_path[512];
-    mvcc_paths(tree_path, epochs_path, lock_path, sizeof tree_path, base);
-    subetha_handle map = SUBETHA_HANDLE_NONE, epochs = SUBETHA_HANDLE_NONE;
-    int32_t rc = subetha_versioned_map_open(tree_path, mvcc_nodes(writers, keys), MVCC_KEY_BYTES, MVCC_VALUE_BYTES,
-                                            epochs_path, MVCC_MAX_PINS, mode, &map);
-    if (rc == SUBETHA_OK) {
-        rc = subetha_epochs_open(epochs_path, MVCC_MAX_PINS, mode, &epochs);
-    }
+    subetha_handle epochs, index;
+    int32_t rc = mvcc_open(base, mode, 0, &epochs, &index);
     if (rc != SUBETHA_OK) {
-        wl_detail("mvcc reader", "open the map", rc);
-        if (map != SUBETHA_HANDLE_NONE) {
-            subetha_handle_destroy(map);
-        }
+        wl_detail("mvcc reader", "open the index", rc);
         return 1;
     }
     static uint8_t page[MVCC_PAGE * (MVCC_KEY_BYTES + MVCC_VALUE_BYTES)];
@@ -2846,13 +2776,17 @@ int subetha_workload_mvcc_reader(const char *base, uint32_t mode, uint32_t write
             break;
         }
         uint64_t t0 = now_ns();
-        uint8_t low[MVCC_KEY_BYTES];
-        const uint8_t *from = NULL;
+        uint8_t low[MVCC_KEY_BYTES], cursor[MVCC_KEY_BYTES];
+        bool resume = false;
         uint64_t seen = 0;
         int64_t last_key = -1;
         for (;;) {
             size_t len = 0, count = 0;
-            rc = subetha_versioned_map_range(map, from, NULL, MVCC_PAGE, page, sizeof page, &len, &count);
+            bool more = false;
+            /* A page stops at MVCC_PAGE versions examined and names the last
+             * key it examined, which the next page starts strictly past. */
+            rc = subetha_versioned_index_range(index, epochs, 0, pin, resume ? low : NULL, resume, NULL, false, MVCC_PAGE,
+                                               page, sizeof page, &len, &count, cursor, &more);
             if (rc != SUBETHA_OK) {
                 wl_detail("mvcc reader", "scan a page", rc);
                 problems++;
@@ -2873,16 +2807,11 @@ int subetha_workload_mvcc_reader(const char *base, uint32_t mode, uint32_t write
                 seen++;
                 out->items++;
             }
-            if (problems != 0 || count == 0 || last_key + 1 >= (int64_t)total_keys) {
+            if (problems != 0 || !more) {
                 break;
             }
-            /* A limit counts entries examined, so a page dense in
-             * tombstones is short without being the last: the scan ends
-             * at an empty page or the last key, and resumes past the last
-             * key it saw. An empty page is the end only while tombstones
-             * stay sparser than a page, which one key in seven is. */
-            mvcc_key(low, (uint64_t)last_key + 1);
-            from = low;
+            memcpy(low, cursor, sizeof low);
+            resume = true;
         }
         if (problems == 0 && seen > total_keys) {
             fprintf(stderr, "  mvcc reader: a scan saw %llu entries of %llu keys\n", (unsigned long long)seen,
@@ -2897,14 +2826,14 @@ int subetha_workload_mvcc_reader(const char *base, uint32_t mode, uint32_t write
         if (seen > 0) {
             done++;
         } else if (now_ns() - start > (uint64_t)MVCC_RETRY_MS * 1000000ull) {
-            fprintf(stderr, "  mvcc reader: the map stayed empty for %d ms\n", MVCC_RETRY_MS);
+            fprintf(stderr, "  mvcc reader: the index stayed empty for %d ms\n", MVCC_RETRY_MS);
             problems++;
         } else {
             sleep_us(1000);
         }
     }
     out->elapsed_ns = now_ns() - start;
-    if (subetha_handle_destroy(epochs) != SUBETHA_OK || subetha_handle_destroy(map) != SUBETHA_OK) {
+    if (subetha_handle_destroy(index) != SUBETHA_OK || subetha_handle_destroy(epochs) != SUBETHA_OK) {
         problems++;
     }
     return problems;
@@ -3267,20 +3196,19 @@ int subetha_workload_graph_verify(const char *path, uint32_t mode, uint32_t node
 
 /* -------------------------------------------------------------- memory --
  * A memory store: a set of record ids in a strategy-switching set and the
- * records themselves in a hash map, both changed under the write hold of
- * one lock and read under its read hold. Writers add records; the first
- * writer moves the set from the vector to the map once it has grown.
- * Readers look ids up under a read hold and expect the two structures to
- * agree, and the set's stamp to stand still while they hold the lock. */
+ * records themselves in a hash map, every writer adding to both at once
+ * and none waiting on another. A writer stores a record before its id, so
+ * an id the set holds always has its record. The first writer moves the
+ * set from the list to the map once it has grown, while the other writers
+ * keep adding and the readers keep looking. Readers look ids up and
+ * require every id the set holds to have its record. */
 #define MEMORY_ID_BYTES 8
 #define MEMORY_ROW_BYTES 40
-#define MEMORY_LOCK_MS 30000
 
-static void memory_paths(char *ids, char *rows, char *lock, size_t cap, const char *base)
+static void memory_paths(char *ids, char *rows, size_t cap, const char *base)
 {
     snprintf(ids, cap, "%s_ids", base);
     snprintf(rows, cap, "%s_rows", base);
-    snprintf(lock, cap, "%s_lock", base);
 }
 
 static void memory_row(uint8_t *row, uint64_t id, uint32_t writer, uint32_t sequence)
@@ -3297,25 +3225,19 @@ static int memory_row_ok(const uint8_t *row, uint64_t id)
     return get_u64(row) == id && fnv1a64(row, 16) == get_u64(row + 16);
 }
 
-/* Lay the set, the map and the lock out for `capacity` records. */
+/* Lay the set and the map out for `capacity` records. */
 int subetha_workload_memory_create(const char *base, uint32_t mode, uint64_t capacity)
 {
-    char ids_path[512], rows_path[512], lock_path[512];
-    memory_paths(ids_path, rows_path, lock_path, sizeof ids_path, base);
-    subetha_handle ids = SUBETHA_HANDLE_NONE, rows = SUBETHA_HANDLE_NONE, lock = SUBETHA_HANDLE_NONE;
+    char ids_path[512], rows_path[512];
+    memory_paths(ids_path, rows_path, sizeof ids_path, base);
+    subetha_handle ids = SUBETHA_HANDLE_NONE, rows = SUBETHA_HANDLE_NONE;
     int32_t rc = subetha_universal_create(ids_path, capacity, MEMORY_ID_BYTES, SUBETHA_UNIVERSAL_VEC, mode, &ids);
     if (rc == SUBETHA_OK) {
         rc = subetha_hashmap_create(rows_path, (uint32_t)(capacity * 2 + 64), MEMORY_ID_BYTES, MEMORY_ROW_BYTES, mode, &rows);
     }
-    if (rc == SUBETHA_OK) {
-        rc = subetha_rwlock_create(lock_path, mode, &lock);
-    }
     int problems = 0;
     if (rc != SUBETHA_OK) {
         wl_detail("memory create", "lay the store out", rc);
-        problems++;
-    }
-    if (lock != SUBETHA_HANDLE_NONE && subetha_handle_destroy(lock) != SUBETHA_OK) {
         problems++;
     }
     if (rows != SUBETHA_HANDLE_NONE && subetha_handle_destroy(rows) != SUBETHA_OK) {
@@ -3327,38 +3249,25 @@ int subetha_workload_memory_create(const char *base, uint32_t mode, uint64_t cap
     return problems;
 }
 
-static int32_t memory_open(const char *base, uint32_t mode, uint64_t capacity, subetha_handle *ids, subetha_handle *rows,
-                           subetha_handle *lock)
+static int32_t memory_open(const char *base, uint32_t mode, uint64_t capacity, subetha_handle *ids, subetha_handle *rows)
 {
-    char ids_path[512], rows_path[512], lock_path[512];
-    memory_paths(ids_path, rows_path, lock_path, sizeof ids_path, base);
+    char ids_path[512], rows_path[512];
+    memory_paths(ids_path, rows_path, sizeof ids_path, base);
     *ids = SUBETHA_HANDLE_NONE;
     *rows = SUBETHA_HANDLE_NONE;
-    *lock = SUBETHA_HANDLE_NONE;
     int32_t rc = subetha_universal_open(ids_path, capacity, MEMORY_ID_BYTES, mode, ids);
     if (rc == SUBETHA_OK) {
         rc = subetha_hashmap_open(rows_path, (uint32_t)(capacity * 2 + 64), MEMORY_ID_BYTES, MEMORY_ROW_BYTES, mode, rows);
     }
-    if (rc == SUBETHA_OK) {
-        rc = subetha_rwlock_open(lock_path, mode, lock);
-    }
-    if (rc != SUBETHA_OK) {
-        if (*rows != SUBETHA_HANDLE_NONE) {
-            subetha_handle_destroy(*rows);
-        }
-        if (*ids != SUBETHA_HANDLE_NONE) {
-            subetha_handle_destroy(*ids);
-        }
+    if (rc != SUBETHA_OK && *ids != SUBETHA_HANDLE_NONE) {
+        subetha_handle_destroy(*ids);
     }
     return rc;
 }
 
-static int memory_close(subetha_handle ids, subetha_handle rows, subetha_handle lock)
+static int memory_close(subetha_handle ids, subetha_handle rows)
 {
     int problems = 0;
-    if (subetha_handle_destroy(lock) != SUBETHA_OK) {
-        problems++;
-    }
     if (subetha_handle_destroy(rows) != SUBETHA_OK) {
         problems++;
     }
@@ -3368,18 +3277,17 @@ static int memory_close(subetha_handle ids, subetha_handle rows, subetha_handle 
     return problems;
 }
 
-/* Add `records` records, ids `writer * records` upward, each under the
- * write hold; writer 0 migrates the set halfway through. items are
- * records added, retries the write holds that timed out and were tried
- * again. */
+/* Add `records` records, ids `writer * records` upward, each record before
+ * its id; writer 0 migrates the set halfway through. items are records
+ * added, total_ns the adds' times summed. */
 int subetha_workload_memory_writer(const char *base, uint32_t mode, uint32_t writer, uint32_t writers, uint32_t records,
                                    subetha_workload_stats *out)
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
     uint64_t capacity = (uint64_t)writers * records;
-    subetha_handle ids, rows, lock;
-    int32_t rc = memory_open(base, mode, capacity, &ids, &rows, &lock);
+    subetha_handle ids, rows;
+    int32_t rc = memory_open(base, mode, capacity, &ids, &rows);
     if (rc != SUBETHA_OK) {
         wl_detail("memory writer", "open the store", rc);
         return 1;
@@ -3391,39 +3299,23 @@ int subetha_workload_memory_writer(const char *base, uint32_t mode, uint32_t wri
         put_u64(key, id);
         memory_row(row, id, writer, r);
         uint64_t t0 = now_ns();
-        uint64_t hold = 0;
-        for (;;) {
-            rc = subetha_rwlock_write(lock, MEMORY_LOCK_MS, &hold);
-            if (rc == SUBETHA_OK) {
-                break;
-            }
-            if (rc != SUBETHA_E_TIMEOUT) {
-                wl_detail("memory writer", "take the write hold", rc);
-                problems++;
-                break;
-            }
-            out->retries++;
-        }
-        if (problems != 0) {
-            break;
+        uint32_t outcome = 0;
+        rc = subetha_hashmap_insert(rows, key, sizeof key, row, sizeof row, &outcome);
+        if (rc != SUBETHA_OK) {
+            wl_detail("memory writer", "add a record", rc);
+            problems++;
+        } else if (outcome != SUBETHA_MAP_INSERTED) {
+            fprintf(stderr, "  memory writer %u: id %llu already had a record\n", (unsigned)writer, (unsigned long long)id);
+            problems++;
         }
         bool added = false;
-        rc = subetha_universal_insert(ids, key, sizeof key, &added);
-        if (rc != SUBETHA_OK) {
-            wl_detail("memory writer", "add an id", rc);
-            problems++;
-        } else if (!added) {
-            fprintf(stderr, "  memory writer %u: id %llu was already in the set\n", (unsigned)writer, (unsigned long long)id);
-            problems++;
-        }
-        uint32_t outcome = 0;
         if (problems == 0) {
-            rc = subetha_hashmap_insert(rows, key, sizeof key, row, sizeof row, &outcome);
+            rc = subetha_universal_insert(ids, key, sizeof key, &added);
             if (rc != SUBETHA_OK) {
-                wl_detail("memory writer", "add a record", rc);
+                wl_detail("memory writer", "add an id", rc);
                 problems++;
-            } else if (outcome != SUBETHA_MAP_INSERTED) {
-                fprintf(stderr, "  memory writer %u: id %llu already had a record\n", (unsigned)writer, (unsigned long long)id);
+            } else if (!added) {
+                fprintf(stderr, "  memory writer %u: id %llu was already in the set\n", (unsigned)writer, (unsigned long long)id);
                 problems++;
             }
         }
@@ -3433,31 +3325,27 @@ int subetha_workload_memory_writer(const char *base, uint32_t mode, uint32_t wri
                 problems++;
             }
         }
-        if ((rc = subetha_rwlock_unlock(lock, hold)) != SUBETHA_OK) {
-            wl_detail("memory writer", "release the write hold", rc);
-            problems++;
-        }
         note_round_trip(out, now_ns() - t0);
         out->items++;
         out->bytes += MEMORY_ID_BYTES + MEMORY_ROW_BYTES;
     }
     out->elapsed_ns = now_ns() - start;
-    problems += memory_close(ids, rows, lock);
+    problems += memory_close(ids, rows);
     return problems;
 }
 
-/* `lookups` lookups of ids across every writer's range, each under a
- * read hold. items are lookups, bytes the record bytes of the ids found,
- * refusals the ids not yet stored, retries the read holds that timed out
- * and were tried again. */
+/* `lookups` lookups of ids across every writer's range. items are lookups,
+ * bytes the record bytes of the ids found, refusals the ids not yet in the
+ * set, retries those among them whose record was already stored ahead of
+ * the id. */
 int subetha_workload_memory_reader(const char *base, uint32_t mode, uint32_t reader, uint32_t writers, uint32_t records,
                                    uint32_t lookups, subetha_workload_stats *out)
 {
     int problems = 0;
     memset(out, 0, sizeof *out);
     uint64_t capacity = (uint64_t)writers * records;
-    subetha_handle ids, rows, lock;
-    int32_t rc = memory_open(base, mode, capacity, &ids, &rows, &lock);
+    subetha_handle ids, rows;
+    int32_t rc = memory_open(base, mode, capacity, &ids, &rows);
     if (rc != SUBETHA_OK) {
         wl_detail("memory reader", "open the store", rc);
         return 1;
@@ -3470,28 +3358,9 @@ int subetha_workload_memory_reader(const char *base, uint32_t mode, uint32_t rea
         uint8_t key[MEMORY_ID_BYTES], row[MEMORY_ROW_BYTES];
         put_u64(key, id);
         uint64_t t0 = now_ns();
-        uint64_t hold = 0;
-        for (;;) {
-            rc = subetha_rwlock_read(lock, MEMORY_LOCK_MS, &hold);
-            if (rc == SUBETHA_OK) {
-                break;
-            }
-            if (rc != SUBETHA_E_TIMEOUT) {
-                wl_detail("memory reader", "take the read hold", rc);
-                problems++;
-                break;
-            }
-            out->retries++;
-        }
-        if (problems != 0) {
-            break;
-        }
-        subetha_universal_stats before, after;
         bool present = false;
-        if (subetha_universal_read_stats(ids, &before) != SUBETHA_OK ||
-            subetha_universal_contains(ids, key, sizeof key, &present) != SUBETHA_OK) {
-            fprintf(stderr, "  memory reader %u: the set would not answer for id %llu\n", (unsigned)reader,
-                    (unsigned long long)id);
+        if ((rc = subetha_universal_contains(ids, key, sizeof key, &present)) != SUBETHA_OK) {
+            wl_detail("memory reader", "look an id up", rc);
             problems++;
         } else {
             size_t len = 0;
@@ -3500,25 +3369,20 @@ int subetha_workload_memory_reader(const char *base, uint32_t mode, uint32_t rea
                 out->bytes += MEMORY_ROW_BYTES;
             } else if (!present && rc == SUBETHA_E_MAP_KEY_ABSENT) {
                 out->refusals++;
+            } else if (!present && rc == SUBETHA_OK && memory_row_ok(row, id)) {
+                out->refusals++;
+                out->retries++;
             } else {
                 fprintf(stderr, "  memory reader %u: id %llu is %s the set and its record answered %d (%s)\n", (unsigned)reader,
                         (unsigned long long)id, present ? "in" : "not in", (int)rc, subetha_strerror(rc));
                 problems++;
             }
-            if (subetha_universal_read_stats(ids, &after) != SUBETHA_OK || after.stamp != before.stamp) {
-                fprintf(stderr, "  memory reader %u: the set migrated under a read hold\n", (unsigned)reader);
-                problems++;
-            }
-        }
-        if ((rc = subetha_rwlock_unlock(lock, hold)) != SUBETHA_OK) {
-            wl_detail("memory reader", "release the read hold", rc);
-            problems++;
         }
         note_round_trip(out, now_ns() - t0);
         out->items++;
     }
     out->elapsed_ns = now_ns() - start;
-    problems += memory_close(ids, rows, lock);
+    problems += memory_close(ids, rows);
     return problems;
 }
 
@@ -3528,8 +3392,8 @@ int subetha_workload_memory_verify(const char *base, uint32_t mode, uint32_t wri
 {
     int problems = 0;
     uint64_t capacity = (uint64_t)writers * records;
-    subetha_handle ids, rows, lock;
-    int32_t rc = memory_open(base, mode, capacity, &ids, &rows, &lock);
+    subetha_handle ids, rows;
+    int32_t rc = memory_open(base, mode, capacity, &ids, &rows);
     if (rc != SUBETHA_OK) {
         wl_detail("memory verify", "open the store", rc);
         return 1;
@@ -3544,7 +3408,7 @@ int subetha_workload_memory_verify(const char *base, uint32_t mode, uint32_t wri
                 (unsigned long long)hstats.len, (unsigned long long)capacity, (unsigned)ustats.strategy);
         problems++;
     }
-    problems += memory_close(ids, rows, lock);
+    problems += memory_close(ids, rows);
     return problems;
 }
 

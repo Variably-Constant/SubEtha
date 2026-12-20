@@ -144,7 +144,7 @@ Ubuntu host to a remote datacenter VPS, ~22 ms RTT.
 Over the real internet the same inversion holds. Clean, all three are
 within noise (~300-335). Under loss `TcpTlsBridge` collapses to single-digit
 Mbit/s and finally to zero (it cannot finish the transfer before the cap as
-TCP backs off). QUIC and Sens-O-Matic / RLC both hold ~260-300: QUIC via BBR
+TCP backs off). QUIC and Sens-O-Matic / RLC both hold 258-300: QUIC via BBR
 and ARQ, Sens-O-Matic via forward error correction. A rigorous
 interleaved-paired analysis of QUIC vs Sens-O-Matic / RLC on this path put
 them at a statistical tie at 0-5% loss with QUIC ~15% ahead at 8% (the FEC
@@ -158,8 +158,8 @@ contract on real Apple hardware. Measured with the Mac (macOS 10.15 Catalina,
 Intel 2012 i5-3210M) as the secure-transport receiver and a Linux client
 injecting loss on its egress, over two WAN paths: a home Ubuntu host (~32 ms)
 and the datacenter Linux VPS (~23 ms). The transfer is a smaller ~20 MB - the
-decade-old chip bounds the receive-side FEC-decode / TLS work, which is the
-honest property of this endpoint, not an artifact.
+decade-old chip bounds the receive-side FEC-decode / TLS work, which is a
+property of this endpoint, not an artifact.
 
 | Path / loss | `QuicBridge` | `TcpTlsBridge` | Sens-O-Matic / RLC |
 |---|---:|---:|---:|
@@ -175,10 +175,10 @@ and then zero (TCP backs off) while QUIC and Sens-O-Matic / RLC hold - the FEC
 decode runs on the macOS receiver and sustains 142-206 Mbit/s through 3-8% loss
 exactly as it does on Linux. This is the conservative result: on macOS < 14.4
 the cross-process waker falls back to polling (the `os_sync` public futex is a
-14.4+ API), so a newer Mac takes the fast path automatically. The first build
-on Apple hardware also surfaced three portability fixes (`O_DIRECT` ->
-`fcntl(F_NOCACHE)`, `iceoryx2`/`MSG_NOSIGNAL` gated off macOS, and the `os_sync`
-14.4 symbols resolved via `dlsym`).
+14.4+ API), so a newer Mac takes the fast path automatically. On macOS the
+direct-file ring bypasses the page cache with `fcntl(F_NOCACHE)` where Linux
+uses `O_DIRECT`, the `iceoryx2` contender is not built (its POSIX layer needs
+`MSG_NOSIGNAL`), and the `os_sync` 14.4 symbols are resolved through `dlsym`.
 
 ## Choosing a transport
 

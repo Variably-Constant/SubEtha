@@ -87,54 +87,19 @@ def test_a_batched_increment_counts_the_same(scratch):
     assert counter.load() == THREADS * PER_THREAD
 
 
-def test_a_lock_lets_one_writer_in_at_a_time(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    counter = subetha.Atomic(scratch("guarded"), init=0)
-    overlaps = subetha.Atomic(scratch("overlaps"), init=0)
-    inside = subetha.Atomic(scratch("inside"), init=0)
+def test_a_set_tells_exactly_one_thread_each_value_was_new(scratch):
+    values = subetha.Universal(scratch("uni"), capacity=1024)
+    new = [0] * THREADS
 
-    def work(_):
-        for _ in range(100):
-            with lock.write():
-                if inside.fetch_add(1) != 0:
-                    overlaps.fetch_add(1)
-                counter.fetch_add(1)
-                inside.fetch_sub(1)
+    def work(n):
+        for value in range(200):
+            if values.insert(value):
+                new[n] += 1
 
     run_in_threads(work)
-    assert counter.load() == THREADS * 100
-    assert overlaps.load() == 0, "two writers were inside the lock at once"
-
-
-def test_a_lock_lets_many_readers_in(scratch):
-    lock = subetha.RWLock(scratch("lock"))
-    seen = subetha.Atomic(scratch("seen"), init=0)
-
-    def work(_):
-        for _ in range(100):
-            with lock.read():
-                seen.fetch_add(1)
-
-    run_in_threads(work)
-    assert seen.load() == THREADS * 100
-
-
-def test_a_semaphore_never_hands_out_more_permits_than_it_has(scratch):
-    permits = 3
-    gate = subetha.Semaphore(scratch("sem"), initial=permits, max_permits=permits)
-    held = subetha.Atomic(scratch("held"), init=0)
-    over = subetha.Atomic(scratch("over"), init=0)
-
-    def work(_):
-        for _ in range(100):
-            with gate.acquire():
-                if held.fetch_add(1) >= permits:
-                    over.fetch_add(1)
-                held.fetch_sub(1)
-
-    run_in_threads(work)
-    assert over.load() == 0, "more holders than the semaphore has permits"
-    assert held.load() == 0, "a permit was not given back"
+    assert sum(new) == 200, "every value is new to exactly one of the threads adding it"
+    assert len(values) == 200
+    assert sorted(values.snapshot()) == list(range(200))
 
 
 def test_a_ring_carries_everything_several_senders_put_in(scratch):
@@ -218,19 +183,34 @@ def test_a_region_view_stays_valid_while_other_threads_work(scratch):
     view.release()
 
 
-def test_a_lease_is_held_by_one_thread_at_a_time(scratch):
-    # Every thread here is the same process, so they share the claim
-    # rather than competing for it. What is checked is that taking and
-    # giving back from several threads leaves it consistent.
-    lease = subetha.OwnerLease(scratch("lease"))
+def test_one_fork_handle_counts_every_push_from_every_thread(scratch):
+    arena = subetha.ForkArena(scratch("fork"), element_size=8)
+    handle = arena.handle()
+    run_in_threads(lambda n: [handle.push(n.to_bytes(8, "little")) for _ in range(PER_THREAD)])
+    assert len(handle) == THREADS * PER_THREAD, "calls on one handle take turns and lose nothing"
+    held = sorted(int.from_bytes(handle.get(i), "little") for i in range(len(handle)))
+    assert held == sorted(n for n in range(THREADS) for _ in range(PER_THREAD))
 
-    def work(_):
-        for _ in range(50):
-            with lease.hold():
-                pass
+
+def test_shared_fork_handles_on_threads_never_read_a_torn_element(scratch):
+    arena = subetha.ForkArena(scratch("fork-shared"), format="<QQ", shared=True)
+    shared = arena.handle().share()
+    for _ in range(64):
+        shared.push((0, 0))
+    handles = [shared.share_again() for _ in range(THREADS)]
+
+    def work(n):
+        mine = handles[n]
+        for turn in range(PER_THREAD):
+            slot = turn % 64
+            if n % 2:
+                mine.set(slot, (turn, turn))
+            else:
+                first, second = mine.get(slot)
+                assert first == second, "a read saw parts of two writes"
 
     run_in_threads(work)
-    assert lease.owner is None, "every hold must have been given back"
+    assert len(shared) == 64
 
 
 def test_an_observed_object_counts_every_record_from_every_thread():

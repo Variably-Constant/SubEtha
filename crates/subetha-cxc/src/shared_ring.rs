@@ -1,4 +1,4 @@
-//! `SharedRing<P>` - cross-thread / cross-process lock-free MPMC ring
+//! `SharedRing` - cross-thread / cross-process lock-free MPMC ring
 //! backed by a memory-mapped file.
 //!
 //! One mechanism gives you three deployment modes:
@@ -19,19 +19,21 @@
 //!
 //! ```text
 //! +-----------------------------+
-//! | RingHeader  (64B aligned)   |  producer_seq, consumer_seq,
-//! |                             |  capacity, slot_size, magic
+//! | RingHeader (3 x 64B lines)  |  magic, capacity, slot_size, epoch;
+//! |                             |  producer_seq; consumer_seq
 //! +-----------------------------+
-//! | Slot[0] (64B cache line)    |  state + sequence + payload
+//! | Slot[0] (64B cache line)    |  sequence + payload
 //! | Slot[1]                     |
 //! | ...                         |
 //! | Slot[capacity - 1]          |
 //! +-----------------------------+
 //! ```
 //!
-//! Each slot is exactly one cache line (64 bytes). The state field
-//! advances through empty -> claimed by producer -> published ->
-//! claimed by consumer -> empty in a closed loop.
+//! Each slot is exactly one cache line (64 bytes): an 8-byte sequence
+//! and a 56-byte payload. The sequence alone says where the slot is in
+//! its cycle: equal to a producer's position, it is free for that
+//! producer; one past it, it holds a published item; a capacity past
+//! the consumer's position, it is free for the next lap.
 //!
 //! # Concurrency protocol
 //!
@@ -57,7 +59,6 @@
 //! This is the classic Vyukov MPMC bounded-queue protocol.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,6 +72,14 @@ pub const SLOT_SIZE: usize = 64;
 
 /// Payload bytes per slot = SLOT_SIZE - sizeof(sequence: u64).
 pub const PAYLOAD_BYTES: usize = SLOT_SIZE - std::mem::size_of::<u64>();
+
+/// Where a published slot's sequence word carries its item's kind: the two
+/// bits above every position a ring reaches. A plain item's kind is zero,
+/// so its sequence values are the positions themselves.
+const KIND_SHIFT: u32 = 62;
+
+/// The position bits of a slot's sequence word.
+const SEQ_MASK: u64 = (1 << KIND_SHIFT) - 1;
 
 /// Header layout: three cache lines so the two hot counters never
 /// false-share. Line 0 is read-mostly metadata (plus the
@@ -358,14 +367,6 @@ unsafe fn init_ring_layout_raw(ptr: *mut u8, capacity: usize) {
     }
 }
 
-/// Cross-thread / cross-process / disk-persistent MPMC ring.
-///
-/// Payloads must fit in [`PAYLOAD_BYTES`]; larger items must be
-/// chunked by the caller.
-///
-/// `_file` is `None` for rings created via [`SharedRing::create_anon`]
-/// (anonymous in-memory mapping, in-process only) and `Some` for
-/// file-backed rings.
 /// Backing-store discriminator for `SharedRing`. Holds the
 /// underlying memory owner so it stays alive for the lifetime of
 /// the ring; raw byte access goes through `SharedRing::raw_ptr`.
@@ -376,13 +377,17 @@ enum SharedRingBacking {
     /// Anonymous in-process memory.
     Anon(MmapMut),
     /// File-backed (cross-process via page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named RAM-resident shared memory (cross-process, no page cache).
     Shm(crate::shm_file::ShmFile),
     /// Caller-owned region (huge / large pages, or any `RegionOwner`).
     Region(Box<dyn crate::spsc_ring::RegionOwner>),
 }
 
+/// Cross-thread / cross-process / disk-persistent MPMC ring.
+///
+/// Payloads must fit in [`PAYLOAD_BYTES`]; larger items must be
+/// chunked by the caller.
 pub struct SharedRing {
     _backing: SharedRingBacking,
     raw_ptr: *mut u8,
@@ -402,36 +407,121 @@ impl subetha_sidecar::AdaptiveInstance for SharedRing {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RingError {
     /// Ring is full; producer cannot insert.
     Full,
     /// Ring is empty; consumer cannot drain.
     Empty,
-    /// File-backed mapping exists but the magic / capacity does not
-    /// match the requested layout.
-    LayoutMismatch,
+    /// The backing holds another layout; the error names the field that
+    /// differs, what the backing holds and what was asked for.
+    LayoutMismatch(crate::layout::Mismatch),
     /// Payload exceeds [`PAYLOAD_BYTES`].
     PayloadTooLarge,
     /// The operation requires ordering stamps but the ring was not
     /// constructed with `with_ordering_stamps()`.
     NotStamped,
-    /// Merge-mode pop on a multi-consumer ring requires the drainer
-    /// lease and another consumer currently holds it. The caller
-    /// backs off and retries; when the holder releases (or its
-    /// heartbeat goes stale past the grace window) a later pop
-    /// acquires the lease automatically.
-    NotDrainer,
+    /// The ring carries ordering stamps, which hold the slot head that
+    /// frames and the Vyukov shape need, so the two cannot be combined.
+    Stamped,
+    /// The call passed what the structure cannot take; the text says
+    /// which argument and what it must be.
+    InvalidArgument(&'static str),
+    /// An ordering region names a stamp kind this build does not read.
+    UnknownStampKind(u32),
     /// Reserved. The adaptive ring walks every backing it has used
     /// for the ring's life, so a morph is never deferred behind one
     /// and nothing returns this.
     StaleBacklog,
-    /// I/O error opening or mapping the file.
-    IoError(std::io::ErrorKind),
+    /// The next item is a plain item where a frame was asked for. It
+    /// stays on the ring for a receive that takes it.
+    NotAFrame,
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for RingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "the ring is full"),
+            Self::Empty => write!(f, "the ring is empty"),
+            Self::LayoutMismatch(m) => write!(f, "a ring of another shape: {m}"),
+            Self::PayloadTooLarge => write!(f, "the payload exceeds {PAYLOAD_BYTES} bytes"),
+            Self::NotStamped => write!(f, "the ring was not built with ordering stamps"),
+            Self::Stamped => write!(
+                f,
+                "ordering stamps hold the slot head that frames and the Vyukov shape need"
+            ),
+            Self::InvalidArgument(what) => write!(f, "{what}"),
+            Self::UnknownStampKind(k) => {
+                write!(f, "the ordering region names stamp kind {k}, which this build does not read")
+            }
+            Self::StaleBacklog => write!(f, "a morph was deferred behind an undrained backing"),
+            Self::NotAFrame => write!(f, "the next item is a plain item, not a frame"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full
+            | Self::Empty
+            | Self::LayoutMismatch(_)
+            | Self::PayloadTooLarge
+            | Self::NotStamped
+            | Self::Stamped
+            | Self::InvalidArgument(_)
+            | Self::UnknownStampKind(_)
+            | Self::StaleBacklog
+            | Self::NotAFrame => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for RingError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
+}
+
+/// The first of the header's magic, capacity and slot size that differs
+/// from a ring of `capacity` slots.
+fn header_matches(header: &RingHeader, capacity: usize) -> Result<(), RingError> {
+    crate::layout::Mismatch::first(&[
+        ("magic", header.magic, RING_MAGIC),
+        ("capacity", header.capacity, capacity as u64),
+        ("slot size", header.slot_size, SLOT_SIZE as u64),
+    ])
+    .map_err(RingError::LayoutMismatch)
+}
+
+/// A backing of `len` bytes, refused when it is shorter than `wanted`.
+pub(crate) fn long_enough(len: u64, wanted: usize) -> Result<(), RingError> {
+    if len < wanted as u64 {
+        return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+            "length",
+            len,
+            wanted as u64,
+        )));
+    }
+    Ok(())
+}
+
+/// A region base, refused when it is not aligned to a ring header; the
+/// refusal names the alignment the address has.
+fn aligned(ptr: *const u8) -> Result<(), RingError> {
+    let address = ptr as usize;
+    let wanted = std::mem::align_of::<RingHeader>();
+    if address.is_multiple_of(wanted) {
+        return Ok(());
+    }
+    Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+        "alignment",
+        1u64 << address.trailing_zeros(),
+        wanted as u64,
+    )))
 }
 
 impl SharedRing {
@@ -452,7 +542,37 @@ impl SharedRing {
         init_ring_layout(&mut mmap, capacity);
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SharedRingBacking::File(file, mmap),
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
+            raw_ptr, capacity,
+            header_sidecar: subetha_core::HandshakeHeader::new(),
+            ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
+        })
+    }
+
+    /// Obtain the ring at `path`: built by whichever caller wins the
+    /// creation election when no ring is there, and attached to, items and
+    /// all, when one is. [`RingError::LayoutMismatch`] when the ring there
+    /// holds another capacity.
+    ///
+    /// # Panics
+    /// When `capacity` is not a power of two of at least 2.
+    pub fn create_or_attach(path: impl AsRef<Path>, capacity: usize) -> Result<Self, RingError> {
+        assert!(capacity.is_power_of_two() && capacity >= 2,
+                "capacity must be pow2 >= 2");
+        let total = ring_file_size(capacity);
+        let (file, mut mmap) = crate::mmf_attach::create_or_attach(
+            path.as_ref(),
+            total,
+            |ptr| unsafe { init_ring_layout_raw(ptr, capacity) },
+            |ptr| unsafe { (*(ptr as *const RingHeader)).magic },
+            RING_MAGIC,
+        )
+        .map_err(|e| crate::mmf_attach::attach_error(e, RingError::LayoutMismatch))?;
+        let header = unsafe { &*(mmap.as_ptr() as *const RingHeader) };
+        header_matches(header, capacity)?;
+        let raw_ptr = mmap.as_mut_ptr();
+        Ok(Self {
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -500,9 +620,7 @@ impl SharedRing {
         assert!(capacity.is_power_of_two() && capacity >= 2,
                 "capacity must be pow2 >= 2");
         let total = ring_file_size(capacity);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let slice = shm.as_mut_slice();
         let raw_ptr = slice.as_mut_ptr();
         unsafe { init_ring_layout_raw(raw_ptr, capacity) };
@@ -521,18 +639,11 @@ impl SharedRing {
         expected_capacity: usize,
     ) -> Result<Self, RingError> {
         let total = ring_file_size(expected_capacity);
-        if shm.len() < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(shm.len() as u64, total)?;
         let slice = shm.as_mut_slice();
         let raw_ptr = slice.as_mut_ptr();
         let header = unsafe { &*(raw_ptr as *const RingHeader) };
-        if header.magic != RING_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        header_matches(header, expected_capacity)?;
         Ok(Self {
             _backing: SharedRingBacking::Shm(shm),
             raw_ptr, capacity: expected_capacity,
@@ -554,13 +665,9 @@ impl SharedRing {
     ) -> Result<Self, RingError> {
         assert!(capacity.is_power_of_two() && capacity >= 2,
                 "capacity must be pow2 >= 2");
-        if region.region_len() < ring_file_size(capacity) {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(region.region_len() as u64, ring_file_size(capacity))?;
         let raw_ptr = region.region_ptr();
-        if !(raw_ptr as usize).is_multiple_of(std::mem::align_of::<RingHeader>()) {
-            return Err(RingError::LayoutMismatch);
-        }
+        aligned(raw_ptr)?;
         unsafe { init_ring_layout_raw(raw_ptr, capacity) };
         Ok(Self {
             _backing: SharedRingBacking::Region(Box::new(region)),
@@ -576,20 +683,11 @@ impl SharedRing {
     pub fn open_in_region<R: crate::spsc_ring::RegionOwner>(
         mut region: R, expected_capacity: usize,
     ) -> Result<Self, RingError> {
-        if region.region_len() < ring_file_size(expected_capacity) {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(region.region_len() as u64, ring_file_size(expected_capacity))?;
         let raw_ptr = region.region_ptr();
-        if !(raw_ptr as usize).is_multiple_of(std::mem::align_of::<RingHeader>()) {
-            return Err(RingError::LayoutMismatch);
-        }
+        aligned(raw_ptr)?;
         let header = unsafe { &*(raw_ptr as *const RingHeader) };
-        if header.magic != RING_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        header_matches(header, expected_capacity)?;
         Ok(Self {
             _backing: SharedRingBacking::Region(Box::new(region)),
             raw_ptr, capacity: expected_capacity,
@@ -616,24 +714,16 @@ impl SharedRing {
         // File-size pre-check: refuse to map past EOF so callers
         // get a clean LayoutMismatch instead of the OS's
         // PermissionDenied / EINVAL.
-        let actual_len = file.metadata()?.len();
-        if (actual_len as usize) < total {
-            return Err(RingError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         // The opener's first traffic pass otherwise faults per 4 KiB
         // across the whole ring; populate in one call instead.
         crate::mmf_warm::warm_mmap(&mut mmap);
         let header = unsafe { &*(mmap.as_ptr() as *const RingHeader) };
-        if header.magic != RING_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != SLOT_SIZE as u64
-        {
-            return Err(RingError::LayoutMismatch);
-        }
+        header_matches(header, expected_capacity)?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: SharedRingBacking::File(file, mmap),
+            _backing: SharedRingBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -659,6 +749,13 @@ impl SharedRing {
     /// Try to push `payload` into the ring. Returns `Err(Full)` when
     /// the ring is full.
     pub fn try_push(&self, payload: &[u8]) -> Result<(), RingError> {
+        self.try_push_kind(payload, 0)
+    }
+
+    /// [`try_push`](Self::try_push) of an item of `kind` (below 4), which
+    /// the slot's sequence word carries from the store that publishes it.
+    #[inline]
+    pub(crate) fn try_push_kind(&self, payload: &[u8], kind: u8) -> Result<(), RingError> {
         if payload.len() > PAYLOAD_BYTES {
             return Err(RingError::PayloadTooLarge);
         }
@@ -666,7 +763,7 @@ impl SharedRing {
         loop {
             let pos = header.producer_seq.load(Ordering::Relaxed);
             let slot = self.slot(pos as usize);
-            let seq = slot.sequence.load(Ordering::Acquire);
+            let seq = slot.sequence.load(Ordering::Acquire) & SEQ_MASK;
             let diff = seq as i64 - pos as i64;
             if diff == 0 {
                 // Slot is ours to claim; CAS producer_seq forward.
@@ -695,7 +792,7 @@ impl SharedRing {
                         }
                     }
                     // Publish: bump sequence so consumer sees it.
-                    slot.sequence.store(pos + 1, Ordering::Release);
+                    slot.sequence.store((pos + 1) | (u64::from(kind) << KIND_SHIFT), Ordering::Release);
                     // The slot line's next reader is the consumer on
                     // another core: demote it toward the shared LLC
                     // (NOP on silicon without CLDEMOTE).
@@ -741,7 +838,7 @@ impl SharedRing {
         let header = self.header();
         let pos = header.producer_seq.load(Ordering::Relaxed);
         let slot = self.slot(pos as usize);
-        let seq = slot.sequence.load(Ordering::Acquire);
+        let seq = slot.sequence.load(Ordering::Acquire) & SEQ_MASK;
         if seq != pos {
             // Slot still holds an unconsumed value (seq < pos+1 means
             // we lapped the consumer). Ring is full.
@@ -785,7 +882,7 @@ impl SharedRing {
         let header = self.header();
         let pos = header.consumer_seq.load(Ordering::Relaxed);
         let slot = self.slot(pos as usize);
-        let seq = slot.sequence.load(Ordering::Acquire);
+        let seq = slot.sequence.load(Ordering::Acquire) & SEQ_MASK;
         if seq != pos + 1 {
             // Producer hasn't published this slot yet.
             return Err(RingError::Empty);
@@ -818,6 +915,16 @@ impl SharedRing {
     /// Try to pop one payload into `out`. On success, returns the
     /// number of bytes written. On `Err(Empty)`, the ring is empty.
     pub fn try_pop(&self, out: &mut [u8]) -> Result<usize, RingError> {
+        self.try_pop_if(out, |_| true).map(|(n, _)| n)
+    }
+
+    /// [`try_pop`](Self::try_pop) of an item whose kind `accept` takes:
+    /// the bytes written and the kind. The kind is read with the sequence
+    /// word that shows the slot published, before the claim, so an item of
+    /// a kind `accept` refuses stays on the ring and the call returns
+    /// [`RingError::NotAFrame`].
+    #[inline]
+    pub(crate) fn try_pop_if(&self, out: &mut [u8], accept: impl Fn(u8) -> bool) -> Result<(usize, u8), RingError> {
         if out.len() < PAYLOAD_BYTES {
             return Err(RingError::PayloadTooLarge);
         }
@@ -825,9 +932,13 @@ impl SharedRing {
         loop {
             let pos = header.consumer_seq.load(Ordering::Relaxed);
             let slot = self.slot(pos as usize);
-            let seq = slot.sequence.load(Ordering::Acquire);
-            let diff = seq as i64 - (pos + 1) as i64;
+            let raw = slot.sequence.load(Ordering::Acquire);
+            let diff = (raw & SEQ_MASK) as i64 - (pos + 1) as i64;
             if diff == 0 {
+                let kind = (raw >> KIND_SHIFT) as u8;
+                if !accept(kind) {
+                    return Err(RingError::NotAFrame);
+                }
                 // Slot is ready for us; CAS consumer_seq forward.
                 // Write-intent prefetch ahead of the RMW (see
                 // try_push).
@@ -849,7 +960,7 @@ impl SharedRing {
                     crate::cache_ops::cldemote(slot as *const Slot as *const u8);
                     self.ring_sidecar
                         .push_op(crate::sidecar_ops::ring::OP_POP, 0);
-                    return Ok(PAYLOAD_BYTES);
+                    return Ok((PAYLOAD_BYTES, kind));
                 }
                 // CAS lost; retry.
             } else if diff < 0 {
@@ -1064,8 +1175,8 @@ mod tests {
         // Consumer at pos=0 sees Empty even though producer_seq says
         // there's an item; this is the stuck-slot pathology.
         let mut out = [0u8; PAYLOAD_BYTES];
-        assert_eq!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty);
-        assert_eq!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty));
+        assert!(matches!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty));
         assert_eq!(
             ring.approx_len(),
             1,
@@ -1198,10 +1309,10 @@ mod tests {
         for i in 0..4u8 {
             ring.try_push_spsc(&[i; 8]).unwrap();
         }
-        assert_eq!(
+        assert!(matches!(
             ring.try_push_spsc(&[99u8; 8]).unwrap_err(),
             RingError::Full,
-        );
+        ));
         // After consuming one slot via the SPSC pop, push works again.
         let mut out = [0u8; PAYLOAD_BYTES];
         ring.try_pop_spsc(&mut out).unwrap();
@@ -1221,7 +1332,7 @@ mod tests {
         assert_eq!(n, PAYLOAD_BYTES);
         assert_eq!(out, payload);
         // Second pop on empty ring returns Empty.
-        assert_eq!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty);
+        assert!(matches!(ring.try_pop(&mut out).unwrap_err(), RingError::Empty));
     }
 
     #[test]
@@ -1233,7 +1344,7 @@ mod tests {
             ring.try_push(&p).unwrap();
         }
         // Fifth push must fail with Full, matching file-backed behavior.
-        assert_eq!(ring.try_push(&[0u8; PAYLOAD_BYTES]).unwrap_err(), RingError::Full);
+        assert!(matches!(ring.try_push(&[0u8; PAYLOAD_BYTES]).unwrap_err(), RingError::Full));
     }
 
     #[test]
@@ -1277,8 +1388,22 @@ mod tests {
         let p = tmp_path("wrong-cap");
         let _r = SharedRing::create(&p, 16).unwrap();
         match SharedRing::open(&p, 32) {
-            Err(RingError::LayoutMismatch) => {}
-            other => panic!("expected LayoutMismatch, got {:?}",
+            Err(RingError::LayoutMismatch(m))
+                if m == crate::layout::Mismatch::new(
+                    "length",
+                    ring_file_size(16) as u64,
+                    ring_file_size(32) as u64,
+                ) => {}
+            other => panic!("expected the 16-slot length where 32 slots' was asked for, got {:?}",
+                            other.as_ref().err()),
+        }
+        match SharedRing::open(&p, 8) {
+            Err(RingError::LayoutMismatch(crate::layout::Mismatch {
+                field: "capacity",
+                found: 16,
+                wanted: 8,
+            })) => {}
+            other => panic!("expected a capacity of 16 where 8 was asked for, got {:?}",
                             other.as_ref().err()),
         }
     }
@@ -1292,7 +1417,7 @@ mod tests {
             r.try_push(&payload).unwrap();
         }
         // Ring should now be full.
-        assert_eq!(r.try_push(&[42; 4]).unwrap_err(), RingError::Full);
+        assert!(matches!(r.try_push(&[42; 4]).unwrap_err(), RingError::Full));
 
         let mut buf = [0u8; PAYLOAD_BYTES];
         for i in 0..8u8 {
@@ -1301,7 +1426,7 @@ mod tests {
             assert_eq!(&buf[..4], &[i, i, i, i]);
         }
         // Now empty.
-        assert_eq!(r.try_pop(&mut buf).unwrap_err(), RingError::Empty);
+        assert!(matches!(r.try_pop(&mut buf).unwrap_err(), RingError::Empty));
     }
 
     #[test]
@@ -1366,6 +1491,21 @@ mod tests {
     }
 
     #[test]
+    fn create_or_attach_keeps_the_items_and_refuses_another_capacity() {
+        let p = tmp_path("create-or-attach");
+        let first = SharedRing::create_or_attach(&p, 16).unwrap();
+        first.try_push(b"kept").unwrap();
+        let second = SharedRing::create_or_attach(&p, 16).expect("a second call attaches");
+        let mut buf = [0u8; PAYLOAD_BYTES];
+        second.try_pop(&mut buf).expect("the item the first handle pushed is still there");
+        assert_eq!(&buf[..4], b"kept");
+        assert!(
+            matches!(SharedRing::create_or_attach(&p, 32), Err(RingError::LayoutMismatch(_))),
+            "a ring of another capacity is refused, not rebuilt"
+        );
+    }
+
+    #[test]
     fn cross_handle_in_process_sees_writes() {
         // Two SharedRing handles to the same file in one process: a
         // proxy for cross-process behavior (they map the same pages).
@@ -1397,7 +1537,7 @@ mod tests {
         let p = tmp_path("payload-too-large");
         let r = SharedRing::create(&p, 4).unwrap();
         let oversized = vec![0u8; PAYLOAD_BYTES + 1];
-        assert_eq!(r.try_push(&oversized).unwrap_err(), RingError::PayloadTooLarge);
+        assert!(matches!(r.try_push(&oversized).unwrap_err(), RingError::PayloadTooLarge));
     }
 
     /// 64-byte-aligned heap region for exercising the Vyukov

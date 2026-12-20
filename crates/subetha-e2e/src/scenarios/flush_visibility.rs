@@ -19,10 +19,10 @@ use std::sync::Arc;
 use subetha_cxc::shared_region::OffsetPtr;
 use subetha_cxc::shared_string_arena::StringRef;
 use subetha_cxc::{
-    EpochBarrier, EventStateLog, Handle, HeartbeatTable, LazyConfig, OwnerLease, PriorityFanout,
+    EpochBarrier, EventStateLog, Handle, HeartbeatTable, LazyConfig, PriorityFanout,
     ProgressTask, SharedAsyncPointer, SharedAtomicBool, SharedAtomicU32, SharedAtomicU64,
     SharedBroadcastRing, SharedCell, SharedFenceClock, SharedHandleTable, SharedHashMap,
-    SharedLeaderElection, SharedOnceCell, SharedRegion, SharedRing, SharedSemaphore,
+    SharedLeaderElection, SharedOnceCell, SharedRegion, SharedRing,
     SharedStringArena, SharedTimePointTile, SharedTopologyMap, SharedVec, SharedVersionedChain,
     BROADCAST_PAYLOAD_BYTES, PAYLOAD_BYTES,
 };
@@ -31,10 +31,11 @@ use crate::harness::{arg_path, arg_u64, require, BoxErr, Harness};
 
 const RING_CAP: usize = 16;
 const SMALL_CAP: usize = 8;
+/// The vec's writer table: the one process that pushes.
+const VEC_WRITERS: usize = 1;
 const MAP_CAP: usize = 16;
 const NODES: usize = 4;
 const ARENA_BYTES: usize = 256;
-const PERMITS: u32 = 2;
 const PRIORITIES: usize = 4;
 const GRACE: u64 = 3;
 const BARRIER_GRACE: u64 = 10;
@@ -146,7 +147,7 @@ pub fn parent(h: &Harness) -> Result<(), BoxErr> {
         .map_err(|e| format!("broadcast push: {e:?}"))?;
     broadcast.flush_async().map_err(|e| format!("broadcast flush: {e:?}"))?;
 
-    let vec: SharedVec<u32> = SharedVec::create(h.path("vec.bin"), SMALL_CAP)
+    let vec: SharedVec<u32> = SharedVec::create(h.path("vec.bin"), SMALL_CAP, VEC_WRITERS)
         .map_err(|e| format!("vec: {e:?}"))?;
     for v in VEC_VALUES {
         vec.push_back(v).map_err(|e| format!("vec push: {e:?}"))?;
@@ -183,21 +184,6 @@ pub fn parent(h: &Harness) -> Result<(), BoxErr> {
     let clock_slot = clock.register(parent_pid).map_err(|e| format!("clock register: {e:?}"))?;
     clock.tick(clock_slot);
     clock.flush_async().map_err(|e| format!("clock flush: {e:?}"))?;
-
-    let semaphore = SharedSemaphore::create(h.path("semaphore"), PERMITS, PERMITS)
-        .map_err(|e| format!("semaphore: {e:?}"))?;
-    let _permit = semaphore
-        .try_acquire()
-        .map_err(|e| format!("semaphore acquire: {e:?}"))?;
-    semaphore.flush_async().map_err(|e| format!("semaphore flush: {e:?}"))?;
-
-    let lease: OwnerLease<u64> =
-        OwnerLease::create(h.path("lease.bin"), 0).map_err(|e| format!("lease: {e:?}"))?;
-    require(
-        lease.try_acquire(parent_pid, GRACE),
-        "parent failed to acquire a fresh owner lease",
-    )?;
-    lease.flush_async().map_err(|e| format!("lease flush: {e:?}"))?;
 
     let config: LazyConfig<u64> =
         LazyConfig::create(h.path("config.bin")).map_err(|e| format!("lazy config: {e:?}"))?;
@@ -361,7 +347,7 @@ fn reader(args: &[String]) -> Result<(), BoxErr> {
     )?;
 
     let vec: SharedVec<u32> =
-        SharedVec::open(at("vec.bin"), SMALL_CAP).map_err(|e| format!("open vec: {e:?}"))?;
+        SharedVec::open(at("vec.bin"), SMALL_CAP, VEC_WRITERS).map_err(|e| format!("open vec: {e:?}"))?;
     for (i, want) in VEC_VALUES.iter().enumerate() {
         require(
             vec.get(i) == Some(*want),
@@ -401,24 +387,6 @@ fn reader(args: &[String]) -> Result<(), BoxErr> {
     require(
         clock.slot_snapshot(clock_slot).is_some(),
         format!("fence clock slot {clock_slot} is not live"),
-    )?;
-
-    let semaphore = SharedSemaphore::open(at("semaphore"), PERMITS)
-        .map_err(|e| format!("open semaphore: {e:?}"))?;
-    require(
-        semaphore.available() == PERMITS - 1,
-        format!(
-            "semaphore has {} permits, expected {} while the parent holds one",
-            semaphore.available(),
-            PERMITS - 1
-        ),
-    )?;
-
-    let lease: OwnerLease<u64> =
-        OwnerLease::open(at("lease.bin")).map_err(|e| format!("open lease: {e:?}"))?;
-    require(
-        lease.current_owner() == Some(parent_pid),
-        format!("lease owner = {:?}, expected the parent {parent_pid}", lease.current_owner()),
     )?;
 
     let config: LazyConfig<u64> =

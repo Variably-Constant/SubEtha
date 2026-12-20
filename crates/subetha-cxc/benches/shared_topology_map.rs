@@ -3,19 +3,13 @@
 //! per-edge counts; SharedTopologyMap uses a flat N*N atomic array,
 //! the baseline uses a Mutex-protected HashMap.
 //!
-//! Architectural claim: a flat N*N AtomicU64 array dominates the
-//! Mutex<HashMap> pattern on every hot path because:
-//! - record_send is one atomic fetch_add vs Mutex lock + hash +
-//!   lookup + update + unlock.
+//! - record_send is two atomic fetch_adds, the edge and the total, vs
+//!   Mutex lock + hash + lookup + update + unlock.
 //! - fan_out / fan_in are linear scans over a row / column with
-//!   O(N) atomic loads; the HashMap baseline needs a Mutex lock for
-//!   any coherent view.
-//! - The flat layout is contention-free across distinct edges
-//!   because each AtomicU64 sits on its own slot (no Mutex
-//!   serialization).
+//!   O(N) atomic loads; the HashMap baseline holds its Mutex for any
+//!   coherent view.
 //!
-//! Plus the MMF version is cross-process; the in-process baseline
-//! is not.
+//! The MMF version is cross-process; the in-process baseline is not.
 
 // clippy::disallowed_types is allowed here: this bench measures against lock-based baselines.
 #![allow(clippy::disallowed_types)]

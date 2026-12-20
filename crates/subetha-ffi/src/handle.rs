@@ -15,12 +15,17 @@
 //! handle fails until it is destroyed.
 
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
-use parking_lot::Mutex;
+use subetha_core::SwapCellOption;
+use subetha_cxc::claim::Claim;
+use subetha_sidecar::{AdaptiveInstance, InstanceStats};
 
 use crate::error::{
-    fail, SUBETHA_E_HANDLE_POISONED, SUBETHA_E_INVALID_HANDLE, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
+    fail, SUBETHA_E_HANDLE_POISONED, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_INVALID_HANDLE, SUBETHA_E_NOT_SUPPORTED,
+    SUBETHA_E_RING_FULL, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 
 /// A handle: zero is never issued.
@@ -94,31 +99,16 @@ pub const SUBETHA_KIND_CELL: u32 = 30;
 pub const SUBETHA_KIND_FRAME_REGION: u32 = 31;
 /// The handle names an epoch table.
 pub const SUBETHA_KIND_EPOCHS: u32 = 32;
-/// The handle names a pin held against an epoch table.
-/// Retired: a pin is a token now, not a handle. The number is not
-/// reused, so an old pin handle is refused rather than resolved.
+/// Names no object: a pin held against an epoch table is a token, not a
+/// handle. The number stays out of use, so a handle carrying it is
+/// refused rather than resolved to another kind.
 pub const SUBETHA_KIND_PIN: u32 = 33;
-/// The handle names an open ticket on an epoch table.
-/// Retired, like `SUBETHA_KIND_PIN`: a ticket is a token now. The number
-/// is not reused.
+/// Names no object: an open ticket on an epoch table is a token, like a
+/// pin. The number stays out of use.
 pub const SUBETHA_KIND_TICKET: u32 = 34;
-/// The handle names a reader-writer lock.
-pub const SUBETHA_KIND_RWLOCK: u32 = 35;
-/// Retired. A hold on a reader-writer lock is a token now, not a handle,
-/// so no object has this kind. The number is not reused: a caller that
-/// still passes an old hold handle should be refused rather than
-/// resolved to whatever took the number.
-pub const SUBETHA_KIND_LOCK_HOLD: u32 = 36;
-/// The handle names a counting semaphore.
-pub const SUBETHA_KIND_SEMAPHORE: u32 = 37;
-/// Retired, like `SUBETHA_KIND_LOCK_HOLD`: a permit is a token now, not
-/// a handle. The number is not reused, so an old permit handle is
-/// refused rather than resolved to whatever took the number.
-pub const SUBETHA_KIND_PERMIT: u32 = 38;
+// Kinds 35 to 38 and 40 are out of use, and no new kind takes them.
 /// The handle names a condition variable.
 pub const SUBETHA_KIND_CONDVAR: u32 = 39;
-/// The handle names an owner lease.
-pub const SUBETHA_KIND_OWNER_LEASE: u32 = 40;
 /// The handle names a leader election.
 pub const SUBETHA_KIND_LEADER: u32 = 41;
 /// The handle names a heartbeat table.
@@ -184,6 +174,55 @@ pub const SUBETHA_KIND_K_TOWER: u32 = 71;
 /// The handle names a blocking bridge: a blocking SPSC ring carried
 /// across a socket connection.
 pub const SUBETHA_KIND_BLOCKING_TCP_BRIDGE: u32 = 72;
+/// The handle names a front-door channel: a queue between processes of
+/// items up to `SUBETHA_CHANNEL_ITEM_MAX` bytes.
+pub const SUBETHA_KIND_CHANNEL: u32 = 73;
+/// The handle names a front-door key-value map: 64-bit keys mapped to
+/// 64-bit values.
+pub const SUBETHA_KIND_KV_MAP: u32 = 74;
+/// The handle names a front-door work queue, as its owner or as a thief.
+pub const SUBETHA_KIND_WORK_QUEUE: u32 = 75;
+/// The handle names a reorder window in this process's memory.
+pub const SUBETHA_KIND_REORDER_WINDOW: u32 = 76;
+/// The handle names a front-door adaptive queue.
+pub const SUBETHA_KIND_ADAPTIVE_QUEUE: u32 = 77;
+/// The handle names a handle table: values reached by a generation-checked
+/// table handle rather than by a place.
+pub const SUBETHA_KIND_HANDLE_TABLE: u32 = 78;
+/// The handle names a link sensor telling wireless loss from congestion.
+pub const SUBETHA_KIND_LINK_LOSS_KIND: u32 = 79;
+/// The handle names a link sensor fitting runs of loss.
+pub const SUBETHA_KIND_LINK_LOSS_BURSTS: u32 = 80;
+/// The handle names a link sensor reading jitter, spacing and delay trend.
+pub const SUBETHA_KIND_LINK_TIMING: u32 = 81;
+/// The handle names a link sensor looking for two groups of round trips.
+pub const SUBETHA_KIND_LINK_ROUND_TRIP_SHAPE: u32 = 82;
+/// The handle names a link sensor looking for a beat in the delays.
+pub const SUBETHA_KIND_LINK_PERIODICITY: u32 = 83;
+/// The handle names a link sensor estimating capacity from probes.
+pub const SUBETHA_KIND_LINK_CAPACITY: u32 = 84;
+/// The handle names a link sensor forecasting the next interval's rate.
+pub const SUBETHA_KIND_LINK_FORECAST: u32 = 85;
+/// The handle names a link sensor watching the route for changes.
+pub const SUBETHA_KIND_LINK_PATH_CHANGES: u32 = 86;
+/// The handle names an adaptive object of the caller's own: a strategy tag
+/// and a ring the caller records its operations into.
+pub const SUBETHA_KIND_ADAPTIVE: u32 = 87;
+/// The handle names a shared versioned index.
+pub const SUBETHA_KIND_VERSIONED_INDEX: u32 = 88;
+/// The handle names a forkable arena.
+pub const SUBETHA_KIND_FORK_ARENA: u32 = 89;
+/// The handle names a fork handle of a forkable arena.
+pub const SUBETHA_KIND_FORK_HANDLE: u32 = 90;
+/// The handle names a fork snapshot of a forkable arena.
+pub const SUBETHA_KIND_FORK_SNAPSHOT: u32 = 91;
+/// The handle names a shared fork handle of a forkable arena.
+pub const SUBETHA_KIND_SHARED_FORK_HANDLE: u32 = 92;
+
+/// A slot's object has no sidecar registration.
+const NOT_OBSERVED: u64 = u64::MAX;
+/// A call is making a slot's object's sidecar registration right now.
+const CLAIMING: u64 = u64::MAX - 1;
 
 const STATE_FREE: u8 = 0;
 const STATE_LIVE: u8 = 1;
@@ -233,10 +272,7 @@ pub(crate) enum Object {
     Cell(crate::cell::CellObject),
     FrameRegion(crate::frame_region::FrameRegionObject),
     Epochs(crate::epochs::EpochsObject),
-    RwLock(crate::rwlock::RwLockObject),
-    Semaphore(crate::semaphore::SemaphoreObject),
     Condvar(crate::condvar::CondvarObject),
-    OwnerLease(crate::owner_lease::OwnerLeaseObject),
     Leader(crate::leader::LeaderObject),
     Heartbeat(crate::heartbeat::HeartbeatObject),
     Holders(crate::holders::HoldersObject),
@@ -271,6 +307,20 @@ pub(crate) enum Object {
     VersionedSlab(crate::versioned_slab::VersionedSlabObject),
     VersionedMap(crate::versioned_map::VersionedMapObject),
     LanedMap(crate::laned_map::LanedMapObject),
+    Channel(crate::channel::ChannelObject),
+    KvMap(crate::kv_map::KvMapObject),
+    WorkQueue(crate::work_queue::WorkQueueObject),
+    ReorderWindow(crate::reorder_window::ReorderWindowObject),
+    AdaptiveQueue(crate::adaptive_queue::AdaptiveQueueObject),
+    HandleTable(crate::handle_table::HandleTableObject),
+    /// Any of the eight link sensors; the object carries which.
+    LinkSensor(crate::link_sensor::LinkSensorObject),
+    Adaptive(crate::adaptive::AdaptiveObject),
+    VersionedIndex(crate::versioned_index::VersionedIndexObject),
+    ForkArena(crate::fork_arena::ForkArenaObject),
+    ForkHandle(crate::fork_arena::ForkHandleObject),
+    ForkSnapshot(crate::fork_arena::ForkSnapshotObject),
+    SharedForkHandle(crate::fork_arena::SharedForkHandleObject),
 }
 
 impl Object {
@@ -317,10 +367,7 @@ impl Object {
             Object::Cell(_) => SUBETHA_KIND_CELL,
             Object::FrameRegion(_) => SUBETHA_KIND_FRAME_REGION,
             Object::Epochs(_) => SUBETHA_KIND_EPOCHS,
-            Object::RwLock(_) => SUBETHA_KIND_RWLOCK,
-            Object::Semaphore(_) => SUBETHA_KIND_SEMAPHORE,
             Object::Condvar(_) => SUBETHA_KIND_CONDVAR,
-            Object::OwnerLease(_) => SUBETHA_KIND_OWNER_LEASE,
             Object::Leader(_) => SUBETHA_KIND_LEADER,
             Object::Heartbeat(_) => SUBETHA_KIND_HEARTBEAT,
             Object::Holders(_) => SUBETHA_KIND_HOLDERS,
@@ -344,6 +391,49 @@ impl Object {
             Object::VersionedSlab(_) => SUBETHA_KIND_VERSIONED_SLAB,
             Object::VersionedMap(_) => SUBETHA_KIND_VERSIONED_MAP,
             Object::LanedMap(_) => SUBETHA_KIND_LANED_MAP,
+            Object::Channel(_) => SUBETHA_KIND_CHANNEL,
+            Object::KvMap(_) => SUBETHA_KIND_KV_MAP,
+            Object::WorkQueue(_) => SUBETHA_KIND_WORK_QUEUE,
+            Object::ReorderWindow(_) => SUBETHA_KIND_REORDER_WINDOW,
+            Object::AdaptiveQueue(_) => SUBETHA_KIND_ADAPTIVE_QUEUE,
+            Object::HandleTable(_) => SUBETHA_KIND_HANDLE_TABLE,
+            Object::LinkSensor(s) => s.kind(),
+            Object::Adaptive(_) => SUBETHA_KIND_ADAPTIVE,
+            Object::VersionedIndex(_) => SUBETHA_KIND_VERSIONED_INDEX,
+            Object::ForkArena(_) => SUBETHA_KIND_FORK_ARENA,
+            Object::ForkHandle(_) => SUBETHA_KIND_FORK_HANDLE,
+            Object::ForkSnapshot(_) => SUBETHA_KIND_FORK_SNAPSHOT,
+            Object::SharedForkHandle(_) => SUBETHA_KIND_SHARED_FORK_HANDLE,
+        }
+    }
+
+    /// The object as the sidecar observes it, for the kinds whose Rust type
+    /// records observations; none for the rest.
+    fn adaptive(&self) -> Option<&(dyn AdaptiveInstance + 'static)> {
+        match self {
+            Object::HashMap(m) => Some(m.adaptive()),
+            Object::Bloom(b) => Some(b.adaptive()),
+            Object::BlockedBloom(b) => Some(b.adaptive()),
+            Object::BitVec(b) => Some(b.adaptive()),
+            Object::Broadcast(b) => Some(b.adaptive()),
+            Object::EpochBarrier(b) => Some(b.adaptive()),
+            Object::Heartbeat(h) => Some(h.adaptive()),
+            Object::Hll(h) => Some(h.adaptive()),
+            Object::Arena(a) => Some(a.adaptive()),
+            Object::Leader(l) => Some(l.adaptive()),
+            Object::FenceClock(c) => Some(c.adaptive()),
+            Object::Cms(c) => Some(c.adaptive()),
+            Object::Histogram(h) => Some(h.adaptive()),
+            Object::RateLimiter(r) => Some(r.adaptive()),
+            Object::Topology(t) => Some(t.adaptive()),
+            Object::Atomic(a) => Some(a.adaptive()),
+            Object::Reservoir(r) => Some(r.adaptive()),
+            Object::VersionedChain(c) => Some(c.adaptive()),
+            Object::Vyukov(v) => Some(v.adaptive()),
+            Object::Ring(r) => Some(r.adaptive()),
+            Object::HandleTable(t) => Some(t.adaptive()),
+            Object::Adaptive(a) => Some(a.adaptive()),
+            _ => None,
         }
     }
 
@@ -392,10 +482,7 @@ impl Object {
             Object::Cell(c) => c.interrupt(),
             Object::FrameRegion(r) => r.interrupt(),
             Object::Epochs(e) => e.interrupt(),
-            Object::RwLock(l) => l.interrupt(),
-            Object::Semaphore(s) => s.interrupt(),
             Object::Condvar(c) => c.interrupt(),
-            Object::OwnerLease(l) => l.interrupt(),
             Object::Leader(l) => l.interrupt(),
             Object::Heartbeat(h) => h.interrupt(),
             Object::Holders(h) => h.interrupt(),
@@ -419,6 +506,19 @@ impl Object {
             Object::VersionedSlab(s) => s.interrupt(),
             Object::VersionedMap(m) => m.interrupt(),
             Object::LanedMap(m) => m.interrupt(),
+            Object::Channel(c) => c.interrupt(),
+            Object::KvMap(m) => m.interrupt(),
+            Object::WorkQueue(q) => q.interrupt(),
+            Object::ReorderWindow(w) => w.interrupt(),
+            Object::AdaptiveQueue(q) => q.interrupt(),
+            Object::HandleTable(t) => t.interrupt(),
+            Object::LinkSensor(s) => s.interrupt(),
+            Object::Adaptive(a) => a.interrupt(),
+            Object::VersionedIndex(i) => i.interrupt(),
+            Object::ForkArena(a) => a.interrupt(),
+            Object::ForkHandle(h) => h.interrupt(),
+            Object::ForkSnapshot(s) => s.interrupt(),
+            Object::SharedForkHandle(s) => s.interrupt(),
         }
     }
 }
@@ -431,7 +531,15 @@ pub(crate) struct Slot {
     /// is inside, and a destroy frees it only after every such call has
     /// left, so one Acquire load is the whole of a reader's protection.
     object: AtomicPtr<Object>,
-    panic_message: Mutex<Option<String>>,
+    /// The object's sidecar registration as its instance id, or
+    /// `NOT_OBSERVED`, or `CLAIMING` while a call makes one.
+    observed: AtomicU64,
+    /// How often the registration's policy answered something other than
+    /// stay or move; set before `observed` names the registration.
+    policy_errors: SwapCellOption<AtomicU64>,
+    /// The text of the panic that poisoned the slot's object, read without
+    /// waiting by the call it refuses.
+    panic_message: SwapCellOption<String>,
     /// The slot owns the object the pointer names.
     _owns: PhantomData<Box<Object>>,
 }
@@ -442,7 +550,9 @@ impl Slot {
             generation: AtomicU32::new(1),
             state: AtomicU8::new(STATE_FREE),
             object: AtomicPtr::new(std::ptr::null_mut()),
-            panic_message: Mutex::new(None),
+            observed: AtomicU64::new(NOT_OBSERVED),
+            policy_errors: SwapCellOption::empty(),
+            panic_message: SwapCellOption::empty(),
             _owns: PhantomData,
         }
     }
@@ -508,7 +618,7 @@ fn locate(index: u32) -> (usize, usize) {
     (k, (n - (1u64 << k)) as usize)
 }
 
-/// What the issue lock guards: the indices handed back by destroy, and
+/// What the issue claim guards: the indices handed back by destroy, and
 /// one past the highest index ever issued.
 struct Issued {
     free: Vec<u32>,
@@ -519,7 +629,7 @@ pub(crate) struct Table {
     /// One pointer per chunk, null until that chunk is placed. A placed
     /// chunk is never freed or moved while the table exists.
     chunks: [AtomicPtr<Slot>; CHUNKS],
-    issued: Mutex<Issued>,
+    issued: Claim<Issued>,
     live: AtomicU64,
 }
 
@@ -535,7 +645,7 @@ impl Table {
     pub(crate) fn new() -> Self {
         Self {
             chunks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
-            issued: Mutex::new(Issued { free: Vec::new(), high: 0 }),
+            issued: Claim::new(Issued { free: Vec::new(), high: 0 }),
             live: AtomicU64::new(0),
         }
     }
@@ -560,7 +670,7 @@ impl Table {
 
     /// Place an object and issue its handle.
     pub(crate) fn insert(&self, object: Object) -> subetha_handle {
-        let mut issued = self.issued.lock();
+        let mut issued = self.issued.claim();
         let index = match issued.free.pop() {
             Some(i) => i,
             None => {
@@ -575,7 +685,7 @@ impl Table {
                 let (k, _offset) = locate(index);
                 if self.chunks[k].load(Ordering::Acquire).is_null() {
                     // The first index of a chunk places it, under the issue
-                    // lock, before that index is handed out.
+                    // claim, before that index is handed out.
                     let chunk: Box<[Slot]> = (0..1usize << k).map(|_| Slot::new()).collect();
                     self.chunks[k].store(Box::into_raw(chunk).cast::<Slot>(), Ordering::Release);
                 }
@@ -588,7 +698,7 @@ impl Table {
         let object = Box::into_raw(Box::new(object));
         let previous = slot.object.swap(object, Ordering::AcqRel);
         debug_assert!(previous.is_null(), "a free slot holds no object");
-        *slot.panic_message.lock() = None;
+        slot.panic_message.store(None);
         slot.state.store(STATE_LIVE, Ordering::Release);
         self.live.fetch_add(1, Ordering::AcqRel);
         encode(index, generation)
@@ -644,8 +754,8 @@ impl Table {
             STATE_POISONED => {
                 return Err(fail(
                     SUBETHA_E_HANDLE_POISONED,
-                    match slot.panic_message.lock().as_deref() {
-                        Some(m) => format!("handle {handle:#x} poisoned by: {m}"),
+                    match slot.panic_message.load() {
+                        Some(m) => format!("handle {handle:#x} poisoned by: {}", m.as_str()),
                         None => format!("handle {handle:#x} poisoned"),
                     },
                 ));
@@ -674,6 +784,124 @@ impl Table {
         Ok(unsafe { (*object).kind() })
     }
 
+    /// Register the object a handle names with the process's sidecar, under
+    /// the policy its type makes. Refused for a kind that records no
+    /// observations, an object already observed, and a sidecar holding its
+    /// instance cap.
+    pub(crate) fn observe(&self, handle: subetha_handle) -> i32 {
+        self.observe_with(handle, None)
+    }
+
+    /// [`observe`](Self::observe), under the caller's own policy when
+    /// `custom` is given. The policy is made only once every refusal has
+    /// been ruled out, so a refused call never calls its `release`.
+    pub(crate) fn observe_with(&self, handle: subetha_handle, custom: Option<crate::policy::Custom>) -> i32 {
+        let (object, _inside) = match self.admit(handle, false) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        let slot = self.slot(decode(handle).0).expect("an admitted handle names a placed slot");
+        // SAFETY: this call is published and the slot was read as live, so
+        // the object stays in place until the guard drops.
+        let object = unsafe { &*object };
+        let Some(instance) = object.adaptive() else {
+            return fail(SUBETHA_E_NOT_SUPPORTED, format!("a handle of kind {} records no observations", object.kind()));
+        };
+        if let Err(held) = slot.observed.compare_exchange(NOT_OBSERVED, CLAIMING, Ordering::AcqRel, Ordering::Acquire) {
+            return fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                if held == CLAIMING {
+                    "the object is being observed by another call right now".to_owned()
+                } else {
+                    format!("the object is already observed as instance {held}; subetha_unobserve it first")
+                },
+            );
+        }
+        let sidecar = subetha_sidecar::global();
+        let cap = sidecar.max_instances();
+        if sidecar.instance_count() >= cap {
+            slot.observed.store(NOT_OBSERVED, Ordering::Release);
+            return fail(
+                SUBETHA_E_RING_FULL,
+                format!("the sidecar holds its cap of {cap} instances; subetha_sidecar_set_max_instances raises it"),
+            );
+        }
+        let errors = Arc::new(AtomicU64::new(0));
+        let policy: Box<dyn subetha_sidecar::Policy> = match custom {
+            Some(custom) => Box::new(crate::policy::CPolicy::new(handle, custom, Arc::clone(&errors))),
+            None => instance.make_policy(),
+        };
+        slot.policy_errors.store(Some(errors));
+        // SAFETY: the object stays at this address until `destroy`, which
+        // ends this registration before it frees the object, and the claim
+        // above makes this the object's one registration.
+        let id = unsafe {
+            sidecar.register_raw(
+                NonNull::from(instance.header()),
+                NonNull::from(instance.ring()),
+                Some(NonNull::from(instance)),
+                policy,
+            )
+        };
+        slot.observed.store(u64::from(id), Ordering::Release);
+        SUBETHA_OK
+    }
+
+    /// How often the observed object's policy answered something other
+    /// than stay or move.
+    pub(crate) fn policy_errors(&self, handle: subetha_handle) -> Result<u64, i32> {
+        let (_object, _inside) = self.admit(handle, false)?;
+        let slot = self.slot(decode(handle).0).expect("an admitted handle names a placed slot");
+        if slot.observed.load(Ordering::Acquire) >= CLAIMING {
+            return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "the object is not observed; subetha_observe it first"));
+        }
+        match slot.policy_errors.load_full() {
+            Some(errors) => Ok(errors.load(Ordering::Acquire)),
+            None => Err(fail(SUBETHA_E_INVALID_ARGUMENT, "the object's registration has ended")),
+        }
+    }
+
+    /// End the sidecar registration of the object a handle names.
+    pub(crate) fn unobserve(&self, handle: subetha_handle) -> i32 {
+        let (_object, _inside) = match self.admit(handle, false) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+        let slot = self.slot(decode(handle).0).expect("an admitted handle names a placed slot");
+        if crate::policy::deciding_for(handle) {
+            return fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                "a policy cannot end its own registration from inside decide, which would wait on itself",
+            );
+        }
+        let held = slot.observed.load(Ordering::Acquire);
+        if held == NOT_OBSERVED {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "the object is not observed");
+        }
+        if held == CLAIMING
+            || slot.observed.compare_exchange(held, NOT_OBSERVED, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "another call is changing the object's registration right now");
+        }
+        subetha_sidecar::global().unregister(held as u32);
+        slot.policy_errors.store(None);
+        SUBETHA_OK
+    }
+
+    /// The sidecar's statistics for the object a handle names, as the last
+    /// scan that drained it left them.
+    pub(crate) fn observation_stats(&self, handle: subetha_handle) -> Result<InstanceStats, i32> {
+        let (_object, _inside) = self.admit(handle, false)?;
+        let slot = self.slot(decode(handle).0).expect("an admitted handle names a placed slot");
+        let held = slot.observed.load(Ordering::Acquire);
+        if held >= CLAIMING {
+            return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "the object is not observed; subetha_observe it first"));
+        }
+        subetha_sidecar::global()
+            .stats(held as u32)
+            .ok_or_else(|| fail(SUBETHA_E_INVALID_ARGUMENT, "the object's registration has ended"))
+    }
+
     /// Whether a live handle is poisoned.
     pub(crate) fn is_poisoned(&self, handle: subetha_handle) -> Result<bool, i32> {
         let (index, generation) = decode(handle);
@@ -696,20 +924,31 @@ impl Table {
     /// closed or recycled the slot meanwhile; a handle that no longer names
     /// a live object of its own generation is left as it is, since the
     /// object it named is gone or going.
+    ///
+    /// This thread publishes itself inside the slot first, as a call does,
+    /// so a destroy that starts now waits for the mark before it can free
+    /// the slot, and no insert can reissue the slot, between the generation
+    /// check and the mark, to a handle this panic never touched. Only a
+    /// thread being torn down is refused that, and the panicking call ran
+    /// here with its locals in place, so a refusal leaves the mark checked
+    /// against the generation alone.
     pub(crate) fn poison(&self, handle: subetha_handle, message: String) {
         let (index, generation) = decode(handle);
         let Some(slot) = self.slot(index) else {
             return;
         };
+        let _published = crate::epoch::try_enter(index);
         if slot.generation.load(Ordering::Acquire) != generation {
             return;
         }
+        #[cfg(test)]
+        tests::while_marking_poison(index);
         if slot
             .state
             .compare_exchange(STATE_LIVE, STATE_POISONED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            *slot.panic_message.lock() = Some(message);
+            slot.panic_message.store(Some(Arc::new(message)));
         }
     }
 
@@ -731,6 +970,12 @@ impl Table {
         };
         if slot.generation.load(Ordering::Acquire) != generation {
             return fail(SUBETHA_E_INVALID_HANDLE, format!("handle {handle:#x}: already destroyed"));
+        }
+        if crate::policy::deciding_for(handle) {
+            return fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                "a policy cannot destroy the handle it decides for from inside decide, which would wait on itself",
+            );
         }
         let claimed = slot
             .state
@@ -762,14 +1007,20 @@ impl Table {
         crate::epoch::wait_for_calls_on(index);
         // No call can start and none is inside, so this is the only
         // reference: dropping it runs the object's own cleanup, including
-        // joining any thread it owns.
+        // joining any thread it owns. The sidecar holds pointers into the
+        // object, so its registration ends first.
+        let observed = slot.observed.swap(NOT_OBSERVED, Ordering::AcqRel);
+        if observed < CLAIMING {
+            subetha_sidecar::global().unregister(observed as u32);
+        }
+        slot.policy_errors.store(None);
         let object = slot.object.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !object.is_null() {
             // SAFETY: the raw form of the Box `insert` placed, taken by this
             // destroy alone.
             drop(unsafe { Box::from_raw(object) });
         }
-        *slot.panic_message.lock() = None;
+        slot.panic_message.store(None);
         let next = match generation.wrapping_add(1) {
             0 => 1,
             g => g,
@@ -777,13 +1028,13 @@ impl Table {
         slot.generation.store(next, Ordering::Release);
         slot.state.store(STATE_FREE, Ordering::Release);
         self.live.fetch_sub(1, Ordering::AcqRel);
-        self.issued.lock().free.push(index);
+        self.issued.claim().free.push(index);
         SUBETHA_OK
     }
 
     /// Destroy every handle still held. Returns how many there were.
     pub(crate) fn destroy_all(&self) -> u64 {
-        let high = self.issued.lock().high;
+        let high = self.issued.claim().high;
         let mut closed = 0u64;
         for index in 0..high {
             // `insert` issues only indices a handle can carry, and places
@@ -818,12 +1069,49 @@ impl Drop for Table {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use super::*;
 
+    /// What `poison` runs, given the slot index, just before it marks the
+    /// slot.
+    type PoisonHook = Box<dyn FnOnce(u32)>;
+
+    thread_local! {
+        /// Run once by `poison` on this thread.
+        static WHILE_MARKING_POISON: Cell<Option<PoisonHook>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn while_marking_poison(index: u32) {
+        if let Some(hook) = WHILE_MARKING_POISON.take() {
+            hook(index);
+        }
+    }
+
     fn ring() -> Object {
         Object::Ring(crate::ring::RingObject::anon_for_tests())
+    }
+
+    /// A panic's mark is made with this thread published inside the slot,
+    /// which is what makes a destroy wait for the mark before the slot can
+    /// be freed and reissued to another handle.
+    #[test]
+    fn poison_marks_the_slot_while_published_inside_it() {
+        let table = Table::new();
+        let handle = table.insert(ring());
+        let seen = Rc::new(Cell::new(None));
+        let hook = {
+            let seen = Rc::clone(&seen);
+            move |index| seen.set(Some(crate::epoch::this_thread_is_inside(index)))
+        };
+        WHILE_MARKING_POISON.set(Some(Box::new(hook)));
+        table.poison(handle, "boom".to_owned());
+        assert_eq!(seen.get(), Some(true), "the mark was made with this thread inside the slot");
+        assert!(table.is_poisoned(handle).expect("the handle is still issued"), "the mark landed");
+        assert!(!crate::epoch::this_thread_is_inside(decode(handle).0), "the thread left the slot after the mark");
+        assert_eq!(table.destroy(handle), SUBETHA_OK);
     }
 
     #[test]

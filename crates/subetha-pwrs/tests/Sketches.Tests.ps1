@@ -28,9 +28,11 @@ Describe 'SubEtha.BloomFilter' {
         $f.Dispose()
     }
 
-    It 'refuses a size of zero' {
-        { New-SubEthaBloomFilter -Path (Join-Path $script:dir 'zero') -Bits 0 -Hashes 1 -ErrorAction Stop } | Should -Throw
-        { Measure-SubEthaBloomSize -Items 10 -FalsePositiveRate 2 -ErrorAction Stop } | Should -Throw
+    It 'refuses a size of zero and a rate outside (0, 1) while binding' {
+        { New-SubEthaBloomFilter -Path (Join-Path $script:dir 'zero') -Bits 0 -Hashes 1 -ErrorAction Stop } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*'
+        { Measure-SubEthaBloomSize -Items 10 -FalsePositiveRate 2 -ErrorAction Stop } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*' -ExpectedMessage '*2 is outside the open interval (0, 1)*'
     }
 }
 
@@ -66,7 +68,8 @@ Describe 'SubEtha.HyperLogLog' {
         $h.Estimate() | Should -Be 0
         $h.Flush()
         $h.Dispose()
-        { New-SubEthaHyperLogLog -Path (Join-Path $script:dir 'hll-bad') -Precision 2 -ErrorAction Stop } | Should -Throw
+        { New-SubEthaHyperLogLog -Path (Join-Path $script:dir 'hll-bad') -Precision 2 -ErrorAction Stop } |
+            Should -Throw -ErrorId 'ParameterArgumentValidationError*'
     }
 }
 
@@ -126,28 +129,61 @@ Describe 'SubEtha.RateLimiter' {
 }
 
 Describe 'SubEtha.LruCache' {
-    It 'evicts the least recently used and tells looking from touching' {
-        $c = New-SubEthaLruCache -Path (Join-Path $script:dir 'lru') -Capacity 2 -KeySize 4 -ValueSize 4
-        $c.Capacity | Should -Be 2
+    It 'evicts an entry not used since eviction last passed it, and tells looking from touching' {
+        $c = New-SubEthaLruCache -Path (Join-Path $script:dir 'lru') -Capacity 3 -KeySize 4 -ValueSize 4
+        $c.Capacity | Should -Be 3
         $c.Put('k001', 'v001') | Should -BeFalse
         $c.Put('k002', 'v002') | Should -BeFalse
-        $c.Put('k002', 'v00X') | Should -BeTrue
-        $c.Count() | Should -Be 2
-        Get-SEText $c.Get('k001') | Should -Be 'v001'
         $c.Put('k003', 'v003') | Should -BeFalse
-        $c.Count() | Should -Be 2
+        # Each entry is counted as used as it lands, so the first overflow
+        # clears every mark once around and evicts k001, the first entry it
+        # reaches again.
+        $c.Put('k004', 'v004') | Should -BeFalse
+        $c.Count() | Should -Be 3
         $c.Contains('k001') | Should -BeFalse
-        $c.Contains('k003') | Should -BeTrue
         $null -eq $c.Get('k001') | Should -BeTrue
-        Get-SEText $c.GetAndTouch('k002') | Should -Be 'v00X'
-        $c.Touch('k002') | Should -BeTrue
+        # Touching k002 makes eviction pass it and take k003.
+        Get-SEText $c.GetAndTouch('k002') | Should -Be 'v002'
+        $c.Put('k005', 'v005') | Should -BeFalse
+        $c.Contains('k002') | Should -BeTrue
+        $c.Contains('k003') | Should -BeFalse
+        # Looking at k002 does not, so the next overflow takes it.
+        Get-SEText $c.Get('k002') | Should -Be 'v002'
+        $c.Put('k006', 'v006') | Should -BeFalse
+        $c.Contains('k002') | Should -BeFalse
+        $c.Touch('k006') | Should -BeTrue
         $c.Touch('none') | Should -BeFalse
-        $many = $c.GetMany(@('k002', 'zzzz'))
-        Get-SEText $many[0] | Should -Be 'v00X'
+        $many = $c.GetMany(@('k006', 'zzzz'))
+        Get-SEText $many[0] | Should -Be 'v006'
         $null -eq $many[1] | Should -BeTrue
-        $c.PutMany(@('k004'), @('v004')) | Should -Be 1
-        Get-SEText $c.Remove('k004') | Should -Be 'v004'
-        $null -eq $c.Remove('k004') | Should -BeTrue
+        $c.PutMany(@('k007'), @('v007')) | Should -Be 1
+        Get-SEText $c.Remove('k007') | Should -Be 'v007'
+        $null -eq $c.Remove('k007') | Should -BeTrue
+        $c.Put('k006', 'v00X') | Should -BeTrue
+        Get-SEText $c.Get('k006') | Should -Be 'v00X'
+        $c.Count() | Should -Be 2
         $c.Dispose()
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaBloomFilter -Path $p -Bits 64 -Hashes 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaBloomFilter -Path $p -Bits 0 -Hashes 1 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaBlockedBloomFilter -Path $p -Bits 512 -Hashes 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Measure-SubEthaBloomSize -Items 0 -FalsePositiveRate 0.01 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Measure-SubEthaSketchSize -Epsilon 0 -Delta 0.01 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*0 is outside the open interval (0, 1)*'
+        { Measure-SubEthaSketchSize -Epsilon 0.01 -Delta 1 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaHyperLogLog -Path $p -Precision 17 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaCountMinSketch -Path $p -Depth 0 -Width 272 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaCountMinSketch -Path $p -Depth 5 -Width 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaHistogram -Path $p -Boundaries @() -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaRateLimiter -Path $p -Capacity 0 -RefillPerSecond 10 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaRateLimiter -Path $p -Capacity 100 -RefillPerSecond 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaLruCache -Path $p -Capacity 0 -KeySize 8 -ValueSize 64 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
     }
 }

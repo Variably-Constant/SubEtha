@@ -278,10 +278,10 @@ Plug-in modules register additional handlers at load time.
 
 ### Pattern: failover-safe work units
 
-A primary worker holds an OwnerLease and processes work units
-via `execute(pass)`. On primary crash and lease failover, the
-secondary worker has already registered the same closure IDs
-at startup; it picks up the work unchanged.
+A primary worker holds a role in a `SharedLeaderElection` and
+processes work units via `execute(pass)`. On primary crash and
+role takeover, the secondary worker has already registered the
+same closure IDs at startup; it picks up the work unchanged.
 
 ---
 
@@ -339,8 +339,8 @@ at startup; it picks up the work unchanged.
   [Priority Fanout](priority-fanout/) - the
   cross-process dispatch substrates that ship `Pass { id, args }`
   payloads.
-- Composes with: [Owner Lease](../ownership-types/owner-lease/) - the
-  failover primitive that lets a secondary worker take over
+- Composes with: [Shared Leader Election](../ownership-types/shared-leader-election/) -
+  the failover primitive that lets a secondary worker take over
   pass dispatch when the primary dies.
 - Architectural reference: Ray (task dispatch via function IDs),
   Akka (typed actor handlers by name).

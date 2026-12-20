@@ -128,6 +128,15 @@ impl CapacityBroadcastObject {
         })
     }
 
+    /// Morph the ring to `new_capacity`, then wake every waiter: the new
+    /// backing starts empty, so a producer waiting for room can push.
+    fn morph(&self, new_capacity: usize) -> Result<(), i32> {
+        self.ring.morph_capacity_to(new_capacity).map_err(broadcast_capacity_code)?;
+        self.consumer_waker.wake_all();
+        self.producer_waker.wake_all();
+        Ok(())
+    }
+
     fn stats(&self) -> subetha_capacity_broadcast_stats {
         let active = self.ring.ring_handle();
         subetha_capacity_broadcast_stats {
@@ -439,12 +448,14 @@ pub unsafe extern "C" fn subetha_capacity_broadcast_recv_wait(
 }
 
 /// Morph the ring's capacity to `new_capacity`, a power of two of at
-/// least 2; every registered consumer follows.
+/// least 2; every registered consumer follows. Every thread parked in a
+/// wait on the ring wakes and looks again, since a producer waiting for
+/// room finds it in the new backing.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_capacity_broadcast_morph_capacity(handle: subetha_handle, new_capacity: u32) -> i32 {
-    with_ring(handle, |b| match b.ring.morph_capacity_to(new_capacity as usize) {
+    with_ring(handle, |b| match b.morph(new_capacity as usize) {
         Ok(()) => SUBETHA_OK,
-        Err(e) => broadcast_capacity_code(e),
+        Err(code) => code,
     })
 }
 
@@ -551,5 +562,30 @@ mod tests {
         assert_eq!(stats.current_capacity, 8);
         assert_eq!(stats.pin_generation, 1);
         assert_eq!(stats.active_consumers, 1);
+    }
+
+    #[test]
+    fn a_morph_wakes_a_producer_waiting_for_room() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let options = subetha_ring_options { mode: SUBETHA_MODE_STRICT, ..Default::default() };
+        let ring = CapacityBroadcastRing::create_anon(4).unwrap();
+        let object = Arc::new(CapacityBroadcastObject::build(ring, &Locale::Anon, &options, SUBETHA_MODE_STRICT).unwrap());
+        object.ring.register_consumer().unwrap();
+        for i in 0..4u8 {
+            object.try_push(&[i]).unwrap();
+        }
+        let waiting = Arc::clone(&object);
+        let producer = std::thread::spawn(move || {
+            let began = Instant::now();
+            let pushed = waiting.push_wait(&[9], Some(Instant::now() + Duration::from_secs(20)));
+            (pushed, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        object.morph(8).expect("grow the ring");
+        let (pushed, waited) = producer.join().expect("the producer thread");
+        pushed.expect("the woken push lands in the new backing");
+        assert!(waited < Duration::from_secs(10), "woken by the morph, not by the timeout: {waited:?}");
     }
 }

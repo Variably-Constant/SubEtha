@@ -37,7 +37,6 @@
 //! past it. Helpers for that pattern can layer on top.
 
 use std::cell::UnsafeCell;
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -91,7 +90,7 @@ enum PubSubBacking {
     /// In-process anonymous mmap.
     Anon(MmapMut),
     /// File-backed mmap (cross-process via OS page cache).
-    File(File, MmapMut),
+    File(crate::region_file::MappedFile, MmapMut),
     /// Named shared-memory mmap (ShmFs locale; cross-process,
     /// RAM-resident).
     Shm(crate::shm_file::ShmFile),
@@ -107,8 +106,29 @@ pub enum PubSubReadError {
     Lost,
 }
 
+impl std::fmt::Display for PubSubReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => write!(f, "the position has not been published yet"),
+            Self::Lost => write!(f, "the position was overwritten before the subscriber read it"),
+        }
+    }
+}
+
+impl std::error::Error for PubSubReadError {}
+
 pub const fn pubsub_ring_file_size(capacity: usize) -> usize {
     std::mem::size_of::<PubSubHeader>() + capacity * PUBSUB_SLOT_SIZE
+}
+
+/// The first of the header's magic, capacity and slot size that differs
+/// from a ring of `capacity` slots.
+fn header_matches(header: &PubSubHeader, capacity: usize) -> Result<(), crate::layout::Mismatch> {
+    crate::layout::Mismatch::first(&[
+        ("magic", header.magic, PUBSUB_MAGIC),
+        ("capacity", header.capacity, capacity as u64),
+        ("slot size", header.slot_size, PUBSUB_SLOT_SIZE as u64),
+    ])
 }
 
 impl PubSubRing {
@@ -130,7 +150,9 @@ impl PubSubRing {
     /// the OS page cache. Obtains the ring at `path`: initializes an
     /// empty one if the path does not yet exist and attaches to it if
     /// it does, with published slots and the head in place; a ring
-    /// built with a different capacity is refused.
+    /// built with a different capacity is refused with `InvalidData`
+    /// carrying the [`Mismatch`](crate::layout::Mismatch) that names the
+    /// field.
     /// [`reset`](Self::reset) reinitializes.
     pub fn create(path: impl AsRef<Path>, capacity: usize) -> std::io::Result<Self> {
         assert!(capacity.is_power_of_two() && capacity >= 2,
@@ -140,21 +162,13 @@ impl PubSubRing {
             path.as_ref(),
             total,
             |ptr| init_pubsub_layout(ptr, capacity),
-            |ptr| unsafe { (*(ptr as *const PubSubHeader)).magic == PUBSUB_MAGIC },
+            |ptr| unsafe { (*(ptr as *const PubSubHeader)).magic },
+            PUBSUB_MAGIC,
         )?;
         let raw_ptr = mmap.as_mut_ptr();
-        let header = unsafe { &*(raw_ptr as *const PubSubHeader) };
-        if header.magic != PUBSUB_MAGIC
-            || header.capacity != capacity as u64
-            || header.slot_size != PUBSUB_SLOT_SIZE as u64
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "pubsub file layout mismatch",
-            ));
-        }
+        header_matches(unsafe { &*(raw_ptr as *const PubSubHeader) }, capacity)?;
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
@@ -173,36 +187,27 @@ impl PubSubRing {
         )?;
         let raw_ptr = mmap.as_mut_ptr();
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity,
         })
     }
 
-    /// Open an existing file-backed pub/sub ring. Validates magic
-    /// + capacity.
+    /// Open an existing file-backed pub/sub ring. A file shorter than a
+    /// ring of `expected_capacity`, or whose magic, capacity or slot size
+    /// differs, is `InvalidData` carrying the
+    /// [`Mismatch`](crate::layout::Mismatch) that names it.
     pub fn open(path: impl AsRef<Path>, expected_capacity: usize) -> std::io::Result<Self> {
         let total = pubsub_ring_file_size(expected_capacity);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "pubsub file too small for expected capacity",
-            ));
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(crate::layout::Mismatch::new("length", len, total as u64).into());
         }
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let raw_ptr = mmap.as_mut_ptr();
-        let header = unsafe { &*(raw_ptr as *const PubSubHeader) };
-        if header.magic != PUBSUB_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != PUBSUB_SLOT_SIZE as u64
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "pubsub file layout mismatch",
-            ));
-        }
+        header_matches(unsafe { &*(raw_ptr as *const PubSubHeader) }, expected_capacity)?;
         Ok(Self {
-            _backing: PubSubBacking::File(file, mmap),
+            _backing: PubSubBacking::File(crate::region_file::MappedFile::kept(file), mmap),
             raw_ptr, capacity: expected_capacity,
         })
     }
@@ -217,10 +222,7 @@ impl PubSubRing {
                 "capacity must be pow2 >= 2");
         let total = pubsub_ring_file_size(capacity);
         if shm.len() < total {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "shm region too small for pubsub layout",
-            ));
+            return Err(crate::layout::Mismatch::new("length", shm.len() as u64, total as u64).into());
         }
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
         init_pubsub_layout(raw_ptr, capacity);
@@ -237,22 +239,10 @@ impl PubSubRing {
     ) -> std::io::Result<Self> {
         let total = pubsub_ring_file_size(expected_capacity);
         if shm.len() < total {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "shm region too small for expected capacity",
-            ));
+            return Err(crate::layout::Mismatch::new("length", shm.len() as u64, total as u64).into());
         }
         let raw_ptr = shm.as_mut_slice().as_mut_ptr();
-        let header = unsafe { &*(raw_ptr as *const PubSubHeader) };
-        if header.magic != PUBSUB_MAGIC
-            || header.capacity != expected_capacity as u64
-            || header.slot_size != PUBSUB_SLOT_SIZE as u64
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "shm layout mismatch",
-            ));
-        }
+        header_matches(unsafe { &*(raw_ptr as *const PubSubHeader) }, expected_capacity)?;
         Ok(Self {
             _backing: PubSubBacking::Shm(shm),
             raw_ptr, capacity: expected_capacity,
@@ -460,6 +450,33 @@ mod tests {
                    "reset kept a published slot");
         drop(fresh);
         std::fs::remove_file(&p).ok();
+    }
+
+    /// A ring of another capacity is refused with the field that differs:
+    /// a create or open asking for fewer slots reads the header's
+    /// capacity, and one asking for more finds the file too short.
+    #[test]
+    fn a_ring_of_another_capacity_is_refused_with_the_field_that_differs() {
+        use crate::layout::Mismatch;
+
+        let p = tmp_pos("shape");
+        let ring = PubSubRing::create(&p, 8).expect("create");
+        let carried = |r: std::io::Result<PubSubRing>| match r {
+            Ok(_) => panic!("a ring of 8 slots was taken at another capacity"),
+            Err(e) => (e.kind(), Mismatch::carried_by(&e)),
+        };
+        let fewer = Some(Mismatch::new("capacity", 8, 4));
+        let more = Some(Mismatch::new(
+            "length",
+            pubsub_ring_file_size(8) as u64,
+            pubsub_ring_file_size(16) as u64,
+        ));
+        assert_eq!(carried(PubSubRing::create(&p, 4)), (std::io::ErrorKind::InvalidData, fewer));
+        assert_eq!(carried(PubSubRing::open(&p, 4)), (std::io::ErrorKind::InvalidData, fewer));
+        assert_eq!(carried(PubSubRing::create(&p, 16)), (std::io::ErrorKind::InvalidData, more));
+        assert_eq!(carried(PubSubRing::open(&p, 16)), (std::io::ErrorKind::InvalidData, more));
+        drop(ring);
+        std::fs::remove_file(&p).expect("every handle is gone and the ring file is removable");
     }
 
     /// A publish stops once it has taken its position and before its write

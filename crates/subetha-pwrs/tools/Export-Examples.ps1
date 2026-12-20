@@ -92,11 +92,26 @@ Scenario 'Shared state' 'A map: keys and values are byte[] of the declared size'
   "Get(k)               -> " + (Show-Value `$m.Get(`$k))
   "Get(absent)          -> " + (Show-Value `$m.Get(`$other))
   "Contains(k)          -> " + (Show-Value `$m.Contains(`$k))
-  "Count()              -> " + (Show-Value `$m.Count())
-  "Remove(k)            -> " + (Show-Value `$m.Remove(`$k))
+  "Count                -> " + (Show-Value `$m.Count)
+  "Take(k)              -> " + (Show-Value `$m.Take(`$k))
   "Get(k) after remove  -> " + (Show-Value `$m.Get(`$k))
 )
 `$m.Dispose()
+"@
+
+Scenario 'Shared state' 'A set: what an insert answers, and what a move does to the version' @"
+`$s = New-SubEthaUniversal -Path '$root\set' -Capacity 64
+@(
+  "Insert(7)            -> " + (Show-Value `$s.Insert(7))
+  "Insert(7) again      -> " + (Show-Value `$s.Insert(7))
+  "InsertMany(7,8,9)    -> " + (Show-Value `$s.InsertMany([uint64[]] @(7, 8, 9)))
+  "Strategy(), Version()-> " + (Show-Value `$s.Strategy()) + ', ' + (Show-Value `$s.Version())
+  `$s.MigrateTo([SubEtha.SetStrategy]::Map)
+  "after MigrateTo(Map) -> " + (Show-Value `$s.Strategy()) + ', ' + (Show-Value `$s.Version())
+  `$s.Clear()
+  "after Clear()        -> " + (Show-Value `$s.Strategy()) + ', ' + (Show-Value `$s.Version()) + ', Count ' + (Show-Value `$s.Count())
+)
+`$s.Dispose()
 "@
 
 # --- Rings --------------------------------------------------------------
@@ -144,17 +159,19 @@ Scenario 'Versioned' 'A pin, and the entries a scan answers' @"
 "@
 
 # --- Coordination -------------------------------------------------------
-Scenario 'Coordination' 'A lock hold, and what a refused one looks like' @"
-`$l = New-SubEthaRWLock -Path '$root\lock'
-`$w = `$l.Write()
+Scenario 'Coordination' 'Claiming a role, and what a refused claim looks like' @"
+`$e = New-SubEthaLeaderElection -Path '$root\leader'
+`$claimed = `$e.TryClaim()
+`$other = [uint32] (`$e.Leader() + 1)
 @(
-  "Write()              -> " + (Show-Value `$w)
-  "Readers()            -> " + (Show-Value `$l.Readers())
-  "TryWrite() held      -> " + (Show-Value `$l.TryWrite())
-  "WriteFor(0.2) held   -> " + (Show-Value `$l.WriteFor(0.2))
+  "TryClaim()           -> " + (Show-Value `$claimed)
+  "IsLeader()           -> " + (Show-Value `$e.IsLeader())
+  "TryClaim(3, other)   -> " + (Show-Value `$e.TryClaim(3, `$other))
+  "Beat()               -> " + (Show-Value `$e.Beat())
+  "StepDown()           -> " + (Show-Value `$e.StepDown())
+  "Leader()             -> " + (Show-Value `$e.Leader())
 )
-`$w.Release()
-`$l.Dispose()
+`$e.Dispose()
 "@
 
 # --- Probabilistic ------------------------------------------------------

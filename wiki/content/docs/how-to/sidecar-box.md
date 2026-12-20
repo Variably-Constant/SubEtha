@@ -124,19 +124,19 @@ access from owning code wrap in `Arc`:
 
 ```rust,no_run
 use std::sync::Arc;
-use subetha_cxc::SharedRWLock;
+use subetha_cxc::SharedHashMap;
 use subetha_sidecar::SidecarBox;
 
-let lock = Arc::new(SidecarBox::new(
-    SharedRWLock::<u64>::create("/tmp/cfg.bin", 0).unwrap()
+let map = Arc::new(SidecarBox::new(
+    SharedHashMap::<u32, u64>::create("/tmp/cfg.bin", 1024).unwrap()
 ));
 
-let lock_clone = lock.clone();
+let map_clone = map.clone();
 std::thread::spawn(move || {
-    lock_clone.with_write(|v| *v += 1);
+    map_clone.insert(1, 42).unwrap();
 });
 
-lock.with_read(|v| println!("v = {}", v));
+println!("v = {:?}", map.get(&1));
 ```
 
 The `Arc<SidecarBox<T>>` pattern is correct for the common case.

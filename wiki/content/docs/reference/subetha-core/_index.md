@@ -14,7 +14,7 @@ dispatcher consults to pick a variant.
 | `handshake` | `HandshakeHeader` | per-instance generation counter + in-flight tracker |
 | `observation` | `Observation`, `ObservationRing`, `thread_id`, `any_observer_armed` | per-instance multi-producer ring of op observations |
 | `migration` | `Generation<'a>`, `MigrationGuard<'a>` | RAII guards for the dual-stack migration protocol |
-| `marshal` | `Marshal`, `MarshalError` | byte-identical-cross-boundary trait, stricter than `Send` |
+| `marshal` | `Marshal`, `MarshalError`, `encoded_prefix` | byte-identical-cross-boundary trait, stricter than `Send` |
 | `swap_cell` | `SwapCell`, `SwapCellOption`, `Guard` | an `Arc` swapped atomically and read without touching its reference count |
 
 The catalog and helpers:

@@ -6,15 +6,23 @@
 //! producer publishes BATCH items; every subscriber drains
 //! BATCH items independently. Per-op cost is wall time per iter
 //! / BATCH.
+//!
+//! The register cells time a consumer registration the full table
+//! refuses and ones a fresh table grants, each against a Mutex<Vec>
+//! table.
+
+// clippy::disallowed_types is allowed here: this bench measures against lock-based baselines.
+#![allow(clippy::disallowed_types)]
 
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
 use subetha_cxc::capacity_broadcast_ring::CapacityBroadcastRing;
+use subetha_cxc::shared_broadcast_ring::MAX_CONSUMERS;
 
 const BATCH_PER_ITER: u64 = 4096;
 
@@ -142,9 +150,82 @@ fn bench_cap_broadcast_morph_only(c: &mut Criterion) {
     group.finish();
 }
 
+/// A registration on a ring whose consumer table is full: the refusal at
+/// the consumer counter. The control refuses at a length check under its
+/// lock.
+fn register_refused(c: &mut Criterion) {
+    let ring = CapacityBroadcastRing::create_anon(256).expect("create_anon");
+    while ring.register_consumer().is_ok() {}
+    c.bench_function("capacity_broadcast_ring.register_refused/anon", |b| {
+        b.iter(|| black_box(ring.register_consumer().is_err()));
+    });
+    drop(ring);
+
+    let table: Mutex<Vec<usize>> = Mutex::new((0..MAX_CONSUMERS).collect());
+    c.bench_function("capacity_broadcast_ring.register_refused/mutex_vec", |b| {
+        b.iter(|| {
+            let mut t = table.lock().unwrap();
+            let full = t.len() >= MAX_CONSUMERS;
+            if !full {
+                let next = t.len();
+                t.push(black_box(next));
+            }
+            black_box(full)
+        });
+    });
+}
+
+/// Registrations on rings nobody has registered with, each index the next
+/// from the consumer counter: a ring made afresh for every table's worth,
+/// the making and the dropping outside the timing.
+fn register_fresh(c: &mut Criterion) {
+    let table = MAX_CONSUMERS as u64;
+    c.bench_function("capacity_broadcast_ring.register_fresh/anon", |b| {
+        b.iter_custom(|iters| {
+            let mut timed = std::time::Duration::ZERO;
+            let mut left = iters;
+            while left > 0 {
+                let n = left.min(table);
+                let ring = CapacityBroadcastRing::create_anon(256).expect("create_anon");
+                let start = std::time::Instant::now();
+                for _ in 0..n {
+                    black_box(ring.register_consumer().expect("a free consumer slot"));
+                }
+                timed += start.elapsed();
+                drop(ring);
+                left -= n;
+            }
+            timed
+        });
+    });
+
+    c.bench_function("capacity_broadcast_ring.register_fresh/mutex_vec", |b| {
+        b.iter_custom(|iters| {
+            let mut timed = std::time::Duration::ZERO;
+            let mut left = iters;
+            while left > 0 {
+                let n = left.min(table);
+                let t: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(MAX_CONSUMERS));
+                let start = std::time::Instant::now();
+                for _ in 0..n {
+                    let mut g = t.lock().unwrap();
+                    let next = g.len();
+                    g.push(black_box(next));
+                }
+                timed += start.elapsed();
+                drop(t);
+                left -= n;
+            }
+            timed
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_cap_broadcast_anon,
     bench_cap_broadcast_morph_only,
+    register_refused,
+    register_fresh,
 );
 criterion_main!(benches);

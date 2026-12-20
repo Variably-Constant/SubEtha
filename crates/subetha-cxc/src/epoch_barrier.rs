@@ -61,12 +61,34 @@ use std::time::{Duration, Instant};
 use crate::heartbeat::{HeartbeatTable, EMPTY_PID};
 use crate::shared_atomic::{SharedAtomicError, SharedAtomicU64};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum BarrierError {
     Atomic(SharedAtomicError),
     EpochTooFarBehind,
     Timeout,
     NoLivePeers,
+}
+
+impl std::fmt::Display for BarrierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Atomic(e) => write!(f, "barrier state: {e}"),
+            Self::EpochTooFarBehind => {
+                write!(f, "the epoch is too far behind the barrier's current epoch")
+            }
+            Self::Timeout => write!(f, "timed out before the barrier released"),
+            Self::NoLivePeers => write!(f, "no live peer is registered in the heartbeat table"),
+        }
+    }
+}
+
+impl std::error::Error for BarrierError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Atomic(e) => Some(e),
+            Self::EpochTooFarBehind | Self::Timeout | Self::NoLivePeers => None,
+        }
+    }
 }
 
 impl From<SharedAtomicError> for BarrierError {
@@ -458,7 +480,7 @@ mod tests {
         let start = Instant::now();
         let r = barrier.wait_timeout(0, Duration::from_millis(30));
         let elapsed = start.elapsed();
-        assert_eq!(r.err(), Some(BarrierError::Timeout));
+        assert!(matches!(r.err(), Some(BarrierError::Timeout)));
         assert!(elapsed >= Duration::from_millis(25));
         cleanup(&base, &hb_path);
     }
@@ -527,7 +549,7 @@ mod tests {
     fn no_live_peers_returns_error() {
         let (base, hb_path, _hb, barrier) = make("no-peers", 4, 1);
         let r = barrier.wait(0);
-        assert_eq!(r.err(), Some(BarrierError::NoLivePeers));
+        assert!(matches!(r.err(), Some(BarrierError::NoLivePeers)));
         cleanup(&base, &hb_path);
     }
 

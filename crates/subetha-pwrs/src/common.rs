@@ -9,18 +9,49 @@ use pwrs::prelude::*;
 use pwrs::Pinned;
 
 /// The error for a structure that could not be obtained at `path`.
-pub(crate) fn open_err(what: &str, path: &str, e: impl std::fmt::Debug) -> PsError {
-    PsError::new(ErrorCategory::OpenError, "SubEthaOpen", format!("cannot obtain {what} at {path}: {e:?}"))
+pub(crate) fn open_err(what: &str, path: &str, e: impl std::fmt::Display) -> PsError {
+    PsError::new(ErrorCategory::OpenError, "SubEthaOpen", format!("cannot obtain {what} at {path}: {e}"))
 }
 
 /// The error for an operation the structure refused or could not do.
-pub(crate) fn op_err(what: &str, e: impl std::fmt::Debug) -> PsError {
-    PsError::new(ErrorCategory::InvalidOperation, "SubEthaOperation", format!("{what}: {e:?}"))
+pub(crate) fn op_err(what: &str, e: impl std::fmt::Display) -> PsError {
+    PsError::new(ErrorCategory::InvalidOperation, "SubEthaOperation", format!("{what}: {e}"))
+}
+
+/// The error for a frame receive whose next item is a plain item, which
+/// stays on the ring for a receive that takes it.
+pub(crate) fn not_a_frame_err(what: &str) -> PsError {
+    PsError::new(
+        ErrorCategory::InvalidData,
+        "SubEthaNotAFrame",
+        format!("{what}: the next item is a plain item, not a frame"),
+    )
 }
 
 /// The error for an argument the structure cannot take.
 pub(crate) fn arg_err(message: impl Into<String>) -> PsError {
     PsError::new(ErrorCategory::InvalidArgument, "SubEthaArgument", message.into())
+}
+
+/// What a removal found: how many of a structure's files it removed and
+/// how many were not there.
+#[psclass(name = "SubEtha.UnlinkReport")]
+#[derive(Clone, Default)]
+pub struct UnlinkReport {
+    /// How many files were removed.
+    pub removed: u64,
+    /// How many were not there.
+    pub missing: u64,
+}
+
+/// A removal's counts, or its first refusal as the error naming the file
+/// refused and how many were.
+pub(crate) fn unlinked(what: &str, found: subetha_cxc::adaptive_ring::UnlinkReport) -> PsResult<UnlinkReport> {
+    if let Some((first, _, text)) = found.first_failure {
+        let message = format!("removing {what}, {} refused, the first {}: {text}", found.failed, first.display());
+        return Err(PsError::new(ErrorCategory::WriteError, "SubEthaRemove", message));
+    }
+    Ok(UnlinkReport { removed: found.removed as u64, missing: found.missing as u64 })
 }
 
 /// The provider path `path` names, relative to the session's current
@@ -91,6 +122,14 @@ pub(crate) fn seconds(timeout: f64) -> PsResult<Duration> {
     Ok(Duration::from_secs_f64(timeout))
 }
 
+/// Seconds as a duration, or nothing to wait as long as it takes.
+pub(crate) fn optional_duration(timeout: Option<f64>) -> PsResult<Option<Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(t) => Ok(Some(seconds(t)?)),
+    }
+}
+
 /// A count or size argument as the `usize` the structure takes.
 pub(crate) fn size(value: u64, what: &str) -> PsResult<usize> {
     usize::try_from(value).map_err(|_| arg_err(format!("{what} is more than this platform addresses")))
@@ -103,6 +142,59 @@ pub(crate) fn power_of_two(capacity: u64) -> PsResult<usize> {
         return Err(arg_err("the capacity must be a power of two and at least two"));
     }
     size(capacity, "the capacity")
+}
+
+// The checks below run at binding: a cmdlet parameter names one with
+// `validate_with`, and PowerShell refuses an argument it rejects as a
+// ParameterArgumentValidationError naming that parameter.
+
+/// Refuses a count that is not a power of two, one included.
+pub(crate) fn power_of_two_count(value: &PsObject) -> PsResult<()> {
+    let n = u64::from_ps(value)?;
+    if !n.is_power_of_two() {
+        return Err(arg_err(format!("{n} is not a power of two")));
+    }
+    Ok(())
+}
+
+/// Refuses a ring capacity `power_of_two` refuses.
+pub(crate) fn ring_capacity(value: &PsObject) -> PsResult<()> {
+    power_of_two(u64::from_ps(value)?)?;
+    Ok(())
+}
+
+/// Refuses a number outside the open interval (0, 1), which holds
+/// neither end.
+pub(crate) fn open_unit_interval(value: &PsObject) -> PsResult<()> {
+    let x = f64::from_ps(value)?;
+    if !(x > 0.0 && x < 1.0) {
+        return Err(arg_err(format!("{x} is outside the open interval (0, 1)")));
+    }
+    Ok(())
+}
+
+/// Refuses a number of seconds `seconds` refuses.
+pub(crate) fn timeout_seconds(value: &PsObject) -> PsResult<()> {
+    seconds(f64::from_ps(value)?)?;
+    Ok(())
+}
+
+/// Refuses a number of seconds `seconds` refuses, and one that comes to
+/// less than a nanosecond.
+pub(crate) fn positive_seconds(value: &PsObject) -> PsResult<()> {
+    if seconds(f64::from_ps(value)?)?.is_zero() {
+        return Err(arg_err("the timeout must be positive"));
+    }
+    Ok(())
+}
+
+/// Refuses a number that is negative, infinite or not a number.
+pub(crate) fn finite_not_negative(value: &PsObject) -> PsResult<()> {
+    let x = f64::from_ps(value)?;
+    if !x.is_finite() || x < 0.0 {
+        return Err(arg_err(format!("{x} is not a finite number of at least zero")));
+    }
+    Ok(())
 }
 
 /// The process id an argument names, this process's own when absent.
@@ -137,100 +229,25 @@ impl StampedItem {
     }
 }
 
-/// What the families holding a fixed-size value put in one of their
-/// slots: a length and the bytes.
-///
-/// These families are generic over any value a Rust caller can copy,
-/// and a script has no such type to offer. Bytes are the one thing
-/// every caller has, and the length travels with them because a slot
-/// is a fixed size: without it a value ending in zero bytes would come
-/// back indistinguishable from a shorter one padded out.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Payload<const N: usize> {
-    len: u32,
-    bytes: [u8; N],
+pub(crate) use subetha_cxc::byte_value::{LeaseValue, SlotValue, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
+
+/// A script's bytes into the value a structure holds, a value past its
+/// room refused as an argument error, and the value back out as a
+/// `byte[]`.
+pub(crate) trait ItemBytes: Sized {
+    fn from_item(value: &[u8]) -> PsResult<Self>;
+    fn to_ps(self) -> PsResult<PsObject>;
 }
 
-impl<const N: usize> Default for Payload<N> {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl<const N: usize> Payload<N> {
-    pub(crate) fn empty() -> Self {
-        Self { len: 0, bytes: [0; N] }
+impl<const N: usize> ItemBytes for subetha_cxc::byte_value::ByteValue<N> {
+    fn from_item(value: &[u8]) -> PsResult<Self> {
+        Self::from_bytes(value).map_err(|e| arg_err(e.to_string()))
     }
 
-    pub(crate) fn from_bytes(value: &[u8]) -> PsResult<Self> {
-        if value.len() > N {
-            return Err(arg_err(format!("a value here is at most {N} bytes, got {}", value.len())));
-        }
-        let mut held = Self::empty();
-        held.len = value.len() as u32;
-        held.bytes[..value.len()].copy_from_slice(value);
-        Ok(held)
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        let len = (self.len as usize).min(N);
-        &self.bytes[..len]
-    }
-
-    /// The value as a `byte[]`.
-    pub(crate) fn to_ps(self) -> PsResult<PsObject> {
+    fn to_ps(self) -> PsResult<PsObject> {
         out_bytes(self.as_bytes())
     }
 }
-
-/// A payload travels between processes as its length and then its
-/// bytes, little-endian, which is the same in every address space.
-///
-/// # Safety
-///
-/// `marshal` writes exactly `4 + N` bytes and `unmarshal` reads
-/// exactly that many. There are no pointers, handles or descriptors in
-/// it: a length and a run of bytes mean the same thing wherever they
-/// are read. A length larger than `N` cannot name real bytes, so it is
-/// refused as an invalid encoding rather than trusted.
-unsafe impl<const N: usize> subetha_core::Marshal for Payload<N> {
-    const PAYLOAD_BYTES: usize = 4 + N;
-
-    fn marshal(&self, dst: &mut [u8]) {
-        dst[..4].copy_from_slice(&self.len.to_le_bytes());
-        dst[4..4 + N].copy_from_slice(&self.bytes);
-    }
-
-    fn unmarshal(src: &[u8]) -> Result<Self, subetha_core::MarshalError> {
-        if src.len() < 4 + N {
-            return Err(subetha_core::MarshalError::ShortBuffer { expected: 4 + N, got: src.len() });
-        }
-        let len = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-        if len as usize > N {
-            return Err(subetha_core::MarshalError::InvalidEncoding);
-        }
-        let mut held = Self::empty();
-        held.len = len;
-        held.bytes.copy_from_slice(&src[4..4 + N]);
-        Ok(held)
-    }
-}
-
-/// The most a lease's value can be. The lease's own region gives 48
-/// bytes to the value; four of them record how long the value is, so
-/// that a value ending in zero bytes comes back as it went in.
-pub(crate) const LEASE_VALUE_BYTES: usize = 44;
-
-/// What a lease holds, sized to the lease's own region.
-pub(crate) type LeaseValue = Payload<LEASE_VALUE_BYTES>;
-
-/// The most a value can be in the families whose slot is 56 bytes,
-/// four of which record the length.
-pub(crate) const SLOT_VALUE_BYTES: usize = 52;
-
-/// What those families hold.
-pub(crate) type SlotValue = Payload<SLOT_VALUE_BYTES>;
 
 /// A reading of a hybrid logical clock: the physical microseconds and
 /// the logical counter that breaks ties within a microsecond.

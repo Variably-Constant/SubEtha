@@ -1,4 +1,4 @@
-//! E2E: the `Locale::Wire` AF_XDP datapath over a `veth` pair.
+//! E2E: the wire locale's AF_XDP datapath over a `veth` pair.
 //!
 //! Stands up a veth pair and exercises the AF_XDP [`WireSocket`] against
 //! an `AF_PACKET` raw socket that plays the role of the wire / NIC peer

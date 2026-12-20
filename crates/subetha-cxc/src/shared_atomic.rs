@@ -33,20 +33,63 @@ struct AtomicHeader {
 
 const ATOMIC_FILE_SIZE: usize = std::mem::size_of::<AtomicHeader>();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SharedAtomicError {
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for SharedAtomicError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "an atomic of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SharedAtomicError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for SharedAtomicError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
+}
+
+/// The first of the header's magic and width that differs from an
+/// atomic `width` bytes wide.
+fn header_matches(hdr: &AtomicHeader, width: u32) -> Result<(), SharedAtomicError> {
+    crate::layout::Mismatch::first(&[
+        ("magic", u64::from(hdr.magic), u64::from(ATOMIC_MAGIC)),
+        ("width", u64::from(hdr.width), u64::from(width)),
+    ])
+    .map_err(SharedAtomicError::LayoutMismatch)
+}
+
+/// The file, refused when it is shorter than an atomic's header.
+fn long_enough(file: &File) -> Result<(), SharedAtomicError> {
+    let len = file.metadata()?.len();
+    if len < ATOMIC_FILE_SIZE as u64 {
+        return Err(SharedAtomicError::LayoutMismatch(crate::layout::Mismatch::new(
+            "length",
+            len,
+            ATOMIC_FILE_SIZE as u64,
+        )));
+    }
+    Ok(())
 }
 
 macro_rules! shared_atomic_impl {
     ($name:ident, $atomic:ty, $native:ty, $width:expr) => {
         pub struct $name {
-            _file: File,
+            _file: crate::region_file::MappedFile,
             mmap: MmapMut,
             header_sidecar: subetha_core::HandshakeHeader,
             ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -74,7 +117,8 @@ macro_rules! shared_atomic_impl {
                     path.as_ref(),
                     ATOMIC_FILE_SIZE,
                     |ptr| unsafe { Self::init_region(ptr, init) },
-                    |ptr| unsafe { (*(ptr as *const AtomicHeader)).magic == ATOMIC_MAGIC },
+                    |ptr| unsafe { u64::from((*(ptr as *const AtomicHeader)).magic) },
+                    u64::from(ATOMIC_MAGIC),
                 )
                 .map_err(|e| {
                     crate::mmf_attach::attach_error(e, SharedAtomicError::LayoutMismatch)
@@ -114,11 +158,9 @@ macro_rules! shared_atomic_impl {
             /// different width.
             fn from_region(file: File, mmap: MmapMut) -> Result<Self, SharedAtomicError> {
                 let hdr = unsafe { &*(mmap.as_ptr() as *const AtomicHeader) };
-                if hdr.magic != ATOMIC_MAGIC || hdr.width != $width {
-                    return Err(SharedAtomicError::LayoutMismatch);
-                }
+                header_matches(hdr, $width)?;
                 Ok(Self {
-                    _file: file, mmap,
+                    _file: crate::region_file::MappedFile::kept(file), mmap,
                     header_sidecar: subetha_core::HandshakeHeader::new(),
                     ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
                 })
@@ -126,9 +168,7 @@ macro_rules! shared_atomic_impl {
 
             pub fn open(path: impl AsRef<Path>) -> Result<Self, SharedAtomicError> {
                 let file = crate::region_file::open_existing(path.as_ref())?;
-                if file.metadata()?.len() < ATOMIC_FILE_SIZE as u64 {
-                    return Err(SharedAtomicError::LayoutMismatch);
-                }
+                long_enough(&file)?;
                 let mmap = unsafe { MmapOptions::new().len(ATOMIC_FILE_SIZE).map_mut(&file)? };
                 Self::from_region(file, mmap)
             }
@@ -237,7 +277,7 @@ shared_atomic_impl!(SharedAtomicU32, AtomicU32, u32, 4);
 shared_atomic_impl!(SharedAtomicU64, AtomicU64, u64, 8);
 
 pub struct SharedAtomicBool {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -265,7 +305,8 @@ impl SharedAtomicBool {
             path.as_ref(),
             ATOMIC_FILE_SIZE,
             |ptr| unsafe { Self::init_region(ptr, init) },
-            |ptr| unsafe { (*(ptr as *const AtomicHeader)).magic == ATOMIC_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const AtomicHeader)).magic) },
+            u64::from(ATOMIC_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, SharedAtomicError::LayoutMismatch))?;
         Self::from_region(file, mmap)
@@ -301,11 +342,9 @@ impl SharedAtomicBool {
     /// different width.
     fn from_region(file: File, mmap: MmapMut) -> Result<Self, SharedAtomicError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const AtomicHeader) };
-        if hdr.magic != ATOMIC_MAGIC || hdr.width != 1 {
-            return Err(SharedAtomicError::LayoutMismatch);
-        }
+        header_matches(hdr, 1)?;
         Ok(Self {
-            _file: file, mmap,
+            _file: crate::region_file::MappedFile::kept(file), mmap,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -313,19 +352,9 @@ impl SharedAtomicBool {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SharedAtomicError> {
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < ATOMIC_FILE_SIZE as u64 {
-            return Err(SharedAtomicError::LayoutMismatch);
-        }
+        long_enough(&file)?;
         let mmap = unsafe { MmapOptions::new().len(ATOMIC_FILE_SIZE).map_mut(&file)? };
-        let hdr = unsafe { &*(mmap.as_ptr() as *const AtomicHeader) };
-        if hdr.magic != ATOMIC_MAGIC || hdr.width != 1 {
-            return Err(SharedAtomicError::LayoutMismatch);
-        }
-        Ok(Self {
-            _file: file, mmap,
-            header_sidecar: subetha_core::HandshakeHeader::new(),
-            ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
-        })
+        Self::from_region(file, mmap)
     }
 
     fn atomic(&self) -> &AtomicBool {
@@ -421,7 +450,11 @@ mod tests {
         let a = SharedAtomicU64::create(&p, 1).unwrap();
         assert!(matches!(
             SharedAtomicU32::create(&p, 1),
-            Err(SharedAtomicError::LayoutMismatch),
+            Err(SharedAtomicError::LayoutMismatch(crate::layout::Mismatch {
+                field: "width",
+                found: 8,
+                wanted: 4,
+            })),
         ));
         drop(a);
     }
@@ -516,8 +549,12 @@ mod tests {
         let p = tmp("wrong-width");
         let _a = SharedAtomicU64::create(&p, 0).unwrap();
         match SharedAtomicU32::open(&p) {
-            Err(SharedAtomicError::LayoutMismatch) => {}
-            other => panic!("expected LayoutMismatch, got {:?}", other.as_ref().err()),
+            Err(SharedAtomicError::LayoutMismatch(crate::layout::Mismatch {
+                field: "width",
+                found: 8,
+                wanted: 4,
+            })) => {}
+            other => panic!("expected a width of 8 where 4 was asked for, got {:?}", other.as_ref().err()),
         }
     }
 }

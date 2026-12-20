@@ -5,7 +5,7 @@ weight: 10
 
 # Every cmdlet, in full
 
-Every one of the 139 cmdlets the module exports, with each
+Every one of the 144 cmdlets the module exports, with each
 parameter, its type, whether it is required, and what the cmdlet
 writes, followed by the properties and methods of whatever came
 back. Generated from the built module by
@@ -28,11 +28,11 @@ see [What the values look like](../values/). In a shell,
 
 **[Order](#order)** (1) - [`New-SubEthaReorderWindow`](#new-subethareorderwindow)
 
-**[Shared state](#shared-state)** (40) - [`New-SubEthaArena`](#new-subethaarena), [`New-SubEthaAtomic`](#new-subethaatomic), [`New-SubEthaBitVec`](#new-subethabitvec), [`New-SubEthaBTreeMap`](#new-subethabtreemap), [`New-SubEthaCell`](#new-subethacell), [`New-SubEthaDeque`](#new-subethadeque), [`New-SubEthaFrameRegion`](#new-subethaframeregion), [`New-SubEthaGraph`](#new-subethagraph), [`New-SubEthaHandleTable`](#new-subethahandletable), [`New-SubEthaHashMap`](#new-subethahashmap), [`New-SubEthaLazyValue`](#new-subethalazyvalue), [`New-SubEthaLinkedList`](#new-subethalinkedlist), [`New-SubEthaRegion`](#new-subetharegion), [`New-SubEthaSharedArc`](#new-subethasharedarc), [`New-SubEthaSlab`](#new-subethaslab), [`New-SubEthaStack`](#new-subethastack), [`New-SubEthaTopologyMap`](#new-subethatopologymap), [`New-SubEthaTower`](#new-subethatower), [`New-SubEthaUniversal`](#new-subethauniversal), [`New-SubEthaVec`](#new-subethavec), [`Open-SubEthaArena`](#open-subethaarena), [`Open-SubEthaAtomic`](#open-subethaatomic), [`Open-SubEthaBitVec`](#open-subethabitvec), [`Open-SubEthaBTreeMap`](#open-subethabtreemap), [`Open-SubEthaCell`](#open-subethacell), [`Open-SubEthaDeque`](#open-subethadeque), [`Open-SubEthaFrameRegion`](#open-subethaframeregion), [`Open-SubEthaGraph`](#open-subethagraph), [`Open-SubEthaHandleTable`](#open-subethahandletable), [`Open-SubEthaHashMap`](#open-subethahashmap), [`Open-SubEthaLazyValue`](#open-subethalazyvalue), [`Open-SubEthaLinkedList`](#open-subethalinkedlist), [`Open-SubEthaRegion`](#open-subetharegion), [`Open-SubEthaSharedArc`](#open-subethasharedarc), [`Open-SubEthaSlab`](#open-subethaslab), [`Open-SubEthaStack`](#open-subethastack), [`Open-SubEthaTopologyMap`](#open-subethatopologymap), [`Open-SubEthaTower`](#open-subethatower), [`Open-SubEthaUniversal`](#open-subethauniversal), [`Open-SubEthaVec`](#open-subethavec)
+**[Shared state](#shared-state)** (45) - [`New-SubEthaArena`](#new-subethaarena), [`New-SubEthaAtomic`](#new-subethaatomic), [`New-SubEthaAtomicBool`](#new-subethaatomicbool), [`New-SubEthaAtomicU32`](#new-subethaatomicu32), [`New-SubEthaBitVec`](#new-subethabitvec), [`New-SubEthaBTreeMap`](#new-subethabtreemap), [`New-SubEthaCell`](#new-subethacell), [`New-SubEthaDeque`](#new-subethadeque), [`New-SubEthaFrameRegion`](#new-subethaframeregion), [`New-SubEthaGraph`](#new-subethagraph), [`New-SubEthaHandleTable`](#new-subethahandletable), [`New-SubEthaHashMap`](#new-subethahashmap), [`New-SubEthaLazyValue`](#new-subethalazyvalue), [`New-SubEthaLinkedList`](#new-subethalinkedlist), [`New-SubEthaRegion`](#new-subetharegion), [`New-SubEthaSharedArc`](#new-subethasharedarc), [`New-SubEthaSlab`](#new-subethaslab), [`New-SubEthaStack`](#new-subethastack), [`New-SubEthaTopologyMap`](#new-subethatopologymap), [`New-SubEthaTower`](#new-subethatower), [`New-SubEthaUniversal`](#new-subethauniversal), [`New-SubEthaVec`](#new-subethavec), [`Open-SubEthaArena`](#open-subethaarena), [`Open-SubEthaAtomic`](#open-subethaatomic), [`Open-SubEthaAtomicBool`](#open-subethaatomicbool), [`Open-SubEthaAtomicU32`](#open-subethaatomicu32), [`Open-SubEthaBitVec`](#open-subethabitvec), [`Open-SubEthaBTreeMap`](#open-subethabtreemap), [`Open-SubEthaCell`](#open-subethacell), [`Open-SubEthaDeque`](#open-subethadeque), [`Open-SubEthaFrameRegion`](#open-subethaframeregion), [`Open-SubEthaGraph`](#open-subethagraph), [`Open-SubEthaHandleTable`](#open-subethahandletable), [`Open-SubEthaHashMap`](#open-subethahashmap), [`Open-SubEthaLazyValue`](#open-subethalazyvalue), [`Open-SubEthaLinkedList`](#open-subethalinkedlist), [`Open-SubEthaRegion`](#open-subetharegion), [`Open-SubEthaSharedArc`](#open-subethasharedarc), [`Open-SubEthaSlab`](#open-subethaslab), [`Open-SubEthaStack`](#open-subethastack), [`Open-SubEthaTopologyMap`](#open-subethatopologymap), [`Open-SubEthaTower`](#open-subethatower), [`Open-SubEthaUniversal`](#open-subethauniversal), [`Open-SubEthaVec`](#open-subethavec), [`Remove-SubEthaUniversal`](#remove-subethauniversal)
 
-**[State with a history](#state-with-a-history)** (12) - [`New-SubEthaEpochs`](#new-subethaepochs), [`New-SubEthaLanedMap`](#new-subethalanedmap), [`New-SubEthaTimePointTile`](#new-subethatimepointtile), [`New-SubEthaVersionChain`](#new-subethaversionchain), [`New-SubEthaVersionedMap`](#new-subethaversionedmap), [`New-SubEthaVersionedSlab`](#new-subethaversionedslab), [`Open-SubEthaEpochs`](#open-subethaepochs), [`Open-SubEthaLanedMap`](#open-subethalanedmap), [`Open-SubEthaTimePointTile`](#open-subethatimepointtile), [`Open-SubEthaVersionChain`](#open-subethaversionchain), [`Open-SubEthaVersionedMap`](#open-subethaversionedmap), [`Open-SubEthaVersionedSlab`](#open-subethaversionedslab)
+**[State with a history](#state-with-a-history)** (18) - [`New-SubEthaEpochs`](#new-subethaepochs), [`New-SubEthaForkArena`](#new-subethaforkarena), [`New-SubEthaLanedMap`](#new-subethalanedmap), [`New-SubEthaTimePointTile`](#new-subethatimepointtile), [`New-SubEthaVersionChain`](#new-subethaversionchain), [`New-SubEthaVersionedIndex`](#new-subethaversionedindex), [`New-SubEthaVersionedMap`](#new-subethaversionedmap), [`New-SubEthaVersionedSlab`](#new-subethaversionedslab), [`Open-SubEthaEpochs`](#open-subethaepochs), [`Open-SubEthaForkArena`](#open-subethaforkarena), [`Open-SubEthaLanedMap`](#open-subethalanedmap), [`Open-SubEthaTimePointTile`](#open-subethatimepointtile), [`Open-SubEthaVersionChain`](#open-subethaversionchain), [`Open-SubEthaVersionedIndex`](#open-subethaversionedindex), [`Open-SubEthaVersionedMap`](#open-subethaversionedmap), [`Open-SubEthaVersionedSlab`](#open-subethaversionedslab), [`Remove-SubEthaForkArena`](#remove-subethaforkarena), [`Remove-SubEthaVersionedIndex`](#remove-subethaversionedindex)
 
-**[Coordination](#coordination)** (20) - [`New-SubEthaCondvar`](#new-subethacondvar), [`New-SubEthaEpochBarrier`](#new-subethaepochbarrier), [`New-SubEthaFenceClock`](#new-subethafenceclock), [`New-SubEthaHeartbeat`](#new-subethaheartbeat), [`New-SubEthaHolderTable`](#new-subethaholdertable), [`New-SubEthaLeaderElection`](#new-subethaleaderelection), [`New-SubEthaNotifierSet`](#new-subethanotifierset), [`New-SubEthaOwnerLease`](#new-subethaownerlease), [`New-SubEthaRWLock`](#new-subetharwlock), [`New-SubEthaSemaphore`](#new-subethasemaphore), [`Open-SubEthaCondvar`](#open-subethacondvar), [`Open-SubEthaEpochBarrier`](#open-subethaepochbarrier), [`Open-SubEthaFenceClock`](#open-subethafenceclock), [`Open-SubEthaHeartbeat`](#open-subethaheartbeat), [`Open-SubEthaHolderTable`](#open-subethaholdertable), [`Open-SubEthaLeaderElection`](#open-subethaleaderelection), [`Open-SubEthaOwnerLease`](#open-subethaownerlease), [`Open-SubEthaRWLock`](#open-subetharwlock), [`Open-SubEthaSemaphore`](#open-subethasemaphore), [`Wait-SubEthaCondition`](#wait-subethacondition)
+**[Coordination](#coordination)** (14) - [`New-SubEthaCondvar`](#new-subethacondvar), [`New-SubEthaEpochBarrier`](#new-subethaepochbarrier), [`New-SubEthaFenceClock`](#new-subethafenceclock), [`New-SubEthaHeartbeat`](#new-subethaheartbeat), [`New-SubEthaHolderTable`](#new-subethaholdertable), [`New-SubEthaLeaderElection`](#new-subethaleaderelection), [`New-SubEthaNotifierSet`](#new-subethanotifierset), [`Open-SubEthaCondvar`](#open-subethacondvar), [`Open-SubEthaEpochBarrier`](#open-subethaepochbarrier), [`Open-SubEthaFenceClock`](#open-subethafenceclock), [`Open-SubEthaHeartbeat`](#open-subethaheartbeat), [`Open-SubEthaHolderTable`](#open-subethaholdertable), [`Open-SubEthaLeaderElection`](#open-subethaleaderelection), [`Wait-SubEthaCondition`](#wait-subethacondition)
 
 **[Probabilistic](#probabilistic)** (20) - [`Measure-SubEthaBloomSize`](#measure-subethabloomsize), [`Measure-SubEthaSketchSize`](#measure-subethasketchsize), [`New-SubEthaBlockedBloomFilter`](#new-subethablockedbloomfilter), [`New-SubEthaBloomFilter`](#new-subethabloomfilter), [`New-SubEthaCountMinSketch`](#new-subethacountminsketch), [`New-SubEthaFineBloom`](#new-subethafinebloom), [`New-SubEthaHistogram`](#new-subethahistogram), [`New-SubEthaHyperLogLog`](#new-subethahyperloglog), [`New-SubEthaLruCache`](#new-subethalrucache), [`New-SubEthaRateLimiter`](#new-subetharatelimiter), [`New-SubEthaReservoir`](#new-subethareservoir), [`New-SubEthaTinyBloom`](#new-subethatinybloom), [`Open-SubEthaBlockedBloomFilter`](#open-subethablockedbloomfilter), [`Open-SubEthaBloomFilter`](#open-subethabloomfilter), [`Open-SubEthaCountMinSketch`](#open-subethacountminsketch), [`Open-SubEthaHistogram`](#open-subethahistogram), [`Open-SubEthaHyperLogLog`](#open-subethahyperloglog), [`Open-SubEthaLruCache`](#open-subethalrucache), [`Open-SubEthaRateLimiter`](#open-subetharatelimiter), [`Open-SubEthaReservoir`](#open-subethareservoir)
 
@@ -48,7 +48,7 @@ see [What the values look like](../values/). In a shell,
 
 ### New-SubEthaAdaptiveQueue
 
-Creates the adaptive queue at Path with Capacity items in flight (1024 when absent), starting as a ring for Senders and Readers and changing shape as the traffic says.
+Creates the adaptive queue at Path with Capacity items in flight (1024 when absent, rounded up to a power of two), starting as a ring for Senders and Readers and changing shape as the traffic says.
 
 Also `New-SEAdaptiveQueue`.
 
@@ -87,7 +87,7 @@ Also `New-SEAdaptiveQueue`.
 
 ### New-SubEthaChannel
 
-Obtains the channel at Path with Capacity items in flight (1024 when absent, rounded up to a power of two), creating it for Senders and Readers when the file does not exist.
+Makes the channel at Path for Senders and Readers with Capacity items in flight (1024 when absent, rounded up to a power of two). The file is made afresh, so the items of a channel already there are lost; Open-SubEthaChannel joins a channel another process made.
 
 Also `New-SEChannel`.
 
@@ -204,7 +204,7 @@ Also `New-SEWorkQueue`.
 
 ### Open-SubEthaChannel
 
-Attaches to the channel at Path, which must exist with the Capacity it was created with.
+Attaches to the channel at Path, which must exist, asking for the Capacity it was made with; the rounding is New-SubEthaChannel's, so the same number reaches the same file.
 
 Also `Open-SEChannel`.
 
@@ -285,6 +285,7 @@ Also `New-SEBroadcastRing`.
 | `Push(object item)` | `bool` |
 | `PushMany(object[] items)` | `ulong` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `UnregisterConsumer(ulong consumer)` | `void` |
@@ -430,17 +431,26 @@ Also `New-SERing`.
 |---|---|
 | `ApproxLen()` | `ulong` |
 | `Capacity()` | `ulong` |
+| `Closer()` | `SubEtha.RingCloser` |
 | `IsEmpty()` | `bool` |
 | `MorphRefusals()` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OrderedReceiver(ulong consumer)` | `SubEtha.OrderedReceiver` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvAny(ulong consumer)` | `SubEtha.RingItem` |
+| `RecvAnyFor(ulong consumer, double? timeout)` | `SubEtha.RingItem` |
+| `RecvFor(ulong consumer, double? timeout)` | `object` |
+| `RecvForInto(ulong consumer, byte[] buffer, double? timeout)` | `ulong?` |
 | `RecvFrame(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
+| `RecvPacked(ulong consumer, ulong maxItems)` | `SubEtha.PackedItems` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
 | `Send(ulong producer, object item)` | `bool` |
+| `SendFor(ulong producer, object item, double? timeout)` | `bool` |
 | `SendFrame(ulong producer, object payload)` | `bool` |
+| `SendFrameFor(ulong producer, object payload, double? timeout)` | `bool` |
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SendPacked(ulong producer, object data, ulong itemLen)` | `ulong` |
 | `Shape()` | `string` |
@@ -504,6 +514,7 @@ Also `Open-SEBroadcastRing`.
 | `Push(object item)` | `bool` |
 | `PushMany(object[] items)` | `ulong` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `UnregisterConsumer(ulong consumer)` | `void` |
@@ -567,17 +578,26 @@ Also `Open-SERing`.
 |---|---|
 | `ApproxLen()` | `ulong` |
 | `Capacity()` | `ulong` |
+| `Closer()` | `SubEtha.RingCloser` |
 | `IsEmpty()` | `bool` |
 | `MorphRefusals()` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OrderedReceiver(ulong consumer)` | `SubEtha.OrderedReceiver` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvAny(ulong consumer)` | `SubEtha.RingItem` |
+| `RecvAnyFor(ulong consumer, double? timeout)` | `SubEtha.RingItem` |
+| `RecvFor(ulong consumer, double? timeout)` | `object` |
+| `RecvForInto(ulong consumer, byte[] buffer, double? timeout)` | `ulong?` |
 | `RecvFrame(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
+| `RecvPacked(ulong consumer, ulong maxItems)` | `SubEtha.PackedItems` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
 | `Send(ulong producer, object item)` | `bool` |
+| `SendFor(ulong producer, object item, double? timeout)` | `bool` |
 | `SendFrame(ulong producer, object payload)` | `bool` |
+| `SendFrameFor(ulong producer, object payload, double? timeout)` | `bool` |
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SendPacked(ulong producer, object data, ulong itemLen)` | `ulong` |
 | `Shape()` | `string` |
@@ -651,6 +671,7 @@ Also `New-SECapacityRing`.
 | `PinGeneration()` | `ulong` |
 | `Prewarm(ulong capacity)` | `void` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -698,6 +719,7 @@ Also `New-SELocaleRing`.
 | `MigrateTo(SubEtha.Locale locale)` | `void` |
 | `OrderingMode()` | `SubEtha.OrderingMode?` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -706,6 +728,8 @@ Also `New-SELocaleRing`.
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SetOrderingMode(SubEtha.OrderingMode mode)` | `void` |
 | `SidecarMigrations()` | `ulong` |
+| `UnregisterConsumer(ulong consumer)` | `void` |
+| `UnregisterProducer(ulong producer)` | `void` |
 
 ### Open-SubEthaCapacityRing
 
@@ -743,6 +767,7 @@ Also `Open-SECapacityRing`.
 | `PinGeneration()` | `ulong` |
 | `Prewarm(ulong capacity)` | `void` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -790,6 +815,7 @@ Also `Open-SELocaleRing`.
 | `MigrateTo(SubEtha.Locale locale)` | `void` |
 | `OrderingMode()` | `SubEtha.OrderingMode?` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -798,6 +824,8 @@ Also `Open-SELocaleRing`.
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SetOrderingMode(SubEtha.OrderingMode mode)` | `void` |
 | `SidecarMigrations()` | `ulong` |
+| `UnregisterConsumer(ulong consumer)` | `void` |
+| `UnregisterProducer(ulong producer)` | `void` |
 
 ## The sidecar
 
@@ -938,7 +966,7 @@ Also `New-SEArena`.
 
 ### New-SubEthaAtomic
 
-Obtains the atomic at Path, creating it holding Init when the file does not exist and attaching to its live value when it does.
+Obtains the atomic at Path, creating it holding Init when the file does not exist and attaching to its live value when it does; with Reset, remakes it holding Init whatever the file held.
 
 Also `New-SEAtomic`.
 
@@ -946,6 +974,7 @@ Also `New-SEAtomic`.
 |---|---|---|---|---|
 | `Path` | `string` | yes | 0 | - |
 | `Init` | `ulong` | - | named | - |
+| `Reset` | `switch` | - | named | - |
 
 **Writes** `SubEtha.Atomic`.
 
@@ -966,6 +995,62 @@ Also `New-SEAtomic`.
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `Store(ulong value, SubEtha.MemoryOrder? order)` | `void` |
 | `Swap(ulong value, SubEtha.MemoryOrder? order)` | `ulong` |
+
+### New-SubEthaAtomicBool
+
+Obtains the flag at Path, creating it clear, or set under Init, when the file does not exist and attaching to its live value when it does, so a racing peer never resets a flag another process already set; with Reset, remakes it whatever the file held.
+
+Also `New-SEAtomicBool`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `Init` | `switch` | - | named | - |
+| `Reset` | `switch` | - | named | - |
+
+**Writes** `SubEtha.AtomicBool`.
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Load(SubEtha.MemoryOrder? order)` | `bool` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(bool value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(bool value, SubEtha.MemoryOrder? order)` | `bool` |
+
+### New-SubEthaAtomicU32
+
+Obtains the 32-bit atomic at Path, creating it holding Init when the file does not exist and attaching to its live value when it does; with Reset, remakes it holding Init whatever the file held.
+
+Also `New-SEAtomicU32`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `Init` | `uint` | - | named | - |
+| `Reset` | `switch` | - | named | - |
+
+**Writes** `SubEtha.AtomicU32`.
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `CompareExchange(uint expected, uint desired, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAdd(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAnd(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchOr(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchSub(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchXor(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `Load(SubEtha.MemoryOrder? order)` | `uint` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(uint value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(uint value, SubEtha.MemoryOrder? order)` | `uint` |
 
 ### New-SubEthaBitVec
 
@@ -1051,10 +1136,12 @@ Also `New-SECell`.
 
 | Method | Answers |
 |---|---|
+| `CompareAndSet(ulong seen, object value)` | `SubEtha.CellWrite` |
 | `Flush()` | `void` |
 | `Get()` | `object` |
-| `Set(object value)` | `void` |
-| `Version()` | `uint` |
+| `Load()` | `SubEtha.CellReading` |
+| `Set(object value)` | `ulong` |
+| `Version()` | `ulong` |
 
 ### New-SubEthaDeque
 
@@ -1074,9 +1161,11 @@ Also `New-SEDeque`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Thief` | `bool` |
 
 | Method | Answers |
@@ -1205,22 +1294,34 @@ Also `New-SEHashMap`.
 | Property | Type |
 |---|---|
 | `Capacity` | `ulong` |
+| `Count` | `int` |
+| `IsFixedSize` | `bool` |
+| `IsReadOnly` | `bool` |
+| `IsSynchronized` | `bool` |
+| `Item` | `object` |
+| `Keys` | `ICollection` |
 | `KeySize` | `ulong` |
 | `Path` | `string` |
+| `SyncRoot` | `object` |
+| `Values` | `ICollection` |
 | `ValueSize` | `ulong` |
 
 | Method | Answers |
 |---|---|
+| `Add(object key, object value)` | `void` |
 | `Clear()` | `void` |
 | `CompareExchange(object key, object expected, object desired)` | `SubEtha.Exchange` |
 | `Contains(object key)` | `bool` |
-| `Count()` | `ulong` |
+| `ContainsKey(object key)` | `bool` |
+| `CopyTo(Array array, int index)` | `void` |
 | `Get(object key)` | `object` |
+| `GetEnumerator()` | `IDictionaryEnumerator` |
 | `GetMany(object[] keys)` | `object[]` |
 | `Insert(object key, object value)` | `SubEtha.InsertOutcome` |
 | `InsertMany(object[] keys, object[] values)` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
-| `Remove(object key)` | `object` |
+| `Remove(object key)` | `bool` |
+| `Take(object key)` | `object` |
 | `Tombstones()` | `ulong` |
 
 ### New-SubEthaLazyValue
@@ -1247,7 +1348,6 @@ Also `New-SELazyValue`.
 | `Get()` | `object` |
 | `Publish(object value, uint? pid)` | `bool` |
 | `Ready()` | `bool` |
-| `Wait(double? timeout)` | `object` |
 
 ### New-SubEthaLinkedList
 
@@ -1267,20 +1367,23 @@ Also `New-SELinkedList`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Count()` | `ulong` |
-| `Get(uint index)` | `object` |
+| `Get(ulong handle)` | `object` |
 | `PopBack()` | `object` |
 | `PopFront()` | `object` |
-| `PushBack(object value)` | `uint` |
-| `PushBackMany(object[] values)` | `uint[]` |
-| `PushFront(object value)` | `uint` |
-| `Remove(uint index)` | `object` |
+| `PushBack(object value)` | `ulong` |
+| `PushBackMany(object[] values)` | `ulong[]` |
+| `PushFront(object value)` | `ulong` |
+| `Reclaim()` | `ulong` |
+| `Remove(ulong handle)` | `object` |
 
 ### New-SubEthaRegion
 
@@ -1300,17 +1403,32 @@ Also `New-SERegion`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
 | `SlotSize` | `ulong` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Allocate(object value)` | `uint` |
 | `Count()` | `ulong` |
+| `Flush()` | `void` |
 | `Get(uint index)` | `object` |
+| `GetInto(uint index, byte[] buffer)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(uint index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
 | `Snapshot()` | `object` |
+| `SnapshotInto(byte[] buffer)` | `ulong` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 
 ### New-SubEthaSharedArc
 
@@ -1358,9 +1476,11 @@ Also `New-SESlab`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
 
 | Method | Answers |
@@ -1390,9 +1510,11 @@ Also `New-SEStack`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -1476,7 +1598,7 @@ Also `New-SETower`.
 
 ### New-SubEthaUniversal
 
-Obtains the self-storing set beside Path holding Capacity values, creating it when the files do not exist; with Reset, empties it and remakes it at that capacity.
+Obtains the self-storing set beside Path holding Capacity values, creating it when the files do not exist; with Reset, removes every table and starts an empty set at that capacity, for a caller that knows nobody else holds the set.
 
 Also `New-SEUniversal`.
 
@@ -1500,18 +1622,18 @@ Also `New-SEUniversal`.
 | `ContainsMany(ulong[] values)` | `bool[]` |
 | `Count()` | `ulong` |
 | `Generation()` | `ushort` |
-| `Insert(ulong value)` | `void` |
+| `Insert(ulong value)` | `bool` |
 | `InsertMany(ulong[] values)` | `ulong` |
 | `MigrateTo(SubEtha.SetStrategy strategy)` | `void` |
-| `Migrations()` | `uint` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OpCounts()` | `SubEtha.OpCounts` |
 | `Snapshot()` | `ulong[]` |
 | `Strategy()` | `SubEtha.SetStrategy` |
+| `Version()` | `uint` |
 
 ### New-SubEthaVec
 
-Obtains the vector at Path holding up to Capacity elements of ElementSize bytes, creating it when the file does not exist.
+Obtains the vector at Path holding up to Capacity elements of ElementSize bytes, with a writer table of Writers entries, creating it when the file does not exist.
 
 Also `New-SEVec`.
 
@@ -1520,6 +1642,7 @@ Also `New-SEVec`.
 | `Path` | `string` | yes | 0 | - |
 | `Capacity` | `ulong` | yes | 1 | - |
 | `ElementSize` | `ulong` | yes | 2 | - |
+| `Writers` | `ulong` | yes | 3 | - |
 | `Alignment` | `ulong` | - | named | - |
 | `Tag` | `ulong` | - | named | - |
 
@@ -1527,10 +1650,19 @@ Also `New-SEVec`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
+| `Writers` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -1538,11 +1670,17 @@ Also `New-SEVec`.
 | `Count()` | `ulong` |
 | `Flush()` | `void` |
 | `Get(ulong index)` | `object` |
+| `GetInto(ulong index, byte[] buffer)` | `ulong?` |
 | `Pop()` | `object` |
 | `Push(object value)` | `ulong?` |
 | `PushMany(object[] values)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
 | `ReadRange(ulong start, ulong count)` | `object` |
+| `ReadRangeInto(ulong start, ulong count, byte[] buffer)` | `ulong` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(ulong index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 | `WriteRange(ulong start, object data)` | `ulong` |
 
 ### Open-SubEthaArena
@@ -1606,6 +1744,58 @@ Also `Open-SEAtomic`.
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `Store(ulong value, SubEtha.MemoryOrder? order)` | `void` |
 | `Swap(ulong value, SubEtha.MemoryOrder? order)` | `ulong` |
+
+### Open-SubEthaAtomicBool
+
+Attaches to the flag at Path, which must exist, leaving its value alone.
+
+Also `Open-SEAtomicBool`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+
+**Writes** `SubEtha.AtomicBool`.
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Load(SubEtha.MemoryOrder? order)` | `bool` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(bool value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(bool value, SubEtha.MemoryOrder? order)` | `bool` |
+
+### Open-SubEthaAtomicU32
+
+Attaches to the 32-bit atomic at Path, which must exist, leaving its value alone.
+
+Also `Open-SEAtomicU32`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+
+**Writes** `SubEtha.AtomicU32`.
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `CompareExchange(uint expected, uint desired, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAdd(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAnd(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchOr(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchSub(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchXor(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `Load(SubEtha.MemoryOrder? order)` | `uint` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(uint value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(uint value, SubEtha.MemoryOrder? order)` | `uint` |
 
 ### Open-SubEthaBitVec
 
@@ -1691,10 +1881,12 @@ Also `Open-SECell`.
 
 | Method | Answers |
 |---|---|
+| `CompareAndSet(ulong seen, object value)` | `SubEtha.CellWrite` |
 | `Flush()` | `void` |
 | `Get()` | `object` |
-| `Set(object value)` | `void` |
-| `Version()` | `uint` |
+| `Load()` | `SubEtha.CellReading` |
+| `Set(object value)` | `ulong` |
+| `Version()` | `ulong` |
 
 ### Open-SubEthaDeque
 
@@ -1713,9 +1905,11 @@ Also `Open-SEDeque`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Thief` | `bool` |
 
 | Method | Answers |
@@ -1843,22 +2037,34 @@ Also `Open-SEHashMap`.
 | Property | Type |
 |---|---|
 | `Capacity` | `ulong` |
+| `Count` | `int` |
+| `IsFixedSize` | `bool` |
+| `IsReadOnly` | `bool` |
+| `IsSynchronized` | `bool` |
+| `Item` | `object` |
+| `Keys` | `ICollection` |
 | `KeySize` | `ulong` |
 | `Path` | `string` |
+| `SyncRoot` | `object` |
+| `Values` | `ICollection` |
 | `ValueSize` | `ulong` |
 
 | Method | Answers |
 |---|---|
+| `Add(object key, object value)` | `void` |
 | `Clear()` | `void` |
 | `CompareExchange(object key, object expected, object desired)` | `SubEtha.Exchange` |
 | `Contains(object key)` | `bool` |
-| `Count()` | `ulong` |
+| `ContainsKey(object key)` | `bool` |
+| `CopyTo(Array array, int index)` | `void` |
 | `Get(object key)` | `object` |
+| `GetEnumerator()` | `IDictionaryEnumerator` |
 | `GetMany(object[] keys)` | `object[]` |
 | `Insert(object key, object value)` | `SubEtha.InsertOutcome` |
 | `InsertMany(object[] keys, object[] values)` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
-| `Remove(object key)` | `object` |
+| `Remove(object key)` | `bool` |
+| `Take(object key)` | `object` |
 | `Tombstones()` | `ulong` |
 
 ### Open-SubEthaLazyValue
@@ -1885,7 +2091,6 @@ Also `Open-SELazyValue`.
 | `Get()` | `object` |
 | `Publish(object value, uint? pid)` | `bool` |
 | `Ready()` | `bool` |
-| `Wait(double? timeout)` | `object` |
 
 ### Open-SubEthaLinkedList
 
@@ -1905,20 +2110,23 @@ Also `Open-SELinkedList`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Count()` | `ulong` |
-| `Get(uint index)` | `object` |
+| `Get(ulong handle)` | `object` |
 | `PopBack()` | `object` |
 | `PopFront()` | `object` |
-| `PushBack(object value)` | `uint` |
-| `PushBackMany(object[] values)` | `uint[]` |
-| `PushFront(object value)` | `uint` |
-| `Remove(uint index)` | `object` |
+| `PushBack(object value)` | `ulong` |
+| `PushBackMany(object[] values)` | `ulong[]` |
+| `PushFront(object value)` | `ulong` |
+| `Reclaim()` | `ulong` |
+| `Remove(ulong handle)` | `object` |
 
 ### Open-SubEthaRegion
 
@@ -1938,17 +2146,32 @@ Also `Open-SERegion`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
 | `SlotSize` | `ulong` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Allocate(object value)` | `uint` |
 | `Count()` | `ulong` |
+| `Flush()` | `void` |
 | `Get(uint index)` | `object` |
+| `GetInto(uint index, byte[] buffer)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(uint index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
 | `Snapshot()` | `object` |
+| `SnapshotInto(byte[] buffer)` | `ulong` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 
 ### Open-SubEthaSharedArc
 
@@ -1997,9 +2220,11 @@ Also `Open-SESlab`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
 
 | Method | Answers |
@@ -2029,9 +2254,11 @@ Also `Open-SEStack`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -2135,18 +2362,18 @@ Also `Open-SEUniversal`.
 | `ContainsMany(ulong[] values)` | `bool[]` |
 | `Count()` | `ulong` |
 | `Generation()` | `ushort` |
-| `Insert(ulong value)` | `void` |
+| `Insert(ulong value)` | `bool` |
 | `InsertMany(ulong[] values)` | `ulong` |
 | `MigrateTo(SubEtha.SetStrategy strategy)` | `void` |
-| `Migrations()` | `uint` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OpCounts()` | `SubEtha.OpCounts` |
 | `Snapshot()` | `ulong[]` |
 | `Strategy()` | `SubEtha.SetStrategy` |
+| `Version()` | `uint` |
 
 ### Open-SubEthaVec
 
-Attaches to the vector at Path, which must exist with the same capacity and layout it was created with.
+Attaches to the vector at Path, which must exist with the same capacity, writer table and layout it was created with.
 
 Also `Open-SEVec`.
 
@@ -2155,6 +2382,7 @@ Also `Open-SEVec`.
 | `Path` | `string` | yes | 0 | - |
 | `Capacity` | `ulong` | yes | 1 | - |
 | `ElementSize` | `ulong` | yes | 2 | - |
+| `Writers` | `ulong` | yes | 3 | - |
 | `Alignment` | `ulong` | - | named | - |
 | `Tag` | `ulong` | - | named | - |
 
@@ -2162,10 +2390,19 @@ Also `Open-SEVec`.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
+| `Writers` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -2173,12 +2410,35 @@ Also `Open-SEVec`.
 | `Count()` | `ulong` |
 | `Flush()` | `void` |
 | `Get(ulong index)` | `object` |
+| `GetInto(ulong index, byte[] buffer)` | `ulong?` |
 | `Pop()` | `object` |
 | `Push(object value)` | `ulong?` |
 | `PushMany(object[] values)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
 | `ReadRange(ulong start, ulong count)` | `object` |
+| `ReadRangeInto(ulong start, ulong count, byte[] buffer)` | `ulong` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(ulong index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 | `WriteRange(ulong start, object data)` | `ulong` |
+
+### Remove-SubEthaUniversal
+
+Removes every file of the set beside Path: its state file and each table, and writes how many were removed and how many were not there. A removal the operating system refuses is an error naming the first file refused. A set still open keeps its mapping until it is disposed.
+
+Also `Remove-SEUniversal`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+
+**Writes** `SubEtha.UnlinkReport`.
+
+| Property | Type |
+|---|---|
+| `Missing` | `ulong` |
+| `Removed` | `ulong` |
 
 ## State with a history
 
@@ -2209,6 +2469,47 @@ Also `New-SEEpochs`.
 | `Now()` | `ulong` |
 | `OpenTickets()` | `ulong` |
 | `PublishTicket(ulong slot)` | `void` |
+
+### New-SubEthaForkArena
+
+Obtains the forkable arena at Path, creating it when no process has; with Reset, makes it afresh over whatever was there.
+
+Also `New-SEForkArena`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `ElementSize` | `ulong` | - | named | - |
+| `ElementType` | `string[]` | - | named | - |
+| `Alignment` | `ulong` | - | named | - |
+| `Shared` | `switch` | - | named | - |
+| `ChunkBytes` | `ulong` | - | named | - |
+| `Fanout` | `ulong` | - | named | - |
+| `RootSlots` | `ulong` | - | named | - |
+| `MaxRecords` | `ulong` | - | named | - |
+| `MaxNodes` | `ulong` | - | named | - |
+| `MaxChunks` | `ulong` | - | named | - |
+| `CompactPercent` | `uint` | - | named | - |
+| `Reset` | `switch` | - | named | - |
+
+**Writes** `SubEtha.ForkArena`.
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+| `ElementType` | `string[]` |
+| `Path` | `string` |
+| `RootSlots` | `ulong` |
+| `Shared` | `bool` |
+
+| Method | Answers |
+|---|---|
+| `Attach(ulong slot)` | `SubEtha.ForkSnapshot` |
+| `AttachShared(ulong slot)` | `SubEtha.SharedForkHandle` |
+| `DropFailures()` | `ulong` |
+| `Handle()` | `SubEtha.ForkHandle` |
+| `InUse()` | `SubEtha.ForkInUse` |
+| `Sweep()` | `SubEtha.ForkSweep` |
 
 ### New-SubEthaLanedMap
 
@@ -2309,6 +2610,44 @@ Also `New-SEVersionChain`.
 | `Push(ulong version, object value)` | `void` |
 | `ReadAt(ulong version)` | `object` |
 
+### New-SubEthaVersionedIndex
+
+Obtains the versioned index at Path with its epochs at EpochsPath, creating either that does not exist.
+
+Also `New-SEVersionedIndex`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `EpochsPath` | `string` | yes | 1 | - |
+| `MaxPins` | `ulong` | - | named | - |
+| `ChunkBits` | `uint` | - | named | - |
+
+**Writes** `SubEtha.VersionedIndex`.
+
+| Property | Type |
+|---|---|
+| `EpochsPath` | `string` |
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Begin()` | `SubEtha.IndexTicket` |
+| `ChangedSince(SubEtha.IndexPin pin, ulong since, ulong? low, ulong? high, SubEtha.IndexTicket own)` | `bool` |
+| `DeadTickets()` | `ulong[]` |
+| `Delete(ulong key, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
+| `FreeDeadTicket(ulong epoch)` | `bool` |
+| `GetAt(ulong key, SubEtha.IndexPin pin, SubEtha.IndexTicket own)` | `ulong?` |
+| `LiveCount()` | `ulong` |
+| `Now()` | `ulong` |
+| `Pin()` | `SubEtha.IndexPin` |
+| `RangeAt(SubEtha.IndexPin pin, ulong? low, ulong? high, ulong? limit, SubEtha.IndexTicket own)` | `SubEtha.Scan` |
+| `Sweep()` | `ulong` |
+| `VersionCount()` | `ulong` |
+| `Void(ulong key, ulong epoch)` | `bool` |
+| `VoidEpoch(ulong epoch)` | `ulong` |
+| `Write(ulong key, ulong value, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
+
 ### New-SubEthaVersionedMap
 
 Obtains the versioned map at Path holding Capacity entries, with its epochs at EpochsPath, creating both when the files do not exist.
@@ -2407,6 +2746,46 @@ Also `Open-SEEpochs`.
 | `OpenTickets()` | `ulong` |
 | `PublishTicket(ulong slot)` | `void` |
 
+### Open-SubEthaForkArena
+
+Attaches to the forkable arena at Path, which must exist with the layout it was made with.
+
+Also `Open-SEForkArena`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `ElementSize` | `ulong` | - | named | - |
+| `ElementType` | `string[]` | - | named | - |
+| `Alignment` | `ulong` | - | named | - |
+| `Shared` | `switch` | - | named | - |
+| `ChunkBytes` | `ulong` | - | named | - |
+| `Fanout` | `ulong` | - | named | - |
+| `RootSlots` | `ulong` | - | named | - |
+| `MaxRecords` | `ulong` | - | named | - |
+| `MaxNodes` | `ulong` | - | named | - |
+| `MaxChunks` | `ulong` | - | named | - |
+| `CompactPercent` | `uint` | - | named | - |
+
+**Writes** `SubEtha.ForkArena`.
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+| `ElementType` | `string[]` |
+| `Path` | `string` |
+| `RootSlots` | `ulong` |
+| `Shared` | `bool` |
+
+| Method | Answers |
+|---|---|
+| `Attach(ulong slot)` | `SubEtha.ForkSnapshot` |
+| `AttachShared(ulong slot)` | `SubEtha.SharedForkHandle` |
+| `DropFailures()` | `ulong` |
+| `Handle()` | `SubEtha.ForkHandle` |
+| `InUse()` | `SubEtha.ForkInUse` |
+| `Sweep()` | `SubEtha.ForkSweep` |
+
 ### Open-SubEthaLanedMap
 
 Attaches to the laned map in Directory, which must exist with the lane count, lane size and pin count it was made with.
@@ -2504,6 +2883,43 @@ Also `Open-SEVersionChain`.
 | `Push(ulong version, object value)` | `void` |
 | `ReadAt(ulong version)` | `object` |
 
+### Open-SubEthaVersionedIndex
+
+Attaches to the versioned index at Path, which must exist with the pin count it was made with.
+
+Also `Open-SEVersionedIndex`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+| `EpochsPath` | `string` | yes | 1 | - |
+| `MaxPins` | `ulong` | - | named | - |
+
+**Writes** `SubEtha.VersionedIndex`.
+
+| Property | Type |
+|---|---|
+| `EpochsPath` | `string` |
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Begin()` | `SubEtha.IndexTicket` |
+| `ChangedSince(SubEtha.IndexPin pin, ulong since, ulong? low, ulong? high, SubEtha.IndexTicket own)` | `bool` |
+| `DeadTickets()` | `ulong[]` |
+| `Delete(ulong key, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
+| `FreeDeadTicket(ulong epoch)` | `bool` |
+| `GetAt(ulong key, SubEtha.IndexPin pin, SubEtha.IndexTicket own)` | `ulong?` |
+| `LiveCount()` | `ulong` |
+| `Now()` | `ulong` |
+| `Pin()` | `SubEtha.IndexPin` |
+| `RangeAt(SubEtha.IndexPin pin, ulong? low, ulong? high, ulong? limit, SubEtha.IndexTicket own)` | `SubEtha.Scan` |
+| `Sweep()` | `ulong` |
+| `VersionCount()` | `ulong` |
+| `Void(ulong key, ulong epoch)` | `bool` |
+| `VoidEpoch(ulong epoch)` | `ulong` |
+| `Write(ulong key, ulong value, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
+
 ### Open-SubEthaVersionedMap
 
 Attaches to the versioned map at Path, which must exist with the capacity and pin count it was made with.
@@ -2573,6 +2989,40 @@ Also `Open-SEVersionedSlab`.
 | `SetAt(ulong slot, object value, ulong born)` | `void` |
 | `SweepSlot(ulong slot)` | `ulong` |
 | `VoidEpoch(ulong epoch)` | `ulong` |
+
+### Remove-SubEthaForkArena
+
+Removes the forkable arena's header file at Path and its pools' files beside it, and writes how many were removed and how many were not there. A removal the operating system refuses is an error naming the first file refused. An arena still open keeps its mappings until it is disposed.
+
+Also `Remove-SEForkArena`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+
+**Writes** `SubEtha.UnlinkReport`.
+
+| Property | Type |
+|---|---|
+| `Missing` | `ulong` |
+| `Removed` | `ulong` |
+
+### Remove-SubEthaVersionedIndex
+
+Removes every file of the versioned index at Path: its main file and each chunk file beside it, and writes how many were removed and how many were not there. The epochs file stays, since other structures may stamp through it. A removal the operating system refuses is an error naming the first file refused.
+
+Also `Remove-SEVersionedIndex`.
+
+| Parameter | Type | Required | Position | Pipeline |
+|---|---|---|---|---|
+| `Path` | `string` | yes | 0 | - |
+
+**Writes** `SubEtha.UnlinkReport`.
+
+| Property | Type |
+|---|---|
+| `Missing` | `ulong` |
+| `Removed` | `ulong` |
 
 ## Coordination
 
@@ -2761,96 +3211,6 @@ Also `New-SENotifierSet`.
 | `Attached()` | `uint` |
 | `Signal()` | `ulong` |
 
-### New-SubEthaOwnerLease
-
-Obtains the lease at Path, creating it with Value when the file does not exist; attaching to one that exists leaves its owner, its term and its value alone. With Reset, strips the lease back to no owner and Value, which throws away a claim another process may still believe it has, so it is for a lease known to be wedged.
-
-Also `New-SEOwnerLease`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-| `Value` | `object` | - | named | - |
-| `Reset` | `switch` | - | named | - |
-
-**Writes** `SubEtha.OwnerLease`.
-
-| Property | Type |
-|---|---|
-| `MaxValueBytes` | `ulong` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Beat(uint? pid)` | `bool` |
-| `Flush()` | `void` |
-| `FlushAsync()` | `void` |
-| `HeldBy(uint? pid)` | `bool` |
-| `Hold(ulong? graceEpochs, uint? pid)` | `SubEtha.LeaseHold` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Owner()` | `uint?` |
-| `Read(uint? pid)` | `object` |
-| `Release(uint? pid)` | `bool` |
-| `Term()` | `uint` |
-| `TickEpoch()` | `ulong` |
-| `TryAcquire(ulong? graceEpochs, uint? pid)` | `bool` |
-| `Write(object value, uint? pid)` | `bool` |
-
-### New-SubEthaRWLock
-
-Obtains the lock at Path, creating it when the file does not exist.
-
-Also `New-SERWLock`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-
-**Writes** `SubEtha.RWLock`.
-
-| Property | Type |
-|---|---|
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Read()` | `SubEtha.Hold` |
-| `Readers()` | `uint` |
-| `ReadFor(double timeout)` | `SubEtha.Hold` |
-| `TryRead()` | `SubEtha.Hold` |
-| `TryWrite()` | `SubEtha.Hold` |
-| `Write()` | `SubEtha.Hold` |
-| `WriteFor(double timeout)` | `SubEtha.Hold` |
-
-### New-SubEthaSemaphore
-
-Obtains the semaphore at Path holding Initial permits of at most MaxPermits (Initial when absent), creating it when the file does not exist.
-
-Also `New-SESemaphore`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-| `Initial` | `uint` | yes | 1 | - |
-| `MaxPermits` | `uint` | - | named | - |
-
-**Writes** `SubEtha.Semaphore`.
-
-| Property | Type |
-|---|---|
-| `MaxPermits` | `uint` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Acquire()` | `SubEtha.PermitHold` |
-| `AcquireFor(double timeout)` | `SubEtha.PermitHold` |
-| `Available()` | `uint` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `TryAcquire()` | `SubEtha.PermitHold` |
-| `Waiters()` | `uint` |
-
 ### Open-SubEthaCondvar
 
 Attaches to the condition at Path, which must exist.
@@ -3014,96 +3374,9 @@ Also `Open-SELeaderElection`.
 | `TickEpoch()` | `ulong` |
 | `TryClaim(ulong? graceEpochs, uint? pid)` | `bool` |
 
-### Open-SubEthaOwnerLease
-
-Attaches to the lease at Path, which must exist.
-
-Also `Open-SEOwnerLease`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-
-**Writes** `SubEtha.OwnerLease`.
-
-| Property | Type |
-|---|---|
-| `MaxValueBytes` | `ulong` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Beat(uint? pid)` | `bool` |
-| `Flush()` | `void` |
-| `FlushAsync()` | `void` |
-| `HeldBy(uint? pid)` | `bool` |
-| `Hold(ulong? graceEpochs, uint? pid)` | `SubEtha.LeaseHold` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Owner()` | `uint?` |
-| `Read(uint? pid)` | `object` |
-| `Release(uint? pid)` | `bool` |
-| `Term()` | `uint` |
-| `TickEpoch()` | `ulong` |
-| `TryAcquire(ulong? graceEpochs, uint? pid)` | `bool` |
-| `Write(object value, uint? pid)` | `bool` |
-
-### Open-SubEthaRWLock
-
-Attaches to the lock at Path, which must exist.
-
-Also `Open-SERWLock`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-
-**Writes** `SubEtha.RWLock`.
-
-| Property | Type |
-|---|---|
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Read()` | `SubEtha.Hold` |
-| `Readers()` | `uint` |
-| `ReadFor(double timeout)` | `SubEtha.Hold` |
-| `TryRead()` | `SubEtha.Hold` |
-| `TryWrite()` | `SubEtha.Hold` |
-| `Write()` | `SubEtha.Hold` |
-| `WriteFor(double timeout)` | `SubEtha.Hold` |
-
-### Open-SubEthaSemaphore
-
-Attaches to the semaphore at Path, which must exist with the MaxPermits it was created with.
-
-Also `Open-SESemaphore`.
-
-| Parameter | Type | Required | Position | Pipeline |
-|---|---|---|---|---|
-| `Path` | `string` | yes | 0 | - |
-| `MaxPermits` | `uint` | yes | 1 | - |
-
-**Writes** `SubEtha.Semaphore`.
-
-| Property | Type |
-|---|---|
-| `MaxPermits` | `uint` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Acquire()` | `SubEtha.PermitHold` |
-| `AcquireFor(double timeout)` | `SubEtha.PermitHold` |
-| `Available()` | `uint` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `TryAcquire()` | `SubEtha.PermitHold` |
-| `Waiters()` | `uint` |
-
 ### Wait-SubEthaCondition
 
-Waits on the condition at Path until Until answers true, or until Timeout seconds pass, and writes whether the condition became true. Until runs from inside the wait on this thread; an error it raises ends the wait and is reported rather than read as a false answer.
+Waits on the condition at Path until Until returns true, or until Timeout seconds pass, and writes whether the condition became true. Until runs from inside the wait on this thread; an error it raises ends the wait and is reported rather than read as false.
 
 Also `Wait-SECondition`.
 

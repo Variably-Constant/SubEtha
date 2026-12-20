@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use subetha_cxc::adaptive_ring::ADAPTIVE_SPSC_PAYLOAD_BYTES;
+use subetha_cxc::adaptive_ring::{ADAPTIVE_SPSC_PAYLOAD_BYTES, PLAIN_ITEM_BYTES};
 use subetha_cxc::tcp_bridge::{TcpBridgeClient, TcpBridgeServer};
 use subetha_cxc::AdaptiveRing;
 
@@ -95,7 +95,7 @@ async fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
             sum
         });
         for i in 0..N_ITEMS {
-            let mut buf = [0u8; ADAPTIVE_SPSC_PAYLOAD_BYTES];
+            let mut buf = [0u8; PLAIN_ITEM_BYTES];
             buf[..8].copy_from_slice(&i.to_le_bytes());
             while producer_for_app.try_send(0, &buf).is_err() {
                 std::hint::spin_loop();

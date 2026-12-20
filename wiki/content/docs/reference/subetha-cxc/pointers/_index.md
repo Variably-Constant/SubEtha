@@ -16,4 +16,4 @@ Low-level pointer types that other MMF-backed primitives compose into. Use these
 
 ## See also
 
-- [`subetha-pointers` Exotic Pointers](../../subetha-pointers/exotic-pointers/) - the in-process sibling pointer family (Umbra, K-Tower, Merkle, etc.).
+- [`subetha-pointers` Exotic Pointers](../../subetha-pointers/exotic-pointers/) - the in-process sibling pointer family (Umbra, Bloom, K-Tower, etc.).

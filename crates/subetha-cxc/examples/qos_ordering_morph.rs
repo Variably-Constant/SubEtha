@@ -133,8 +133,12 @@ fn main() {
              produced.load(AtomOrd::Acquire));
     qos.set_ordering(Ordering::GlobalFifo);
 
+    // The sidecar counts a morph after the ring has taken the new shape,
+    // so the count is waited for along with the shape.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while ring.current_shape() != RingShape::Vyukov && Instant::now() < deadline {
+    while (ring.current_shape() != RingShape::Vyukov || sidecar.morphs_triggered() == morphs_before)
+        && Instant::now() < deadline
+    {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(ring.current_shape(), RingShape::Vyukov,

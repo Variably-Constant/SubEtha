@@ -179,13 +179,15 @@ impl PendingBlock {
     }
 }
 
-/// A non-zero session epoch, distinct across restarts of this sender.
+/// A non-zero session epoch, distinct across restarts of this sender and
+/// across encoders built in one process.
 ///
-/// Mixes the invariant-TSC read with the wall clock and the pid. The TSC
-/// separates encoders built in the same instant, which a wall clock at
-/// tens of milliseconds of granularity cannot; the wall clock separates
-/// encoders built at the same point after different boots, which the TSC
-/// cannot, restarting near zero.
+/// Mixes the invariant-TSC read (the monotonic clock where there is none)
+/// with the wall clock and the pid, then adds a per-process draw count, so
+/// two encoders whose clock readings match still differ. The TSC separates
+/// encoders built in the same instant; the wall clock separates encoders
+/// built at the same point after different boots, the TSC restarting near
+/// zero.
 fn derive_epoch() -> u32 {
     // Not `default_stamp_kind`: its SharedCounter arm reads as 0 through
     // `stamp_now`, being a ring ordering atom rather than a clock.
@@ -199,14 +201,25 @@ fn derive_epoch() -> u32 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let mut x = tsc ^ wall.rotate_left(32) ^ ((std::process::id() as u64) << 16);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    // Never zero, as the wire specification requires of a session epoch.
-    ((x ^ (x >> 31)) as u32) | 1
+    static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let draw = DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mix_epoch(tsc, wall, std::process::id(), draw)
 }
 
-/// Sender side: groups items into FEC-protected blocks and answers
+/// The epoch [`derive_epoch`] gives one draw's readings. The mixed readings
+/// keep 31 bits, the draw count times an odd constant is added modulo 2^31,
+/// and the low bit is set: an odd epoch is never zero, as the wire
+/// specification requires, and draws whose readings match differ for 2^31
+/// draws.
+fn mix_epoch(stamp: u64, wall: u64, pid: u32, draw: u64) -> u32 {
+    let mut x = stamp ^ wall.rotate_left(32) ^ ((pid as u64) << 16);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let mixed = ((x ^ (x >> 31)) as u32) >> 1;
+    (mixed.wrapping_add((draw as u32).wrapping_mul(0x9e37_79b9)) << 1) | 1
+}
+
+/// Sender side: groups items into FEC-protected blocks and serves
 /// ARQ retransmit requests.
 pub struct Encoder {
     k: usize,
@@ -237,7 +250,7 @@ pub struct Encoder {
     retx_sent: u64,
     retx_lo: Option<u32>,
     retx_hi: Option<u32>,
-    /// The most recent NAK this encoder answered and the block id it
+    /// The most recent NAK this encoder served and the block id it
     /// stamped on the answer. Lifetime ranges cannot say what is on the
     /// wire at this moment, which is the only thing that describes a live stall.
     last_nak_block: Option<u32>,
@@ -987,6 +1000,12 @@ impl Decoder {
     /// Feed a sender heartbeat's `(send_ts, recv_ts)` pair (microseconds)
     /// to the timing estimator, so the next feedback reports the OWD
     /// trend and jitter-derived burstiness.
+    ///
+    /// # Panics
+    ///
+    /// When `recv_ts` is earlier than the previous heartbeat's, as
+    /// [`TemporalSensor::observe`] does: `recv_ts` comes from a clock that
+    /// never steps back.
     pub fn on_heartbeat(&mut self, send_ts: u64, recv_ts: u64) {
         self.temporal.observe(send_ts, recv_ts);
         // The relative one-way trip time (clock offset cancels in the Spike
@@ -1067,7 +1086,7 @@ impl Decoder {
     /// record keyed to the previous session's block-id space, and restart
     /// the delivery frontier where the new sender's ids begin.
     ///
-    /// Called only once the challenge for `epoch` has been answered.
+    /// Called only once the challenge for `epoch` has been replied to.
     pub fn adopt_epoch(&mut self, epoch: u32) {
         self.session_epoch = Some(epoch);
         self.unknown_epoch = None;
@@ -1661,6 +1680,28 @@ impl Decoder {
 mod tests {
     use super::*;
 
+    /// Epochs drawn back to back in one process differ and are odd, so
+    /// encoders built at once each get their own receiver window, however
+    /// coarse this host's clocks are.
+    #[test]
+    fn epochs_drawn_in_a_tight_loop_are_distinct_and_odd() {
+        let epochs: std::collections::BTreeSet<u32> = (0..1000).map(|_| derive_epoch()).collect();
+        assert_eq!(epochs.len(), 1000, "only {} distinct epochs in 1000 draws", epochs.len());
+        assert!(epochs.iter().all(|e| e & 1 == 1), "every epoch is odd, so never zero");
+    }
+
+    /// Draws whose clock readings all match, as on a virtual machine whose
+    /// clocks return one reading to back-to-back calls, still give distinct
+    /// odd epochs: the draw count alone separates them.
+    #[test]
+    fn draws_with_matching_clock_readings_give_distinct_epochs() {
+        let epochs: std::collections::BTreeSet<u32> = (0..100_000u64)
+            .map(|draw| mix_epoch(0x1234_5678_9abc, 1_700_000_000_000_000_000, 4242, draw))
+            .collect();
+        assert_eq!(epochs.len(), 100_000, "only {} distinct epochs in 100000 draws", epochs.len());
+        assert!(epochs.iter().all(|e| e & 1 == 1), "every epoch is odd, so never zero");
+    }
+
     /// The RS data type has a row in the specification's packet-type table.
     #[test]
     fn the_rs_data_packet_type_is_in_the_wire_specification() {
@@ -1922,11 +1963,18 @@ mod tests {
         // "rising" (2). It climbs but dips to a flat baseline periodically -
         // a clean linear rise would be indistinguishable from clock skew and
         // is removed by the skew correction, so the queue must touch baseline.
+        // Once the queue outgrows the spacing an unqueued heartbeat overtakes
+        // the queued one before it, so they are fed in arrival order.
         let mut dec = Decoder::new();
-        for i in 0..40u64 {
-            let send = i * 1000;
-            let queue = if i % 4 == 0 { 0 } else { i * 60 };
-            let recv = send + 5000 + queue;
+        let mut arrivals: Vec<(u64, u64)> = (0..40u64)
+            .map(|i| {
+                let send = i * 1000;
+                let queue = if i % 4 == 0 { 0 } else { i * 60 };
+                (send, send + 5000 + queue)
+            })
+            .collect();
+        arrivals.sort_by_key(|&(_, recv)| recv);
+        for (send, recv) in arrivals {
             dec.on_heartbeat(send, recv);
         }
         assert!(dec.owd_trend() > 0.0);

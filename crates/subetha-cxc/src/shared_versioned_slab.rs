@@ -26,10 +26,11 @@
 //!
 //! # One writer per slot
 //!
-//! A push is a read-modify-write of the slot under the slab's SeqLock,
-//! so two writers on one slot lose an update to each other exactly as
-//! they would on [`SharedSlab`]. Readers on any number of slots run
-//! beside the writer and never see a half-written chain.
+//! A push reads the slot's chain, adds its version, and writes the chain
+//! back whole through [`SharedSlab`], so two writers pushing to one slot
+//! can lose a version to each other: the second chain written replaces
+//! the first. Readers on any number of slots run beside the writer and
+//! never see a half-written chain.
 
 use std::path::Path;
 
@@ -120,7 +121,7 @@ impl<T: Copy + 'static, const D: usize> VersionChain<T, D> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum VersionedSlabError {
     /// The slot's chain is full and every version in it is still
     /// reachable by a live pin, so none can be dropped to make room.
@@ -154,7 +155,15 @@ impl std::fmt::Display for VersionedSlabError {
     }
 }
 
-impl std::error::Error for VersionedSlabError {}
+impl std::error::Error for VersionedSlabError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            VersionedSlabError::Pinned => None,
+            VersionedSlabError::Slab(e) => Some(e),
+            VersionedSlabError::Epochs(e) => Some(e),
+        }
+    }
+}
 
 pub struct SharedVersionedSlab<T: Copy + 'static, const D: usize> {
     slab: SharedSlab<VersionChain<T, D>>,
@@ -379,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_168_byte_record_at_depth_4_takes_a_768_byte_slot() {
+    fn a_168_byte_record_at_depth_4_takes_a_1536_byte_slot() {
         #[derive(Clone, Copy)]
         #[repr(C)]
         struct Record {
@@ -387,7 +396,8 @@ mod tests {
             _payload: [u8; 160],
         }
         assert_eq!(std::mem::size_of::<Record>(), 168);
-        assert_eq!(crate::shared_slab::slab_slot_size::<VersionChain<Record, 4>>(), 768);
+        assert_eq!(std::mem::size_of::<VersionChain<Record, 4>>(), 744);
+        assert_eq!(crate::shared_slab::slab_slot_size::<VersionChain<Record, 4>>(), 1536);
     }
 
     #[test]
@@ -435,9 +445,8 @@ mod tests {
         f.slab.set(1, 4).unwrap();
         assert_eq!(f.slab.get_at(1, &pin).unwrap(), Some(3));
         assert_eq!(f.slab.chain(1).unwrap().len(), 2);
-        assert_eq!(
-            f.slab.set(1, 5).unwrap_err(),
-            VersionedSlabError::Pinned,
+        assert!(
+            matches!(f.slab.set(1, 5).unwrap_err(), VersionedSlabError::Pinned),
             "nothing can be dropped while the pin can reach every version"
         );
         assert_eq!(f.slab.get(1).unwrap(), Some(4), "the refused push changed nothing");

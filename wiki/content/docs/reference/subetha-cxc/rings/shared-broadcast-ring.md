@@ -304,7 +304,7 @@ capacity-behind, from `try_push`), `Empty` (consumer is caught up, from
 `register_consumer`), `InvalidConsumer` (a `try_recv` index out of range or
 on an unregistered slot), `PayloadTooLarge` (a `try_push` payload over 52
 bytes), `LayoutMismatch` (an `open`/`open_from_shm` whose magic or capacity
-disagrees, or whose file is too small), and `IoError(std::io::ErrorKind)`.
+disagrees, or whose file is too small), and `IoError(std::io::Error)`.
 
 Three observability accessors complement `lag(consumer_idx)`:
 `producer_position()` (total messages pushed since creation),

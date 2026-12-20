@@ -1,10 +1,13 @@
 # Build the Python wheels, on demand and on a tag.
 #
-# Two kinds of wheel come out of this, for the reason the crate's
-# `abi3` feature exists. One wheel serves every interpreter from 3.11
-# upward, because it targets the stable ABI. A free-threaded
-# interpreter has no stable ABI to target until 3.15, so each of those
-# takes a wheel of its own, built without that feature.
+# Three kinds of wheel come out of this, for the reason the crate's
+# `abi3` and `abi3t` features exist. One wheel serves every interpreter
+# with the lock from 3.11 upward, because it targets the stable ABI. One
+# serves every interpreter from 3.15 upward, free-threaded or not,
+# because it targets abi3t, the stable ABI a free-threaded interpreter
+# has from 3.15 on. A free-threaded interpreter before 3.15 has no
+# stable ABI, so each of those takes a wheel of its own, built with
+# neither feature.
 #
 # Nothing here publishes. The wheels are left as artifacts for a person
 # to look at and upload.
@@ -150,6 +153,71 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.python }}-${{ matrix.os }}
+          path: crates/subetha-py/dist
+
+  free-threaded-stable-abi:
+    name: free-threaded stable ABI on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Baseline per target, for the reason spelled out on the
+        # stable-ABI job above.
+        include:
+          - os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64"
+          - os: windows-latest
+            rustflags: "-C target-cpu=x86-64"
+          - os: macos-latest
+            rustflags: "-C target-cpu=apple-a14"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # The floor abi3t is taken against. A wheel built here runs on
+          # every later interpreter, with the lock or without it.
+          python-version: "3.15t"
+
+      - name: Build against the free-threaded stable ABI
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/subetha-py
+          command: build
+          args: --release --out dist --no-default-features --features abi3t
+
+      - name: Check the lock stays off and the threading tests pass
+        shell: bash
+        working-directory: crates/subetha-py
+        run: |
+          python -m pip install --upgrade pip pytest
+          python -m pip install --no-index --find-links dist subetha-ipc
+          python -c "import sys, subetha; \
+            assert subetha.free_threaded, 'the interpreter has no lock and the module must say so'; \
+            assert not sys._is_gil_enabled(), 'importing switched the lock back on'"
+          python -m pytest tests -q
+
+      # The wheel is tagged for every 3.15 and later, the builds with the
+      # lock among them, so the same wheel is tested on one.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Check the same wheel on a 3.15 with the lock
+        shell: bash
+        working-directory: crates/subetha-py
+        run: |
+          python -m pip install --upgrade pip pytest
+          python -m pip install --no-index --find-links dist subetha-ipc
+          python -c "import subetha; \
+            assert not subetha.free_threaded, 'the interpreter has the lock and the module must say so'"
+          python -m pytest tests -q
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-abi3t-${{ matrix.os }}
           path: crates/subetha-py/dist
 
   source:

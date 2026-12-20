@@ -11,8 +11,9 @@
 > control plane without the rest of the workspace.
 
 The control plane for the [SubEtha](https://github.com/Variably-Constant/SubEtha)
-adaptive primitives library. One background thread per detected
-NUMA node drains every registered instance's observation ring,
+adaptive primitives library. One background thread per NUMA node
+(nodes are detected on Windows; elsewhere there is one thread)
+drains every registered instance's observation ring,
 folds the observations into per-instance `InstanceStats`, and
 asks each instance's `Policy` whether to migrate the strategy.
 
@@ -34,8 +35,8 @@ asks each instance's `Policy` whether to migrate the strategy.
   `make_policy()`, optional `apply_migration(new_tag)`.
 
 - **`Policy` trait**. The decision function the sidecar calls
-  per scan iteration: `decide(&InstanceStats, current_tag) ->
-  Option<u32>`. Ships with `FixedPolicy(u32)` and
+  after each scan that drained new observations:
+  `decide(&InstanceStats, current_tag) -> Option<u32>`. Ships with `FixedPolicy(u32)` and
   `NoMigrationPolicy` built in.
 
 - **`InstanceStats`**. The drain-and-fold accumulator the

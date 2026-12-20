@@ -15,7 +15,7 @@ use subetha_cxc::shared_fence_clock::{Hlc, SharedFenceClock};
 use subetha_cxc::shared_holder_table::SharedHolderTable;
 use subetha_cxc::shared_leader_election::SharedLeaderElection;
 
-use crate::common::{arg_err, assert_send, full_path, op_err, open_err, seconds, size, ClockReading};
+use crate::common::{arg_err, assert_send, full_path, op_err, open_err, positive_seconds, seconds, size, ClockReading};
 use crate::sidecar::{observe, Registration};
 
 assert_send!(NotifierSet, Notifier, LeaderElection, HolderTable, Heartbeat, EpochBarrier, Condvar, FenceClock, Epochs);
@@ -152,7 +152,7 @@ impl LeaderElection {
     }
 
     /// Says the leader is still alive. False means this process is not
-    /// the leader any more, which is the answer a former leader needs.
+    /// the leader any more, which is how a former leader learns it.
     pub fn beat(&self, pid: Option<u32>) -> PsResult<bool> {
         Ok(self.inner.beat_as_leader(crate::common::pid(pid)))
     }
@@ -246,13 +246,33 @@ pub struct HolderTable {
 
 impl HolderTable {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
-        if capacity == 0 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let slots = size(capacity, "the capacity")?;
         let inner = if open { SharedHolderTable::open(&path, slots) } else { SharedHolderTable::create(&path, slots) }
             .map_err(|e| open_err("the holder table", &path, e))?;
         Ok(Self { path, capacity, inner })
+    }
+}
+
+/// `slot` as an index when it is below `capacity`, else an argument error
+/// naming both, as the C ABI refuses the same slot with a code of its own.
+fn slot_below(slot: u64, capacity: usize, what: &str) -> PsResult<usize> {
+    let index = size(slot, "the slot")?;
+    if index < capacity {
+        Ok(index)
+    } else {
+        Err(arg_err(format!("slot {slot} is past the {capacity} the {what} holds")))
+    }
+}
+
+/// `payload` itself unless it is one of the two states a holder table
+/// keeps for its own slots, which an argument error refuses.
+fn holder_payload(payload: u64) -> PsResult<u64> {
+    match payload {
+        subetha_cxc::holder_table::HOLDER_FREE => Err(arg_err("a payload of 0 would make the slot read as unheld")),
+        subetha_cxc::holder_table::HOLDER_RESERVED => {
+            Err(arg_err("a payload of UInt64.MaxValue would make the slot read as still being decided"))
+        }
+        payload => Ok(payload),
     }
 }
 
@@ -265,9 +285,10 @@ impl HolderTable {
     }
 
     /// Takes a slot and puts `payload` in it, or `$null` when every
-    /// slot is taken.
+    /// slot is taken. A payload of 0 or UInt64.MaxValue, the two states
+    /// the table keeps for its own slots, is an argument error.
     pub fn claim(&self, payload: u64) -> PsResult<Option<u64>> {
-        Ok(self.inner.claim(payload).map(|s| s as u64))
+        Ok(self.inner.claim(holder_payload(payload)?).map(|s| s as u64))
     }
 
     /// Takes a slot without publishing anything into it yet.
@@ -275,20 +296,24 @@ impl HolderTable {
         Ok(self.inner.reserve().map(|s| s as u64))
     }
 
-    /// Puts `payload` in a slot this caller already holds.
+    /// Puts `payload` in a slot this caller already holds. A slot past the
+    /// capacity, or a payload of 0 or UInt64.MaxValue, is an argument
+    /// error.
     pub fn publish(&self, slot: u64, payload: u64) -> PsResult<()> {
-        self.inner.publish(size(slot, "the slot")?, payload);
+        let slot = slot_below(slot, self.inner.capacity(), "table")?;
+        self.inner.publish(slot, holder_payload(payload)?);
         Ok(())
     }
 
-    /// What a slot holds, or `$null` when nobody holds it.
+    /// What a slot holds, or `$null` when nobody holds it. A slot past the
+    /// capacity is an argument error.
     pub fn payload(&self, slot: u64) -> PsResult<Option<u64>> {
-        Ok(self.inner.payload(size(slot, "the slot")?))
+        Ok(self.inner.payload(slot_below(slot, self.inner.capacity(), "table")?))
     }
 
-    /// Gives a slot back.
+    /// Gives a slot back. A slot past the capacity is an argument error.
     pub fn release(&self, slot: u64) -> PsResult<()> {
-        self.inner.release(size(slot, "the slot")?);
+        self.inner.release(slot_below(slot, self.inner.capacity(), "table")?);
         Ok(())
     }
 }
@@ -306,7 +331,7 @@ pub struct NewSubEthaHolderTable {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the table holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -330,7 +355,7 @@ pub struct OpenSubEthaHolderTable {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the table holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -370,9 +395,6 @@ pub struct Heartbeat {
 
 impl Heartbeat {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
-        if capacity == 0 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let slots = size(capacity, "the capacity")?;
         let inner = if open { HeartbeatTable::open(&path, slots) } else { HeartbeatTable::create(&path, slots) }
             .map_err(|e| open_err("the heartbeat table", &path, e))?;
@@ -391,21 +413,22 @@ impl Heartbeat {
 
     /// Takes a slot for `pid`, this process when absent. A full table
     /// is an error rather than `$null`: it is a configuration that
-    /// cannot serve this process, not an answer to a question.
+    /// cannot serve this process, not an outcome to test for.
     pub fn register(&self, pid: Option<u32>) -> PsResult<u64> {
         self.inner.register(crate::common::pid(pid)).map(|s| s as u64).map_err(|e| op_err("registering", e))
     }
 
-    /// Gives a slot back.
+    /// Gives a slot back. A slot past the capacity is an argument error.
     pub fn unregister(&self, slot: u64) -> PsResult<()> {
-        self.inner.unregister(size(slot, "the slot")?);
+        self.inner.unregister(slot_below(slot, self.inner.capacity(), "table")?);
         Ok(())
     }
 
     /// Says this slot is still alive. A slot that stops beating for
-    /// longer than the grace period counts as dead.
+    /// longer than the grace period counts as dead. A slot past the
+    /// capacity is an argument error.
     pub fn beat(&self, slot: u64) -> PsResult<()> {
-        self.inner.beat(size(slot, "the slot")?);
+        self.inner.beat(slot_below(slot, self.inner.capacity(), "table")?);
         Ok(())
     }
 
@@ -420,9 +443,9 @@ impl Heartbeat {
     }
 
     /// What a slot currently says about itself, or `$null` when nothing
-    /// holds it.
+    /// holds it. A slot past the capacity is an argument error.
     pub fn snapshot(&self, slot: u64) -> PsResult<Option<HeartbeatSlot>> {
-        Ok(self.inner.snapshot(size(slot, "the slot")?).map(|s| HeartbeatSlot {
+        Ok(self.inner.snapshot(slot_below(slot, self.inner.capacity(), "table")?).map(|s| HeartbeatSlot {
             pid: s.pid,
             last_seen_epoch: s.last_seen_epoch,
             in_flight: s.in_flight_bitmap,
@@ -453,7 +476,7 @@ pub struct NewSubEthaHeartbeat {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the table holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -477,7 +500,7 @@ pub struct OpenSubEthaHeartbeat {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the table holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -580,7 +603,7 @@ pub struct NewSubEthaEpochBarrier {
     #[param(mandatory, position = 1)]
     pub heartbeat_path: String,
     /// How many slots the heartbeat table holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// Epochs a participant may stay quiet before it stops counting;
     /// three when absent.
@@ -612,7 +635,7 @@ pub struct OpenSubEthaEpochBarrier {
     #[param(mandatory, position = 1)]
     pub heartbeat_path: String,
     /// How many slots the heartbeat table holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// Epochs a participant may stay quiet before it stops counting;
     /// three when absent.
@@ -716,10 +739,10 @@ impl Cmdlet for OpenSubEthaCondvar {
     }
 }
 
-/// Waits on the condition at Path until Until answers true, or until
+/// Waits on the condition at Path until Until returns true, or until
 /// Timeout seconds pass, and writes whether the condition became true.
 /// Until runs from inside the wait on this thread; an error it raises
-/// ends the wait and is reported rather than read as a false answer.
+/// ends the wait and is reported rather than read as false.
 ///
 /// # Examples
 ///
@@ -730,11 +753,12 @@ pub struct WaitSubEthaCondition {
     /// The file the condition lives in.
     #[param(mandatory, position = 0)]
     pub path: String,
-    /// The condition, a script block whose last output is the answer.
+    /// The condition, a script block whose last output says whether it
+    /// holds.
     #[param(mandatory, position = 1)]
     pub until: PsScriptBlock,
     /// How many seconds to wait at most; for ever when absent.
-    #[param]
+    #[param(validate_with = positive_seconds)]
     pub timeout: Option<f64>,
 }
 
@@ -742,18 +766,9 @@ impl Cmdlet for WaitSubEthaCondition {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
         let condition = SharedCondvar::open(&path).map_err(|e| open_err("the condition", &path, e))?;
-        let timeout = match self.timeout {
-            Some(t) => {
-                let d = seconds(t)?;
-                if d.is_zero() {
-                    return Err(arg_err("the timeout must be positive"));
-                }
-                Some(d)
-            }
-            None => None,
-        };
+        let timeout = self.timeout.map(seconds).transpose()?;
         // A check that fails must not leave the waiter parked, so its
-        // failure is kept and the check answers true to end the wait;
+        // failure is kept and the check returns true to end the wait;
         // the error is reported below rather than as a satisfied
         // condition.
         let mut failure: Option<PsError> = None;
@@ -806,9 +821,6 @@ pub struct FenceClock {
 
 impl FenceClock {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
-        if capacity == 0 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let slots = size(capacity, "the capacity")?;
         let inner = if open { SharedFenceClock::open(&path, slots) } else { SharedFenceClock::create(&path, slots) }
             .map_err(|e| open_err("the clock", &path, e))?;
@@ -840,26 +852,42 @@ impl FenceClock {
         self.inner.register(crate::common::pid(pid)).map(|s| s as u64).map_err(|e| op_err("registering", e))
     }
 
-    /// Gives a participant slot back.
+    /// Gives a participant slot back. A slot past the capacity is an
+    /// argument error.
     pub fn unregister(&self, slot: u64) -> PsResult<()> {
-        self.inner.unregister(size(slot, "the slot")?);
+        self.inner.unregister(slot_below(slot, self.inner.capacity(), "clock")?);
         Ok(())
     }
 
     /// Moves this participant's clock on and returns the new reading.
+    /// Refused, with the clock left as it was, when its logical count is
+    /// already the largest a UInt64 holds and the shared clock has not
+    /// moved past its physical part. A slot past the capacity is an
+    /// argument error.
     pub fn tick(&self, slot: u64) -> PsResult<ClockReading> {
-        Ok(Self::reading(self.inner.tick(size(slot, "the slot")?)))
+        let hlc = self.inner.checked_tick(slot_below(slot, self.inner.capacity(), "clock")?).ok_or_else(|| {
+            arg_err(format!("slot {slot}'s logical count is the largest a UInt64 holds, so no reading orders after it"))
+        })?;
+        Ok(Self::reading(hlc))
     }
 
     /// Folds a reading received from elsewhere into this participant's
     /// clock, which is what makes the ordering hold across processes.
+    /// Refused, with the clock left as it was, when the logical count the
+    /// merge steps is already the largest a UInt64 holds, which a received
+    /// reading can carry. A slot past the capacity is an argument error.
     pub fn merge(&self, slot: u64, physical_us: u64, logical: u64) -> PsResult<ClockReading> {
-        Ok(Self::reading(self.inner.merge(size(slot, "the slot")?, Hlc { physical_us, logical })))
+        let index = slot_below(slot, self.inner.capacity(), "clock")?;
+        let hlc = self.inner.checked_merge(index, Hlc { physical_us, logical }).ok_or_else(|| {
+            arg_err("the logical count the merge steps is the largest a UInt64 holds, so no reading orders after it")
+        })?;
+        Ok(Self::reading(hlc))
     }
 
-    /// This participant's current reading, without moving it.
+    /// This participant's current reading, without moving it. A slot past
+    /// the capacity is an argument error.
     pub fn get_local(&self, slot: u64) -> PsResult<ClockReading> {
-        Ok(Self::reading(self.inner.get_local(size(slot, "the slot")?)))
+        Ok(Self::reading(self.inner.get_local(slot_below(slot, self.inner.capacity(), "clock")?)))
     }
 
     /// The latest reading across every live participant: every event
@@ -882,7 +910,7 @@ pub struct NewSubEthaFenceClock {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many participants the clock holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -906,7 +934,7 @@ pub struct OpenSubEthaFenceClock {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many participants the clock holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -943,9 +971,6 @@ pub struct Epochs {
 
 impl Epochs {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
-        if capacity == 0 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let slots = size(capacity, "the capacity")?;
         let inner = if open { SharedEpochs::open(&path, slots) } else { SharedEpochs::create(&path, slots) }.map_err(|e| open_err("the epochs", &path, e))?;
         Ok(Self { path, capacity, inner })
@@ -985,9 +1010,10 @@ impl Epochs {
         Ok(EpochTicket { slot: slot as u64, epoch })
     }
 
-    /// Gives a ticket back by its slot.
+    /// Gives a ticket back by its slot. A slot past the capacity is an
+    /// argument error.
     pub fn publish_ticket(&self, slot: u64) -> PsResult<()> {
-        self.inner.publish_ticket(size(slot, "the slot")?);
+        self.inner.publish_ticket(slot_below(slot, self.inner.capacity(), "table")?);
         Ok(())
     }
 
@@ -1016,7 +1042,7 @@ pub struct NewSubEthaEpochs {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many tickets may be open at once.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -1040,7 +1066,7 @@ pub struct OpenSubEthaEpochs {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many tickets may be open at once.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 

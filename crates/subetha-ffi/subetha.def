@@ -2,6 +2,22 @@ LIBRARY subetha_ffi
 EXPORTS
     subetha_abi_version
     subetha_abi_version_string
+    subetha_adaptive_create
+    subetha_adaptive_queue_change_shape_to
+    subetha_adaptive_queue_create
+    subetha_adaptive_queue_maybe_change_shape
+    subetha_adaptive_queue_read_stats
+    subetha_adaptive_queue_recv_wait
+    subetha_adaptive_queue_send_wait
+    subetha_adaptive_queue_set_ordering
+    subetha_adaptive_queue_try_recv
+    subetha_adaptive_queue_try_recv_many
+    subetha_adaptive_queue_try_send
+    subetha_adaptive_queue_try_send_many
+    subetha_adaptive_queue_unlink
+    subetha_adaptive_record
+    subetha_adaptive_set_tag
+    subetha_adaptive_tag
     subetha_arena_clear
     subetha_arena_create
     subetha_arena_flush
@@ -194,15 +210,29 @@ EXPORTS
     subetha_capacity_try_push
     subetha_capacity_unlink
     subetha_capacity_wake_all
+    subetha_causal_clock_compare
+    subetha_causal_clock_merge
+    subetha_causal_clock_tick
+    subetha_cell_compare_and_set
     subetha_cell_create
     subetha_cell_flush
     subetha_cell_get
+    subetha_cell_load
     subetha_cell_open
     subetha_cell_read_stats
     subetha_cell_reset
     subetha_cell_set
     subetha_cell_unlink
     subetha_cell_version
+    subetha_channel_create
+    subetha_channel_open
+    subetha_channel_recv_wait
+    subetha_channel_send_wait
+    subetha_channel_try_recv
+    subetha_channel_try_recv_many
+    subetha_channel_try_send
+    subetha_channel_try_send_many
+    subetha_channel_unlink
     subetha_cms_create
     subetha_cms_estimate
     subetha_cms_flush
@@ -288,6 +318,38 @@ EXPORTS
     subetha_fence_clock_tick
     subetha_fence_clock_unlink
     subetha_fence_clock_unregister
+    subetha_fine_bloom_contains
+    subetha_fine_bloom_contains_many
+    subetha_fine_bloom_insert
+    subetha_fine_bloom_insert_many
+    subetha_fork_arena_attach
+    subetha_fork_arena_attach_shared
+    subetha_fork_arena_config_default
+    subetha_fork_arena_create
+    subetha_fork_arena_handle
+    subetha_fork_arena_open
+    subetha_fork_arena_read_stats
+    subetha_fork_arena_reset
+    subetha_fork_arena_sweep
+    subetha_fork_arena_unlink
+    subetha_fork_handle_compact
+    subetha_fork_handle_fork
+    subetha_fork_handle_freeze
+    subetha_fork_handle_get
+    subetha_fork_handle_len
+    subetha_fork_handle_merge
+    subetha_fork_handle_pop
+    subetha_fork_handle_push
+    subetha_fork_handle_push_many
+    subetha_fork_handle_read_range
+    subetha_fork_handle_set
+    subetha_fork_handle_share
+    subetha_fork_handle_truncate
+    subetha_fork_snapshot_get
+    subetha_fork_snapshot_len
+    subetha_fork_snapshot_publish
+    subetha_fork_snapshot_read_range
+    subetha_fork_snapshot_thaw
     subetha_frame_region_alloc
     subetha_frame_region_create
     subetha_frame_region_free
@@ -312,6 +374,19 @@ EXPORTS
     subetha_handle_destroy
     subetha_handle_is_poisoned
     subetha_handle_kind
+    subetha_handle_table_contains
+    subetha_handle_table_create
+    subetha_handle_table_flush
+    subetha_handle_table_flush_async
+    subetha_handle_table_get
+    subetha_handle_table_get_many
+    subetha_handle_table_insert
+    subetha_handle_table_insert_many
+    subetha_handle_table_open
+    subetha_handle_table_read_stats
+    subetha_handle_table_remove
+    subetha_handle_table_reset
+    subetha_handle_table_unlink
     subetha_hashmap_clear
     subetha_hashmap_compact
     subetha_hashmap_compare_exchange
@@ -353,6 +428,10 @@ EXPORTS
     subetha_histogram_read_stats
     subetha_histogram_record
     subetha_histogram_reset
+    subetha_hlc_advance
+    subetha_hlc_compare
+    subetha_hlc_merge
+    subetha_hlc_now
     subetha_hll_create
     subetha_hll_estimate
     subetha_hll_flush
@@ -374,6 +453,13 @@ EXPORTS
     subetha_holders_try_claim_slot
     subetha_holders_unlink
     subetha_init
+    subetha_kv_map_create
+    subetha_kv_map_get
+    subetha_kv_map_get_many
+    subetha_kv_map_insert
+    subetha_kv_map_insert_many
+    subetha_kv_map_read_stats
+    subetha_kv_map_unlink
     subetha_lamport_consumer_read_stats
     subetha_lamport_create_anon_pair
     subetha_lamport_create_pair
@@ -407,10 +493,8 @@ EXPORTS
     subetha_lazy_open
     subetha_lazy_publish
     subetha_lazy_read_stats
-    subetha_lazy_reclaim
     subetha_lazy_try_get
     subetha_lazy_unlink
-    subetha_lazy_wait
     subetha_leader_beat
     subetha_leader_create
     subetha_leader_flush
@@ -421,6 +505,36 @@ EXPORTS
     subetha_leader_tick_epoch
     subetha_leader_try_claim
     subetha_leader_unlink
+    subetha_link_capacity_create
+    subetha_link_capacity_observe_pair
+    subetha_link_capacity_observe_train
+    subetha_link_capacity_read
+    subetha_link_capacity_reset
+    subetha_link_forecast_create
+    subetha_link_forecast_observe
+    subetha_link_forecast_read
+    subetha_link_loss_bursts_create
+    subetha_link_loss_bursts_observe
+    subetha_link_loss_bursts_observe_many
+    subetha_link_loss_bursts_read
+    subetha_link_loss_kind_classify
+    subetha_link_loss_kind_create
+    subetha_link_loss_kind_observe_delay
+    subetha_link_loss_kind_observe_spacing
+    subetha_link_loss_kind_read
+    subetha_link_path_changes_create
+    subetha_link_path_changes_observe
+    subetha_link_path_changes_read
+    subetha_link_periodicity_create
+    subetha_link_periodicity_observe
+    subetha_link_periodicity_read
+    subetha_link_round_trip_shape_create
+    subetha_link_round_trip_shape_observe
+    subetha_link_round_trip_shape_observe_many
+    subetha_link_round_trip_shape_read
+    subetha_link_timing_create
+    subetha_link_timing_observe
+    subetha_link_timing_read
     subetha_list_create
     subetha_list_first
     subetha_list_flush
@@ -434,6 +548,7 @@ EXPORTS
     subetha_list_push_back
     subetha_list_push_front
     subetha_list_read_stats
+    subetha_list_reclaim
     subetha_list_remove
     subetha_list_reset
     subetha_list_set
@@ -452,6 +567,8 @@ EXPORTS
     subetha_locale_ring_try_pop
     subetha_locale_ring_try_push
     subetha_locale_ring_unlink
+    subetha_locale_ring_unregister_consumer
+    subetha_locale_ring_unregister_producer
     subetha_locale_ring_wake_all
     subetha_lru_contains
     subetha_lru_create
@@ -506,22 +623,14 @@ EXPORTS
     subetha_notifier_is_signaled
     subetha_notifier_native
     subetha_notifier_wait
+    subetha_observation_policy_errors
+    subetha_observation_stats
+    subetha_observe
+    subetha_observe_with_policy
     subetha_ordered_flush
     subetha_ordered_next_wait
     subetha_ordered_read_stats
     subetha_ordered_try_next
-    subetha_owner_lease_beat
-    subetha_owner_lease_create
-    subetha_owner_lease_flush
-    subetha_owner_lease_open
-    subetha_owner_lease_read
-    subetha_owner_lease_read_stats
-    subetha_owner_lease_release
-    subetha_owner_lease_reset
-    subetha_owner_lease_tick_epoch
-    subetha_owner_lease_try_acquire
-    subetha_owner_lease_unlink
-    subetha_owner_lease_write
     subetha_panic_count
     subetha_pin_epoch
     subetha_pin_release
@@ -576,6 +685,14 @@ EXPORTS
     subetha_region_reset
     subetha_region_set
     subetha_region_unlink
+    subetha_reorder_window_create
+    subetha_reorder_window_flush
+    subetha_reorder_window_flush_many
+    subetha_reorder_window_push
+    subetha_reorder_window_push_many
+    subetha_reorder_window_read_stats
+    subetha_reorder_window_take
+    subetha_reorder_window_widen_to
     subetha_reservoir_create
     subetha_reservoir_flush
     subetha_reservoir_flush_async
@@ -595,6 +712,8 @@ EXPORTS
     subetha_ring_pop_wait_stamped
     subetha_ring_push_wait
     subetha_ring_read_stats
+    subetha_ring_recv_any
+    subetha_ring_recv_any_wait
     subetha_ring_recv_frame
     subetha_ring_recv_frame_wait
     subetha_ring_refresh_watermark
@@ -613,27 +732,6 @@ EXPORTS
     subetha_ring_unregister_consumer
     subetha_ring_unregister_producer
     subetha_ring_wake_all
-    subetha_rwlock_create
-    subetha_rwlock_flush
-    subetha_rwlock_hold_kind
-    subetha_rwlock_open
-    subetha_rwlock_read
-    subetha_rwlock_read_stats
-    subetha_rwlock_reset
-    subetha_rwlock_try_read
-    subetha_rwlock_try_write
-    subetha_rwlock_unlink
-    subetha_rwlock_unlock
-    subetha_rwlock_write
-    subetha_semaphore_acquire
-    subetha_semaphore_create
-    subetha_semaphore_held
-    subetha_semaphore_holds
-    subetha_semaphore_open
-    subetha_semaphore_read_stats
-    subetha_semaphore_release
-    subetha_semaphore_try_acquire
-    subetha_semaphore_unlink
     subetha_sens_finish
     subetha_sens_flush
     subetha_sens_local_port
@@ -659,7 +757,20 @@ EXPORTS
     subetha_shared_arc_strong_count
     subetha_shared_arc_unlink
     subetha_shared_arc_write
+    subetha_shared_fork_handle_compact
+    subetha_shared_fork_handle_fork
+    subetha_shared_fork_handle_get
+    subetha_shared_fork_handle_len
+    subetha_shared_fork_handle_publish
+    subetha_shared_fork_handle_push
+    subetha_shared_fork_handle_set
+    subetha_shared_fork_handle_share_again
     subetha_shutdown
+    subetha_sidecar_instance_count
+    subetha_sidecar_max_instances
+    subetha_sidecar_node_count
+    subetha_sidecar_scan_now
+    subetha_sidecar_set_max_instances
     subetha_slab_create
     subetha_slab_flush
     subetha_slab_get
@@ -721,6 +832,12 @@ EXPORTS
     subetha_tile_remove
     subetha_tile_visible_count
     subetha_tile_visible_mask
+    subetha_tiny_bloom_contains
+    subetha_tiny_bloom_contains_many
+    subetha_tiny_bloom_false_positive_rate
+    subetha_tiny_bloom_insert
+    subetha_tiny_bloom_insert_many
+    subetha_tiny_bloom_set_bits
     subetha_topology_create
     subetha_topology_fan_in
     subetha_topology_fan_out
@@ -759,6 +876,8 @@ EXPORTS
     subetha_universal_migrate
     subetha_universal_open
     subetha_universal_read_stats
+    subetha_universal_unlink
+    subetha_unobserve
     subetha_vec_clear
     subetha_vec_create
     subetha_vec_flush
@@ -783,6 +902,20 @@ EXPORTS
     subetha_versioned_chain_read_at
     subetha_versioned_chain_read_stats
     subetha_versioned_chain_reset
+    subetha_versioned_index_changed_since
+    subetha_versioned_index_create
+    subetha_versioned_index_delete
+    subetha_versioned_index_get
+    subetha_versioned_index_live_count
+    subetha_versioned_index_open
+    subetha_versioned_index_range
+    subetha_versioned_index_read_stats
+    subetha_versioned_index_sweep
+    subetha_versioned_index_unlink
+    subetha_versioned_index_version_count
+    subetha_versioned_index_void
+    subetha_versioned_index_void_epoch
+    subetha_versioned_index_write
     subetha_versioned_map_create
     subetha_versioned_map_create_default
     subetha_versioned_map_flush
@@ -834,3 +967,12 @@ EXPORTS
     subetha_waker_wake_all
     subetha_waker_wake_one_up_to
     subetha_waker_wake_up_to
+    subetha_work_queue_create
+    subetha_work_queue_pop
+    subetha_work_queue_push
+    subetha_work_queue_push_many
+    subetha_work_queue_read_stats
+    subetha_work_queue_steal
+    subetha_work_queue_steal_from
+    subetha_work_queue_steal_many
+    subetha_work_queue_unlink

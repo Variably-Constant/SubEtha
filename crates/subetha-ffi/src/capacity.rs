@@ -22,12 +22,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::{RingShape, UnlinkReport};
+use subetha_cxc::blocking_capacity_ring::BlockingCapacityRing;
 use subetha_cxc::capacity_adaptive_ring::{
     BackingTarget, CapacityAdaptiveRing, CapacityAdaptiveRingSidecar, DefaultCapacityPolicy, RingConfig,
 };
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
 use subetha_cxc::shm_file::ShmNamespace;
 
 use crate::error::{
@@ -39,10 +39,10 @@ use crate::ring::{
     bytes, checked_capacity, deadline_from, finish_unlink, ordering_constant, ordering_mode, out_buffer,
     read_options, subetha_ring_options, subetha_unlink_report, text, wakers_for, with_suffix, Locale,
     SUBETHA_RING_SHAPE_MPMC, SUBETHA_RING_SHAPE_MPSC, SUBETHA_RING_SHAPE_SPSC, SUBETHA_RING_SHAPE_VYUKOV,
-    SUBETHA_RING_SLOT_BYTES, SUBETHA_STAMPS_DEFAULT, SUBETHA_STAMPS_NONE,
+    SUBETHA_RING_PLAIN_ITEM_BYTES, SUBETHA_RING_SLOT_BYTES, SUBETHA_STAMPS_DEFAULT, SUBETHA_STAMPS_NONE,
 };
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind, SUBETHA_MODE_MANAGED};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// In a compound morph, keep the current value of that axis.
 pub const SUBETHA_KEEP: u32 = u32::MAX;
@@ -93,9 +93,11 @@ pub struct subetha_capacity_stats {
 
 pub(crate) struct CapacityObject {
     ring: Arc<CapacityAdaptiveRing>,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
-    sidecar: Mutex<Option<CapacityAdaptiveRingSidecar>>,
+    /// The ring with its two wakers: every send and receive goes through
+    /// it, so a waiter on any surface wakes on any surface's send or
+    /// receive.
+    blocking: BlockingCapacityRing,
+    sidecar: Claim<Option<CapacityAdaptiveRingSidecar>>,
     mode: u32,
     waiting: Waiting,
 }
@@ -143,11 +145,11 @@ impl CapacityObject {
         } else {
             None
         };
+        let blocking = BlockingCapacityRing::from_parts(Arc::clone(&ring), consumer_waker, producer_waker);
         Ok(Self {
             ring,
-            consumer_waker,
-            producer_waker,
-            sidecar: Mutex::new(sidecar),
+            blocking,
+            sidecar: Claim::new(sidecar),
             mode,
             waiting: Waiting::new(),
         })
@@ -157,30 +159,26 @@ impl CapacityObject {
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
     }
 
     fn try_push(&self, producer_id: usize, payload: &[u8]) -> Result<(), i32> {
-        self.ring.try_send(producer_id, payload).map_err(ring_code)?;
-        self.consumer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(())
+        self.blocking.try_send(producer_id, payload).map_err(ring_code)
     }
 
     fn try_pop(&self, consumer_id: usize, out: &mut [u8]) -> Result<usize, i32> {
-        let n = self.ring.try_recv(consumer_id, out).map_err(ring_code)?;
-        self.producer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(n)
+        self.blocking.try_recv(consumer_id, out).map_err(ring_code)
     }
 
     fn push_wait(&self, producer_id: usize, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || {
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || {
             self.try_push(producer_id, payload)
         })
     }
 
     fn pop_wait(&self, consumer_id: usize, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || {
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || {
             self.try_pop(consumer_id, out)
         })
     }
@@ -195,7 +193,7 @@ impl CapacityObject {
         };
         let (sidecar_morphs, sidecar_prewarms) = self
             .sidecar
-            .lock()
+            .claim()
             .as_ref()
             .map_or((0, 0), |s| (s.morphs_triggered(), s.prewarms_issued()));
         subetha_capacity_stats {
@@ -219,7 +217,7 @@ impl CapacityObject {
 
 impl Drop for CapacityObject {
     fn drop(&mut self) {
-        if let Some(sidecar) = self.sidecar.lock().take() {
+        if let Some(sidecar) = self.sidecar.claim().take() {
             sidecar.shutdown();
         }
     }
@@ -544,8 +542,11 @@ pub unsafe extern "C" fn subetha_capacity_register_consumer(handle: subetha_hand
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_capacity_try_push(handle: subetha_handle, producer_id: u32, data: *const u8, len: usize) -> i32 {
     with_capacity(handle, |c| {
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         let payload = match unsafe { bytes(data, len) } {
             Ok(p) => p,
@@ -602,8 +603,11 @@ pub unsafe extern "C" fn subetha_capacity_push_wait(
     timeout_ms: i64,
 ) -> i32 {
     with_capacity(handle, |c| {
-        if len > SUBETHA_RING_SLOT_BYTES {
-            return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
+        if len > SUBETHA_RING_PLAIN_ITEM_BYTES {
+            return fail(
+                SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
+                format!("{len} bytes exceed the {SUBETHA_RING_PLAIN_ITEM_BYTES}-byte plain item"),
+            );
         }
         let payload = match unsafe { bytes(data, len) } {
             Ok(p) => p,
@@ -657,6 +661,8 @@ pub unsafe extern "C" fn subetha_capacity_pop_wait(
 /// Morph the ring's capacity to `new_capacity`, a power of two of at least
 /// 2. Producers move to the fresh backing; the consumer drains the old one
 /// first. Concurrent morphs serialize; the data path is never blocked.
+/// Every thread parked in a wait on the ring wakes and looks again, since
+/// a producer waiting for room finds it in the fresh backing.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_capacity_morph_capacity(handle: subetha_handle, new_capacity: u32) -> i32 {
     with_capacity(handle, |c| match c.ring.morph_capacity_to(new_capacity as usize) {
@@ -694,7 +700,9 @@ unsafe fn config_from(shape: u32, capacity: u32, target_kind: u32, target_name: 
 /// of two or zero to keep, `target_kind` a `SUBETHA_TARGET_` constant with
 /// `target_name` the base path or shared-memory prefix it needs. A new
 /// locale stays the locale of every later morph and prewarm. A change of
-/// shape alone morphs the active backing in place.
+/// shape alone morphs the active backing in place. Every thread parked in
+/// a wait on the ring wakes and looks again, as after
+/// `subetha_capacity_morph_capacity`.
 ///
 /// # Safety
 /// `target_name` is null or a NUL-terminated UTF-8 string.
@@ -777,8 +785,8 @@ pub unsafe extern "C" fn subetha_capacity_read_stats(handle: subetha_handle, out
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_capacity_wake_all(handle: subetha_handle) -> i32 {
     with_capacity(handle, |c| {
-        c.consumer_waker.wake_all();
-        c.producer_waker.wake_all();
+        c.blocking.consumer_waker().wake_all();
+        c.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -895,5 +903,55 @@ mod tests {
         assert_eq!(checked_options(&options).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
         options.scan_interval_us = 1000;
         assert_eq!(checked_options(&options).unwrap(), (SUBETHA_MODE_MANAGED, false));
+    }
+
+    /// A C consumer parked on a file-backed ring wakes on a send made
+    /// through another handle's blocking ring beside the same files, as a
+    /// Python or PowerShell send is.
+    #[test]
+    fn a_waiting_pop_wakes_on_a_send_through_another_handle_on_the_files() {
+        use subetha_cxc::blocking_capacity_ring::MAX_WAITERS_DEFAULT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "subetha-ffi-capacity-wake-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("make the test's folder");
+        let base = dir.join("ring");
+        {
+            let object = Arc::new(
+                CapacityObject::build(
+                    CapacityAdaptiveRing::create(&base, 1, 1, 8).expect("make the ring"),
+                    &Locale::File(&base),
+                    &strict(),
+                    SUBETHA_MODE_STRICT,
+                )
+                .expect("the C capacity object"),
+            );
+            let other = BlockingCapacityRing::beside_file(
+                Arc::new(CapacityAdaptiveRing::open(&base, 1, 1, 8, false).expect("attach to the ring")),
+                &base,
+                MAX_WAITERS_DEFAULT,
+            )
+            .expect("another handle's wakers");
+            let waiting = Arc::clone(&object);
+            let waiter = std::thread::spawn(move || {
+                let mut out = [0u8; SUBETHA_RING_SLOT_BYTES];
+                let began = Instant::now();
+                let taken = waiting.pop_wait(0, &mut out, Some(Instant::now() + Duration::from_secs(20)));
+                (taken, out, began.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            other.try_send(0, b"from python").expect("send through the other handle");
+            let (taken, out, waited) = waiter.join().expect("the waiting thread");
+            assert!(taken.is_ok(), "the pop took the item: {taken:?}");
+            assert_eq!(&out[..11], b"from python");
+            assert!(waited < Duration::from_secs(10), "woken by the send, not by the timeout: {waited:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the test's folder");
     }
 }

@@ -203,8 +203,8 @@ is putting it in an MMF for cross-process visibility.
 
 | Mode | How |
 |---|---|
-| Cross-thread | Single process; multiple threads share `Arc<SharedRing<P>>` |
-| Cross-process | Multiple processes call `SharedRing::open(path)` on the same file |
+| Cross-thread | Single process; multiple threads share `Arc<SharedRing>` |
+| Cross-process | Multiple processes call `SharedRing::open(path, capacity)` on the same file |
 | Disk-persistent | The MMF backing is a real file; kernel writes dirty pages on its own schedule; `flush` forces sync |
 
 The same byte layout serves all three. The deployment choice is
@@ -356,8 +356,8 @@ the rings handed to its `watch_ring`: each `scan` heals a position
 registered in its `HeartbeatTable` is more than the watchdog's grace behind,
 and `ReclaimReport::healed_slots` lists what it healed. A publish takes
 nanoseconds, so a live producer is not caught mid-publish across a whole
-scan interval. A caller with a dead-producer signal of its own (an expired
-`OwnerLease`, an application-level timeout) calls `heal_stuck_slot` directly
+scan interval. A caller with a dead-producer signal of its own (a
+`HeartbeatTable` slot gone quiet, an application-level timeout) calls `heal_stuck_slot` directly
 for each position `next_stuck_slot` returns. A healed slot's payload is
 whatever the slot held when the producer died. `heal_stuck_slot` returns
 `Ok(true)` when it healed the slot and `Ok(false)` when the slot was not

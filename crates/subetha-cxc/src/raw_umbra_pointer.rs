@@ -10,7 +10,7 @@
 //!
 //! # Why the prefix is the point
 //!
-//! Comparing prefixes answers "these definitely differ" without reading
+//! Comparing prefixes settles "these definitely differ" without reading
 //! the region at all. A prefix match is not equality - it is four bytes of
 //! agreement - so a match means resolve and compare, while a mismatch
 //! means skip without a dereference. That is the whole saving, and it is
@@ -44,6 +44,30 @@ pub enum RawUmbraError {
     /// The pointer aims at nothing.
     Nil,
     Region(RegionError),
+}
+
+impl std::fmt::Display for RawUmbraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize { expected, found } => {
+                write!(f, "the value is {found} bytes where the region holds {expected}")
+            }
+            Self::ExtTooLong { found } => {
+                write!(f, "the {found}-byte extension is over the {RAW_UMBRA_EXT_BYTES}-byte limit")
+            }
+            Self::Nil => write!(f, "the pointer is nil"),
+            Self::Region(e) => write!(f, "region: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RawUmbraError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Region(e) => Some(e),
+            Self::WrongSize { .. } | Self::ExtTooLong { .. } | Self::Nil => None,
+        }
+    }
 }
 
 impl From<RegionError> for RawUmbraError {

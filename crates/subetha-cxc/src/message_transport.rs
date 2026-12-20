@@ -38,6 +38,22 @@ pub enum TransportError {
     Other,
 }
 
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "the transport is full"),
+            Self::Empty => write!(f, "the transport is empty"),
+            Self::PayloadTooLarge => write!(f, "the payload is larger than a slot"),
+            Self::OutBufferTooSmall => write!(f, "the output buffer is shorter than a slot"),
+            Self::Other => {
+                write!(f, "the transport failed in a way the other variants do not name")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
 /// A byte-slice transport for fixed-size scheduler payloads. Both
 /// `SharedRing` and `SharedDeque<PassSlot>` impl this trait so the
 /// `BackgroundScheduler` can pick its underlying primitive at

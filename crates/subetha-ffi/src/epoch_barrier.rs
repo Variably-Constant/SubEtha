@@ -59,6 +59,13 @@ pub struct subetha_epoch_barrier_stats {
     pub grace_epochs: u64,
 }
 
+impl EpochBarrierObject {
+    /// The barrier as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.barrier
+    }
+}
+
 pub(crate) struct EpochBarrierObject {
     barrier: EpochBarrier,
     mode: u32,

@@ -51,7 +51,8 @@ tls = ["subetha-cxc/tls"]
 [dependencies]
 subetha-core = { workspace = true }
 subetha-cxc = { workspace = true }
-parking_lot = { workspace = true }
+subetha-sidecar = { workspace = true }
+subetha-pointers = { workspace = true }
 
 # A current-thread runtime for strict mode, which drives a bridge on the
 # calling thread, and a thread of its own for managed mode. `net` is named
@@ -65,7 +66,7 @@ tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread"
 # that it is in flight with a plain store. Already in the tree by way of
 # memmap2.
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.189"
+libc = "0.2.191"
 
 [dev-dependencies]
 cbindgen = "0.29.4"

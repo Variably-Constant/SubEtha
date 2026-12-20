@@ -90,7 +90,18 @@ Describe 'the sensors' {
         $t.ClockSkew() | Should -Not -BeNullOrEmpty
         $t.Trend() | Should -Not -BeNullOrEmpty
         $t.TrendDebiased() | Should -Not -BeNullOrEmpty
-        { New-SubEthaTiming -Window 1 -ErrorAction Stop } | Should -Throw
+        { New-SubEthaTiming -Window 1 -ErrorAction Stop } | Should -Throw -ErrorId 'ParameterArgumentValidationError*'
+        $t.Dispose()
+    }
+
+    It 'refuses a receive time that goes back' {
+        $t = New-SubEthaTiming -Window 8
+        $t.Observe(0, 1000)
+        $t.Observe(1000, 2000)
+        { $t.Observe(2000, 1500) } | Should -Throw
+        $t.Samples() | Should -Be 2
+        $t.Observe(1500, 2000)
+        $t.Samples() | Should -Be 3
         $t.Dispose()
     }
 
@@ -146,8 +157,9 @@ Describe 'the sensors' {
         $f = New-SubEthaForecast
         $f.GetType().FullName | Should -Be 'SubEtha.Forecast'
         1..10 | ForEach-Object { $f.Observe(125000, 1.0) }
-        $f.MeanRate() | Should -BeGreaterThan 0
+        $f.MeanRate() | Should -Be 125000
         $f.NextRate() | Should -BeGreaterThan 0
+        $f.NextRate() | Should -BeLessThan $f.MeanRate()
         { $f.Observe(1, 0) } | Should -Throw
         $f.Dispose()
     }
@@ -165,5 +177,14 @@ Describe 'the sensors' {
         $p.RouteMovement() | Should -BeGreaterOrEqual 0
         $p.MarkedShare() | Should -BeGreaterThan 0
         $p.Dispose()
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any socket is opened' {
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaCapacity -ProbeBytes 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaSensSender -PeerHost 127.0.0.1 -PeerPort 9 -MaxItemSize 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaSensReceiver -LocalPort 0 -MaxItemSize 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
     }
 }

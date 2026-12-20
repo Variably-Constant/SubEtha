@@ -46,4 +46,4 @@ without AVX2.
 ## See also
 
 - [Exotic Pointers](../exotic-pointers/) - pointer formats with
-  inline metadata that compose with bounds-check enforcement.
+  inline metadata.

@@ -13,10 +13,9 @@
 //!
 //! Written once by the call that creates the backing and read-only
 //! afterward, so a reference into the mapping is sound without a lock.
-//! Mutable shared state goes inside the value: an atomic, a
-//! [`SharedCell`](crate::shared_cell), or a lock such as
-//! [`SharedRWLock`](crate::shared_rw_lock::SharedRWLock) or
-//! [`OwnerLease`](crate::owner_lease::OwnerLease).
+//! Mutable shared state goes inside the value as an atomic, or beside it
+//! in a [`SharedCell`](crate::shared_cell), which any number of processes
+//! write without waiting on one another.
 //!
 //! # The backing
 //!
@@ -45,7 +44,7 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::holder_table::{holder_table_size, HolderTable};
 
-pub const ARC_MAGIC: u64 = 0x5348_4152_4544_4152; // "SHAREDAR"
+pub const ARC_MAGIC: u64 = 0x5348_4152_4544_4132; // "SHAREDA2"
 
 /// Payload every holder slot carries. The table needs a value that is
 /// neither free nor reserved, and a holder has nothing else to say.
@@ -125,19 +124,24 @@ const fn value_offset(capacity: usize) -> usize {
     size_of::<ArcHeader>() + holder_table_size(capacity)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ArcError {
     /// Every holder slot is held by a live process.
     HoldersExhausted,
     /// The backing was built for a different capacity or a different
     /// value type.
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// A read or write of `len` bytes from `offset` runs past the end of
+    /// a value of `value_bytes`.
+    OutOfRange { offset: usize, len: usize, value_bytes: usize },
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
 }
 
 impl From<std::io::Error> for ArcError {
     fn from(e: std::io::Error) -> Self {
-        ArcError::IoError(e.kind())
+        ArcError::IoError(e)
     }
 }
 
@@ -145,17 +149,55 @@ impl std::fmt::Display for ArcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ArcError::HoldersExhausted => write!(f, "every holder slot is held"),
-            ArcError::LayoutMismatch => write!(f, "shared arc layout mismatch"),
-            ArcError::IoError(k) => write!(f, "shared arc io error: {k:?}"),
+            ArcError::LayoutMismatch(m) => write!(f, "a shared value of another shape: {m}"),
+            ArcError::OutOfRange { offset, len, value_bytes } => write!(
+                f,
+                "{len} bytes from offset {offset} run past the {value_bytes}-byte value"
+            ),
+            ArcError::IoError(e) => write!(f, "shared arc io: {e}"),
         }
     }
 }
 
-impl std::error::Error for ArcError {}
+impl std::error::Error for ArcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ArcError::IoError(e) => Some(e),
+            ArcError::HoldersExhausted
+            | ArcError::LayoutMismatch(_)
+            | ArcError::OutOfRange { .. } => None,
+        }
+    }
+}
+
+/// The first of the header's magic, holder capacity and value size that
+/// differs from what the caller asked for. The typed arc and the
+/// byte-sized one both check through here, so they refuse the same
+/// regions.
+fn header_matches(header: &ArcHeader, capacity: usize, value_bytes: usize) -> Result<(), ArcError> {
+    crate::layout::Mismatch::first(&[
+        ("magic", header.magic, ARC_MAGIC),
+        ("holder capacity", header.capacity, capacity as u64),
+        ("value size", header.value_size, value_bytes as u64),
+    ])
+    .map_err(ArcError::LayoutMismatch)
+}
+
+/// A file of `len` bytes, refused when it is shorter than `wanted`.
+fn long_enough(len: u64, wanted: usize) -> Result<(), ArcError> {
+    if len < wanted as u64 {
+        return Err(ArcError::LayoutMismatch(crate::layout::Mismatch::new(
+            "length",
+            len,
+            wanted as u64,
+        )));
+    }
+    Ok(())
+}
 
 /// A value in shared memory and the processes holding it.
 pub struct SharedArc<T: ShmValue> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     holders: HolderTable,
     slot: usize,
@@ -188,7 +230,8 @@ impl<T: ShmValue> SharedArc<T> {
             &path,
             arc_file_size::<T>(max_holders),
             |ptr| unsafe { Self::init_region(ptr, value, max_holders) },
-            |ptr| unsafe { (*(ptr as *const ArcHeader)).magic == ARC_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ArcHeader)).magic },
+            ARC_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ArcError::LayoutMismatch))?;
         Self::attach(file, mmap, path, max_holders, on_last)
@@ -203,9 +246,7 @@ impl<T: ShmValue> SharedArc<T> {
         let path = path.as_ref().to_path_buf();
         let file = crate::region_file::open_existing(&path)?;
         let total = arc_file_size::<T>(max_holders);
-        if file.metadata()?.len() < total as u64 {
-            return Err(ArcError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::attach(file, mmap, path, max_holders, on_last)
     }
@@ -218,12 +259,7 @@ impl<T: ShmValue> SharedArc<T> {
         on_last: LastHolder,
     ) -> Result<Self, ArcError> {
         let header = unsafe { &*(mmap.as_ptr() as *const ArcHeader) };
-        if header.magic != ARC_MAGIC
-            || header.capacity != capacity as u64
-            || header.value_size != size_of::<T>() as u64
-        {
-            return Err(ArcError::LayoutMismatch);
-        }
+        header_matches(header, capacity, size_of::<T>())?;
         let holders = unsafe {
             HolderTable::from_ptr(mmap.as_ptr().add(size_of::<ArcHeader>()), capacity)
         };
@@ -235,7 +271,7 @@ impl<T: ShmValue> SharedArc<T> {
             }
         };
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             holders,
             slot,
@@ -400,7 +436,7 @@ pub const fn arc_file_size_dyn(capacity: usize, value_bytes: usize) -> usize {
 /// [`SharedCell`](crate::shared_cell), or a lock - exactly as the
 /// `ShmValue` contract already requires of a mutable value.
 pub struct SharedArcDyn {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     holders: HolderTable,
     slot: usize,
@@ -434,7 +470,8 @@ impl SharedArcDyn {
             &path,
             arc_file_size_dyn(max_holders, value_bytes),
             |ptr| unsafe { Self::init_region(ptr, value, max_holders) },
-            |ptr| unsafe { (*(ptr as *const ArcHeader)).magic == ARC_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ArcHeader)).magic },
+            ARC_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ArcError::LayoutMismatch))?;
         Self::attach(file, mmap, path, max_holders, value_bytes, on_last)
@@ -451,9 +488,7 @@ impl SharedArcDyn {
         let path = path.as_ref().to_path_buf();
         let file = crate::region_file::open_existing(&path)?;
         let total = arc_file_size_dyn(max_holders, value_bytes);
-        if file.metadata()?.len() < total as u64 {
-            return Err(ArcError::LayoutMismatch);
-        }
+        long_enough(file.metadata()?.len(), total)?;
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::attach(file, mmap, path, max_holders, value_bytes, on_last)
     }
@@ -467,12 +502,7 @@ impl SharedArcDyn {
         on_last: LastHolder,
     ) -> Result<Self, ArcError> {
         let header = unsafe { &*(mmap.as_ptr() as *const ArcHeader) };
-        if header.magic != ARC_MAGIC
-            || header.capacity != capacity as u64
-            || header.value_size != value_bytes as u64
-        {
-            return Err(ArcError::LayoutMismatch);
-        }
+        header_matches(header, capacity, value_bytes)?;
         let holders =
             unsafe { HolderTable::from_ptr(mmap.as_ptr().add(size_of::<ArcHeader>()), capacity) };
         let slot = match holders.claim(HOLDER_PRESENT) {
@@ -482,7 +512,7 @@ impl SharedArcDyn {
                 holders.claim(HOLDER_PRESENT).ok_or(ArcError::HoldersExhausted)?
             }
         };
-        Ok(Self { _file: file, mmap, holders, slot, capacity, value_bytes, path, on_last })
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), mmap, holders, slot, capacity, value_bytes, path, on_last })
     }
 
     /// Lay out the backing: value and sizes first, magic last, because
@@ -520,12 +550,18 @@ impl SharedArcDyn {
     /// Copy `out.len()` bytes from `offset` into `out`. Refuses a range
     /// that runs past the region rather than reading whatever follows it.
     pub fn read_at(&self, offset: usize, out: &mut [u8]) -> Result<(), ArcError> {
-        let end = offset.checked_add(out.len()).ok_or(ArcError::LayoutMismatch)?;
-        if end > self.value_bytes {
-            return Err(ArcError::LayoutMismatch);
-        }
+        let end = self.range_end(offset, out.len())?;
         out.copy_from_slice(&self.as_slice()[offset..end]);
         Ok(())
+    }
+
+    /// The end of `len` bytes from `offset`, refused as
+    /// [`ArcError::OutOfRange`] when it runs past the value.
+    fn range_end(&self, offset: usize, len: usize) -> Result<usize, ArcError> {
+        match offset.checked_add(len) {
+            Some(end) if end <= self.value_bytes => Ok(end),
+            _ => Err(ArcError::OutOfRange { offset, len, value_bytes: self.value_bytes }),
+        }
     }
 
     /// Copy `src` into the region at `offset`. Refuses a range that runs
@@ -534,10 +570,7 @@ impl SharedArcDyn {
     /// Not atomic and not ordered against another holder's read; see this
     /// type's note on synchronizing writes.
     pub fn write_at(&self, offset: usize, src: &[u8]) -> Result<(), ArcError> {
-        let end = offset.checked_add(src.len()).ok_or(ArcError::LayoutMismatch)?;
-        if end > self.value_bytes {
-            return Err(ArcError::LayoutMismatch);
-        }
+        self.range_end(offset, src.len())?;
         unsafe {
             std::ptr::copy_nonoverlapping(
                 src.as_ptr(),
@@ -722,13 +755,23 @@ mod tests {
     fn opening_a_dyn_arc_at_the_wrong_size_is_refused() {
         let (_f, path) = fixture("dyn-size");
         let _a = SharedArcDyn::create(&path, &[0; 8], 4, LastHolder::Keep).unwrap();
-        assert_eq!(
+        assert!(matches!(
             SharedArcDyn::open(&path, 16, 4, LastHolder::Keep).unwrap_err(),
-            ArcError::LayoutMismatch,
-        );
-        assert_eq!(
-            SharedArcDyn::open(&path, 8, 9, LastHolder::Keep).unwrap_err(),
-            ArcError::LayoutMismatch,
+            ArcError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                "length",
+                arc_file_size_dyn(4, 8) as u64,
+                arc_file_size_dyn(4, 16) as u64,
+            ),
+        ));
+        assert!(
+            matches!(
+                SharedArcDyn::open(&path, 8, 9, LastHolder::Keep).unwrap_err(),
+                ArcError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                    "length",
+                    arc_file_size_dyn(4, 8) as u64,
+                    arc_file_size_dyn(9, 8) as u64,
+                ),
+            ),
             "a capacity that disagrees is refused too",
         );
     }
@@ -744,10 +787,10 @@ mod tests {
         assert_eq!(typed.strong_count(), 2, "both shapes hold the same table");
 
         // And a size that is not the type's is refused from the byte side.
-        assert_eq!(
+        assert!(matches!(
             SharedArcDyn::open(&path, 4, 4, LastHolder::Keep).unwrap_err(),
-            ArcError::LayoutMismatch,
-        );
+            ArcError::LayoutMismatch(crate::layout::Mismatch { field: "value size", found: 8, wanted: 4 }),
+        ));
     }
 
     /// A range that runs past the region is refused rather than reading
@@ -757,9 +800,18 @@ mod tests {
         let (_f, path) = fixture("dyn-bounds");
         let a = SharedArcDyn::create(&path, &[0; 4], 4, LastHolder::Keep).unwrap();
         let mut out = [0u8; 2];
-        assert_eq!(a.read_at(3, &mut out).unwrap_err(), ArcError::LayoutMismatch);
-        assert_eq!(a.write_at(3, &[1, 2]).unwrap_err(), ArcError::LayoutMismatch);
-        assert_eq!(a.read_at(usize::MAX, &mut out).unwrap_err(), ArcError::LayoutMismatch);
+        assert!(matches!(
+            a.read_at(3, &mut out).unwrap_err(),
+            ArcError::OutOfRange { offset: 3, len: 2, value_bytes: 4 }
+        ));
+        assert!(matches!(
+            a.write_at(3, &[1, 2]).unwrap_err(),
+            ArcError::OutOfRange { offset: 3, len: 2, value_bytes: 4 }
+        ));
+        assert!(matches!(
+            a.read_at(usize::MAX, &mut out).unwrap_err(),
+            ArcError::OutOfRange { offset: usize::MAX, len: 2, value_bytes: 4 }
+        ));
         // The last byte is still reachable.
         a.write_at(3, &[5]).unwrap();
         assert_eq!(a.as_slice()[3], 5);
@@ -823,13 +875,23 @@ mod tests {
     fn opening_with_a_different_value_type_is_refused() {
         let (_f, path) = fixture("mismatch");
         let _a = SharedArc::create(&path, 7u64, 4, LastHolder::Keep).unwrap();
-        assert_eq!(
+        assert!(matches!(
             SharedArc::<Config>::open(&path, 4, LastHolder::Keep).unwrap_err(),
-            ArcError::LayoutMismatch
-        );
-        assert_eq!(
-            SharedArc::<u64>::open(&path, 8, LastHolder::Keep).unwrap_err(),
-            ArcError::LayoutMismatch,
+            ArcError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                "length",
+                arc_file_size::<u64>(4) as u64,
+                arc_file_size::<Config>(4) as u64,
+            )
+        ));
+        assert!(
+            matches!(
+                SharedArc::<u64>::open(&path, 8, LastHolder::Keep).unwrap_err(),
+                ArcError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                    "length",
+                    arc_file_size::<u64>(4) as u64,
+                    arc_file_size::<u64>(8) as u64,
+                )
+            ),
             "and so is a different holder capacity"
         );
     }
@@ -839,10 +901,10 @@ mod tests {
         let (_f, path) = fixture("full");
         let a = SharedArc::create(&path, 1u64, 2, LastHolder::Keep).unwrap();
         let b = SharedArc::<u64>::open(&path, 2, LastHolder::Keep).unwrap();
-        assert_eq!(
+        assert!(matches!(
             SharedArc::<u64>::open(&path, 2, LastHolder::Keep).unwrap_err(),
             ArcError::HoldersExhausted
-        );
+        ));
         assert_eq!(a.strong_count(), 2, "the refusal left both holders alone");
         drop(b);
         SharedArc::<u64>::open(&path, 2, LastHolder::Keep)
@@ -858,7 +920,7 @@ mod tests {
         let a = SharedArc::create(&path, 5u64, 4, LastHolder::Keep).unwrap();
         let ghost = a.holders().slot(1);
         ghost.state.store(HOLDER_PRESENT, Ordering::Release);
-        ghost.owner_pid.store(u32::MAX - 1, Ordering::Release);
+        ghost.owner.store(crate::process_identity::holder(u32::MAX - 1, 0), Ordering::Release);
         assert_eq!(a.strong_count(), 2, "it counts until something asks");
         assert_eq!(a.reap_dead_holders(), 1);
         assert_eq!(a.strong_count(), 1, "and the live holder is untouched");

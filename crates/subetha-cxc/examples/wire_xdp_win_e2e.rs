@@ -1,4 +1,4 @@
-//! E2E: the `Locale::Wire` XDP-for-Windows datapath across two real NICs.
+//! E2E: the wire locale's XDP-for-Windows datapath across two real NICs.
 //!
 //! Auto-detects the Up Ethernet NICs, binds an XDP [`WireSocket`] to each
 //! (the second gets the redirect program), and streams UDP frames from

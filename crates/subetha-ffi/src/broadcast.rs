@@ -13,10 +13,11 @@
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use subetha_cxc::adaptive_ring::UnlinkReport;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_broadcast_ring::BlockingBroadcastRing;
 use subetha_cxc::shared_broadcast_ring::{broadcast_file_size, BroadcastError, SharedBroadcastRing};
 
 use crate::error::{
@@ -31,7 +32,7 @@ use crate::ring::{
     subetha_unlink_report, text, wakers_for, with_suffix, Locale,
 };
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// Bytes one broadcast slot carries; a push zero-fills past its payload
 /// and a receive yields the whole slot.
@@ -58,10 +59,18 @@ pub struct subetha_broadcast_stats {
     pub fully_drained: bool,
 }
 
+impl BroadcastObject {
+    /// The ring as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &**self.blocking.ring()
+    }
+}
+
 pub(crate) struct BroadcastObject {
-    ring: SharedBroadcastRing,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
+    /// The ring with its two wakers: every push and receive goes through
+    /// it, so a waiter on any surface wakes on any surface's push or
+    /// receive.
+    blocking: BlockingBroadcastRing,
     mode: u32,
     waiting: Waiting,
 }
@@ -71,41 +80,38 @@ impl BroadcastObject {
         let mode = resolve_mode(options.mode)?;
         let (consumer_waker, producer_waker) = wakers_for(locale, options.max_waiters)?;
         Ok(Self {
-            ring,
-            consumer_waker,
-            producer_waker,
+            blocking: BlockingBroadcastRing::from_parts(Arc::new(ring), consumer_waker, producer_waker),
             mode,
             waiting: Waiting::new(),
         })
+    }
+
+    fn ring(&self) -> &SharedBroadcastRing {
+        self.blocking.ring()
     }
 
     /// Wake every parked waiter so a destroy can proceed; each returns
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
     }
 
     fn try_push(&self, payload: &[u8]) -> Result<(), i32> {
-        self.ring.try_push(payload).map_err(broadcast_code)?;
-        // Every registered consumer wants the item, so every parked one wakes.
-        self.consumer_waker.wake_all();
-        Ok(())
+        self.blocking.try_push(payload).map_err(broadcast_code)
     }
 
     fn try_recv(&self, consumer: usize, out: &mut [u8]) -> Result<usize, i32> {
-        let n = self.ring.try_recv(consumer, out).map_err(broadcast_code)?;
-        self.producer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(n)
+        self.blocking.try_recv(consumer, out).map_err(broadcast_code)
     }
 
     fn push_wait(&self, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
     }
 
     fn recv_wait(&self, consumer: usize, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || {
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || {
             self.try_recv(consumer, out)
         })
     }
@@ -113,11 +119,11 @@ impl BroadcastObject {
     fn stats(&self) -> subetha_broadcast_stats {
         subetha_broadcast_stats {
             mode: self.mode,
-            active_consumers: self.ring.active_consumer_count() as u32,
-            capacity: self.ring.capacity() as u64,
-            producer_position: self.ring.producer_position(),
+            active_consumers: self.ring().active_consumer_count() as u32,
+            capacity: self.ring().capacity() as u64,
+            producer_position: self.ring().producer_position(),
             waker_full: self.waiting.waker_full(),
-            fully_drained: self.ring.is_fully_drained(),
+            fully_drained: self.ring().is_fully_drained(),
         }
     }
 }
@@ -287,7 +293,8 @@ pub unsafe extern "C" fn subetha_broadcast_create_shm(
 }
 
 /// Attach to a broadcast ring another process created in named shared
-/// memory; the namespace must match the creator's.
+/// memory; the namespace must match the creator's. A ring created with
+/// another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -346,7 +353,7 @@ pub unsafe extern "C" fn subetha_broadcast_register_consumer(handle: subetha_han
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
         }
-        match b.ring.register_consumer() {
+        match b.ring().register_consumer() {
             Ok(index) => {
                 // SAFETY: checked non-null; the caller guarantees it is writable.
                 unsafe { *out = index as u32 };
@@ -364,8 +371,7 @@ pub extern "C" fn subetha_broadcast_unregister_consumer(handle: subetha_handle, 
         if consumer >= SUBETHA_BROADCAST_MAX_CONSUMERS {
             return fail(SUBETHA_E_INVALID_ARGUMENT, format!("consumer {consumer} is out of range"));
         }
-        b.ring.unregister_consumer(consumer as usize);
-        b.producer_waker.wake_one_up_to(WAKE_ANY);
+        b.blocking.unregister_consumer(consumer as usize);
         SUBETHA_OK
     })
 }
@@ -559,7 +565,7 @@ pub unsafe extern "C" fn subetha_broadcast_lag(handle: subetha_handle, consumer:
         // from the producer to it is a number about nobody, and writing
         // that into `out` alongside SUBETHA_OK would present it as a
         // reading.
-        let Some(lag) = b.ring.try_lag(consumer as usize) else {
+        let Some(lag) = b.ring().try_lag(consumer as usize) else {
             return fail(
                 SUBETHA_E_BROADCAST_INVALID_CONSUMER,
                 format!("consumer {consumer} holds no slot on this ring"),
@@ -619,7 +625,7 @@ pub unsafe extern "C" fn subetha_broadcast_wait_for_consumers(
             );
         }
         let have = b
-            .ring
+            .ring()
             .wait_for_consumers(want as usize, Duration::from_millis(timeout_ms as u64));
         // SAFETY: checked non-null; the caller guarantees it is writable.
         unsafe { *out = have as u32 };
@@ -648,7 +654,7 @@ pub unsafe extern "C" fn subetha_broadcast_read_stats(handle: subetha_handle, ou
 /// anonymous and shared-memory locales.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_broadcast_flush(handle: subetha_handle) -> i32 {
-    with_broadcast(handle, |b| match b.ring.flush() {
+    with_broadcast(handle, |b| match b.ring().flush() {
         Ok(()) => SUBETHA_OK,
         Err(e) => broadcast_code(e),
     })
@@ -659,8 +665,8 @@ pub extern "C" fn subetha_broadcast_flush(handle: subetha_handle) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_broadcast_wake_all(handle: subetha_handle) -> i32 {
     with_broadcast(handle, |b| {
-        b.consumer_waker.wake_all();
-        b.producer_waker.wake_all();
+        b.blocking.consumer_waker().wake_all();
+        b.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -710,8 +716,8 @@ mod tests {
         let object = Arc::new(
             BroadcastObject::build(SharedBroadcastRing::create_anon(4).unwrap(), &Locale::Anon, options).unwrap(),
         );
-        let a = object.ring.register_consumer().unwrap();
-        let b = object.ring.register_consumer().unwrap();
+        let a = object.ring().register_consumer().unwrap();
+        let b = object.ring().register_consumer().unwrap();
         for i in 0..4u8 {
             object.try_push(&[i]).unwrap();
         }
@@ -729,8 +735,58 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(object.try_recv(b, &mut out).unwrap(), SUBETHA_BROADCAST_PAYLOAD_BYTES);
         assert_eq!(pusher.join().unwrap(), Ok(()));
-        assert_eq!(object.ring.lag(b), 4);
+        assert_eq!(object.ring().lag(b), 4);
         assert_eq!(object.stats().active_consumers, 2);
         assert!(!object.stats().fully_drained);
+    }
+
+    /// A C consumer parked on a file-backed ring wakes on a push made
+    /// through another handle's blocking ring beside the same files, as a
+    /// Python or PowerShell push is.
+    #[test]
+    fn a_waiting_receive_wakes_on_a_push_through_another_handle_on_the_files() {
+        use subetha_cxc::blocking_broadcast_ring::MAX_WAITERS_DEFAULT;
+
+        let dir = std::env::temp_dir().join(format!(
+            "subetha-ffi-broadcast-wake-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the wall clock is after the epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("make the test's folder");
+        let path = dir.join("broadcast");
+        {
+            let object = Arc::new(
+                BroadcastObject::build(
+                    SharedBroadcastRing::create(&path, 4).expect("make the ring"),
+                    &Locale::File(&path),
+                    subetha_ring_options { mode: SUBETHA_MODE_STRICT, ..Default::default() },
+                )
+                .expect("the C broadcast object"),
+            );
+            let consumer = object.ring().register_consumer().expect("a consumer");
+            let other = BlockingBroadcastRing::beside_file(
+                Arc::new(SharedBroadcastRing::open(&path, 4).expect("attach to the ring")),
+                &path,
+                MAX_WAITERS_DEFAULT,
+            )
+            .expect("another handle's wakers");
+            let waiting = Arc::clone(&object);
+            let waiter = std::thread::spawn(move || {
+                let mut out = [0u8; SUBETHA_BROADCAST_PAYLOAD_BYTES];
+                let began = Instant::now();
+                let taken = waiting.recv_wait(consumer, &mut out, Some(Instant::now() + Duration::from_secs(20)));
+                (taken, out, began.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            other.try_push(b"from python").expect("push through the other handle");
+            let (taken, out, waited) = waiter.join().expect("the waiting thread");
+            assert!(taken.is_ok(), "the receive took the item: {taken:?}");
+            assert_eq!(&out[..11], b"from python");
+            assert!(waited < Duration::from_secs(10), "woken by the push, not by the timeout: {waited:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove the test's folder");
     }
 }

@@ -11,7 +11,7 @@ use pwrs::prelude::*;
 
 use subetha_cxc::laned_versioned_map::{LaneGuard as SubethaLaneGuard, LanedError, LanedVersionedMap};
 use subetha_cxc::raw_k_tower::{RawKTower, RawTowerError};
-use subetha_cxc::shared_epochs::PinGuard as SubethaPinGuard;
+use subetha_cxc::shared_epochs::{EpochTicket as SubethaEpochTicket, PinGuard as SubethaPinGuard};
 use subetha_cxc::shared_graph::{EdgeIndex, NodeIndex, SharedGraph};
 use subetha_cxc::shared_handle_table::{Handle as SubethaHandle, HandleTableError, SharedHandleTable};
 use subetha_cxc::shared_reservoir_sampler::SharedReservoirSampler;
@@ -19,15 +19,17 @@ use subetha_cxc::shared_time_point::{SharedTimePointTile, TILE_CAP};
 use subetha_cxc::shared_topology_map::{SharedTopologyMap, TopologyKind, DEFAULT_FAN_IN_THRESHOLD, DEFAULT_FAN_OUT_THRESHOLD};
 use subetha_cxc::shared_universal::{SharedUniversal, Strategy};
 use subetha_cxc::shared_versioned_chain::SharedVersionedChain;
+use subetha_cxc::raw_shared_versioned_index::RawSharedVersionedIndex;
+use subetha_cxc::shared_versioned_index::{IndexError, SharedVersionedIndex, DEFAULT_CHUNK_BITS};
 use subetha_cxc::shared_versioned_slab::SharedVersionedSlab;
 use subetha_cxc::versioned_btree_map::{VersionedBTreeMap, VersionedError};
 
-use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, size, LeaseValue, SlotValue, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
+use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, size, unlinked, ItemBytes, LeaseValue, SlotValue, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
 use crate::sidecar::{observe, Registration};
 
 assert_send!(
     Reservoir, HandleTable, TimePointTile, VersionChain, VersionedSlab, SlabPin, VersionedMap, MapPin, LanedMap, LaneClaim, LanedPin,
-    TopologyMap, Graph, Universal, Tower
+    VersionedIndex, IndexPin, IndexTicket, TopologyMap, Graph, Universal, Tower
 );
 
 /// A fixed number of items kept from a stream of any length, each one
@@ -52,9 +54,6 @@ pub struct Reservoir {
 
 impl Reservoir {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a reservoir holds at least one item"));
-        }
         let cap = size(capacity, "the capacity")?;
         let inner = if open { SharedReservoirSampler::open(&path, cap) } else { SharedReservoirSampler::create(&path, cap) }
             .map_err(|e| open_err("the reservoir", &path, e))?;
@@ -75,7 +74,7 @@ impl Reservoir {
     /// when the sample kept what it already had there instead. Neither
     /// answer is a failure: refusing is how the sample stays unbiased.
     pub fn record(&self, value: PsObject) -> PsResult<Option<u64>> {
-        let held = SlotValue::from_bytes(&bytes(&value)?)?;
+        let held = SlotValue::from_item(&bytes(&value)?)?;
         Ok(self.inner.record(held).map(|p| p as u64))
     }
 
@@ -83,7 +82,7 @@ impl Reservoir {
     pub fn record_many(&self, values: Vec<PsObject>) -> PsResult<u64> {
         let mut kept = 0;
         for value in &values {
-            let held = SlotValue::from_bytes(&bytes(value)?)?;
+            let held = SlotValue::from_item(&bytes(value)?)?;
             if self.inner.record(held).is_some() {
                 kept += 1;
             }
@@ -138,7 +137,7 @@ pub struct NewSubEthaReservoir {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many items the sample holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -162,7 +161,7 @@ pub struct OpenSubEthaReservoir {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many items the sample holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -201,9 +200,6 @@ pub struct HandleTable {
 
 impl HandleTable {
     fn obtain(path: String, capacity: u64, open: bool, reset: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a table holds at least one value"));
-        }
         let cap = size(capacity, "the capacity")?;
         let inner = if reset {
             SharedHandleTable::reset(&path, cap)
@@ -234,7 +230,7 @@ impl HandleTable {
     /// Puts a value in and returns its handle. A full table is an
     /// error.
     pub fn insert(&self, value: PsObject) -> PsResult<u64> {
-        let held = LeaseValue::from_bytes(&bytes(&value)?)?;
+        let held = LeaseValue::from_item(&bytes(&value)?)?;
         self.inner.insert(held).map(|handle| handle.raw()).map_err(|e| op_err("inserting", e))
     }
 
@@ -244,7 +240,7 @@ impl HandleTable {
     pub fn insert_many(&self, values: Vec<PsObject>) -> PsResult<Vec<u64>> {
         let mut handles = Vec::with_capacity(values.len());
         for value in &values {
-            let held = LeaseValue::from_bytes(&bytes(value)?)?;
+            let held = LeaseValue::from_item(&bytes(value)?)?;
             match self.inner.insert(held) {
                 Ok(handle) => handles.push(handle.raw()),
                 Err(HandleTableError::Full) => break,
@@ -314,7 +310,7 @@ pub struct NewSubEthaHandleTable {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many values the table holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// Empty the table and remake it at this capacity.
     #[param]
@@ -341,7 +337,7 @@ pub struct OpenSubEthaHandleTable {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many values the table holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -425,7 +421,7 @@ impl TimePointTile {
     /// Writes a value at `version` and returns the place it went in. A
     /// full tile is an error.
     pub fn insert(&self, version: u64, value: PsObject) -> PsResult<u32> {
-        let held = SlotValue::from_bytes(&bytes(&value)?)?;
+        let held = SlotValue::from_item(&bytes(&value)?)?;
         self.inner.insert(version, held).map(|lane| lane as u32).map_err(|e| op_err("inserting", e))
     }
 
@@ -562,9 +558,6 @@ pub struct VersionChain {
 
 impl VersionChain {
     fn obtain(path: String, capacity: u64, open: bool, reset: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a chain holds at least one version"));
-        }
         let cap = size(capacity, "the capacity")?;
         let inner = if reset {
             SharedVersionedChain::reset(&path, cap)
@@ -595,7 +588,7 @@ impl VersionChain {
     /// Writes a new version. The version number must be above the one
     /// already at the front, which is what keeps the history in order.
     pub fn push(&self, version: u64, value: PsObject) -> PsResult<()> {
-        let held = LeaseValue::from_bytes(&bytes(&value)?)?;
+        let held = LeaseValue::from_item(&bytes(&value)?)?;
         self.inner.push(version, held).map_err(|e| op_err("writing a version", e))
     }
 
@@ -648,7 +641,7 @@ pub struct NewSubEthaVersionChain {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many versions the chain holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// Empty the chain and remake it at this capacity.
     #[param]
@@ -675,7 +668,7 @@ pub struct OpenSubEthaVersionChain {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many versions the chain holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -728,12 +721,6 @@ pub struct VersionedSlab {
 
 impl VersionedSlab {
     fn obtain(path: String, capacity: u64, epochs_path: String, max_pins: u64, open: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a slab holds at least one slot"));
-        }
-        if max_pins < 1 {
-            return Err(arg_err("at least one reader must be able to pin"));
-        }
         let cap = size(capacity, "the capacity")?;
         let pins = size(max_pins, "the pin count")?;
         let inner = if open { SharedVersionedSlab::open(&path, cap, &epochs_path, pins) } else { SharedVersionedSlab::create(&path, cap, &epochs_path, pins) }
@@ -747,14 +734,14 @@ impl VersionedSlab {
 impl VersionedSlab {
     /// Writes `slot` at the next epoch.
     pub fn set(&self, slot: u64, value: PsObject) -> PsResult<()> {
-        let held = LeaseValue::from_bytes(&bytes(&value)?)?;
+        let held = LeaseValue::from_item(&bytes(&value)?)?;
         self.inner.set(size(slot, "the slot")?, held).map_err(|e| op_err("writing a slot", e))
     }
 
     /// Writes `slot` at the named epoch `born`, for a caller stepping
     /// the epochs itself.
     pub fn set_at(&self, slot: u64, value: PsObject, born: u64) -> PsResult<()> {
-        let held = LeaseValue::from_bytes(&bytes(&value)?)?;
+        let held = LeaseValue::from_item(&bytes(&value)?)?;
         self.inner.set_at(size(slot, "the slot")?, held, born).map_err(|e| op_err("writing a slot", e))
     }
 
@@ -843,13 +830,13 @@ pub struct NewSubEthaVersionedSlab {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots there are.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The file the epochs live in, which other structures may share.
     #[param(mandatory, position = 2)]
     pub epochs_path: String,
     /// How many readers may hold a pin at once; sixteen when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -874,13 +861,13 @@ pub struct OpenSubEthaVersionedSlab {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots there are.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The file the epochs live in.
     #[param(mandatory, position = 2)]
     pub epochs_path: String,
     /// How many readers may hold a pin at once; sixteen when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -1022,12 +1009,6 @@ pub struct VersionedMap {
 
 impl VersionedMap {
     fn obtain(path: String, capacity: u64, epochs_path: String, max_pins: u64, open: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a map holds at least one entry"));
-        }
-        if max_pins < 1 {
-            return Err(arg_err("at least one reader must be able to pin"));
-        }
         let cap = size(capacity, "the capacity")?;
         let pins = size(max_pins, "the pin count")?;
         let inner = if open { VersionedBTreeMap::open(&path, cap, &epochs_path, pins) } else { VersionedBTreeMap::create(&path, cap, &epochs_path, pins) }
@@ -1149,13 +1130,13 @@ pub struct NewSubEthaVersionedMap {
     pub path: String,
     /// How many entries the map holds, counting the ones marked as no
     /// longer current.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The file the epochs live in, which other structures may share.
     #[param(mandatory, position = 2)]
     pub epochs_path: String,
     /// How many readers may scan at once; sixteen when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -1180,13 +1161,13 @@ pub struct OpenSubEthaVersionedMap {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many entries the map holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The file the epochs live in.
     #[param(mandatory, position = 2)]
     pub epochs_path: String,
     /// How many readers may scan at once; sixteen when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -1307,19 +1288,11 @@ pub struct LanedMap {
 
 impl LanedMap {
     fn obtain(directory: String, lanes: u64, nodes_per_lane: u64, max_pins: u64, open: bool) -> PsResult<Self> {
-        if lanes < 1 {
-            return Err(arg_err("a laned map has at least one lane"));
-        }
-        if nodes_per_lane < 1 {
-            return Err(arg_err("a lane holds at least one entry"));
-        }
-        if max_pins < 1 {
-            return Err(arg_err("at least one reader must be able to pin"));
-        }
         let l = size(lanes, "the lane count")?;
         let n = size(nodes_per_lane, "the lane size")?;
         let p = size(max_pins, "the pin count")?;
-        let inner = if open { LanedVersionedMap::open(&directory, l, n, p) } else { LanedVersionedMap::create(&directory, l, n, p) }.map_err(laned_err)?;
+        let inner = if open { LanedVersionedMap::open(&directory, l, n, p) } else { LanedVersionedMap::create(&directory, l, n, p) }
+            .map_err(|e| open_err("the laned map", &directory, e))?;
         Ok(Self { directory, lanes, inner: Arc::new(inner) })
     }
 
@@ -1426,14 +1399,14 @@ pub struct NewSubEthaLanedMap {
     #[param(mandatory, position = 0)]
     pub directory: String,
     /// How many lanes; four when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub lanes: Option<u64>,
     /// How many entries each lane holds; 256 when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub nodes_per_lane: Option<u64>,
     /// How many readers may scan at once across every lane; sixteen
     /// when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -1457,13 +1430,13 @@ pub struct OpenSubEthaLanedMap {
     #[param(mandatory, position = 0)]
     pub directory: String,
     /// How many lanes; four when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub lanes: Option<u64>,
     /// How many entries each lane holds; 256 when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub nodes_per_lane: Option<u64>,
     /// How many readers may scan at once; sixteen when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_pins: Option<u64>,
 }
 
@@ -1625,6 +1598,403 @@ impl LanedPin {
     }
 }
 
+/// A conflict is an error named SubEthaWriteConflict, naming the epoch
+/// whose version refused the write; every other failure is an operation
+/// error.
+fn index_err(what: &str, e: IndexError) -> PsError {
+    match e {
+        e @ IndexError::Conflict { .. } => PsError::new(ErrorCategory::WriteError, "SubEthaWriteConflict", format!("{what}: {e}")),
+        other => op_err(what, other),
+    }
+}
+
+/// Lend `f` the pin `pin` holds and the ticket `own` holds, when there is
+/// one, each under its object's gate.
+fn with_held<R>(
+    pin: &PsProxy<IndexPin>,
+    own: Option<&PsProxy<IndexTicket>>,
+    f: impl FnOnce(&SubethaPinGuard<'static>, Option<&SubethaEpochTicket<'static>>) -> PsResult<R>,
+) -> PsResult<R> {
+    pin.with(|p| {
+        let at = p.guard()?;
+        match own {
+            Some(ticket) => ticket.with(|t| f(at, Some(t.guard()?)))?,
+            None => f(at, None),
+        }
+    })?
+}
+
+/// An ordered map any number of threads and processes write at once,
+/// keeping every version of a key that a pinned reader can still need.
+///
+/// Keys and values are both unsigned integers here, as in the other
+/// versioned maps. A statement takes a pin and then a ticket, writes under
+/// the ticket, reads at the pin, and publishes the ticket when it is done,
+/// so everything it wrote appears at once. One compare-and-swap decides
+/// each write, and a writer that loses is refused rather than made to
+/// wait: a key whose newest version was born after the pin by another
+/// epoch is an error named SubEthaWriteConflict, naming that epoch. A pin
+/// or ticket from another index over the same epochs file works here too,
+/// which is how one ticket stamps several structures.
+#[psclass(name = "SubEtha.VersionedIndex", mode = proxy)]
+pub struct VersionedIndex {
+    /// The file the index lives in.
+    pub path: String,
+    /// The file its epochs live in, which other structures may share.
+    pub epochs_path: String,
+    #[psfield(skip)]
+    inner: Arc<SharedVersionedIndex<u64, u64>>,
+}
+
+impl VersionedIndex {
+    fn obtain(path: String, epochs_path: String, max_pins: u64, chunk_bits: u32, open: bool) -> PsResult<Self> {
+        let pins = size(max_pins, "the pin count")?;
+        let built = if open {
+            SharedVersionedIndex::open(&path, &epochs_path, pins)
+        } else {
+            SharedVersionedIndex::create_with_chunks(&path, &epochs_path, pins, chunk_bits)
+        };
+        let inner = built.map_err(|e| {
+            let file = if matches!(e, IndexError::Epochs(_)) { &epochs_path } else { &path };
+            open_err("the versioned index", file, e)
+        })?;
+        Ok(Self { path, epochs_path, inner: Arc::new(inner) })
+    }
+
+    /// The index borrowed for as long as the shared handle lives, which
+    /// every holder of the borrow also holds.
+    fn borrowed(&self) -> &'static SharedVersionedIndex<u64, u64> {
+        unsafe { &*Arc::as_ptr(&self.inner) }
+    }
+
+    /// Write `value`, or a deletion for `None`, in the statement `ticket`
+    /// and `pin` hold.
+    fn stamp(&self, key: u64, value: Option<u64>, ticket: &PsProxy<IndexTicket>, pin: &PsProxy<IndexPin>) -> PsResult<()> {
+        ticket.with(|t| {
+            let held = t.guard()?;
+            pin.with(|p| self.inner.write(key, value, held, p.guard()?).map_err(|e| index_err("writing", e)))?
+        })?
+    }
+}
+
+/// The operations of a `SubEtha.VersionedIndex`.
+#[psmethods]
+impl VersionedIndex {
+    /// Takes a pin, fixing the epoch a statement reads at. A statement
+    /// takes it before its ticket; release it when the statement ends, or
+    /// reclaiming cannot move past it.
+    pub fn pin(&self) -> PsResult<IndexPin> {
+        let guard = self.borrowed().epochs().pin().map_err(|e| op_err("taking a pin", e))?;
+        Ok(IndexPin { guard: Some(guard), _index: Arc::clone(&self.inner) })
+    }
+
+    /// Takes a ticket, reserving the epoch a statement's writes are
+    /// stamped with. None of them is seen until it publishes.
+    pub fn begin(&self) -> PsResult<IndexTicket> {
+        let guard = self.borrowed().epochs().begin().map_err(|e| op_err("taking a ticket", e))?;
+        Ok(IndexTicket { guard: Some(guard), _index: Arc::clone(&self.inner) })
+    }
+
+    /// Makes `value` current for `key` in the statement holding `ticket`,
+    /// whose snapshot is `pin`. A second write under the same ticket
+    /// replaces its own version. An error named SubEthaWriteConflict means
+    /// the key's newest version was born after the pin by another epoch.
+    pub fn write(&self, key: u64, value: u64, ticket: PsProxy<IndexTicket>, pin: PsProxy<IndexPin>) -> PsResult<()> {
+        self.stamp(key, Some(value), &ticket, &pin)
+    }
+
+    /// Deletes `key` in the statement holding `ticket`, whose snapshot is
+    /// `pin`: a version with no value, which a reader pinned earlier steps
+    /// past. Deleting a version the ticket wrote leaves a deletion when that
+    /// version superseded a value, and otherwise puts the key back as it was
+    /// before the ticket wrote it. SubEthaWriteConflict as for Write.
+    pub fn delete(&self, key: u64, ticket: PsProxy<IndexTicket>, pin: PsProxy<IndexPin>) -> PsResult<()> {
+        self.stamp(key, None, &ticket, &pin)
+    }
+
+    /// Takes back what `epoch` wrote to `key`: its version goes and the one
+    /// it superseded is current again. False when the key's newest version
+    /// is not `epoch`'s: once a later version supersedes it, it is history
+    /// a reader may already have seen, and it stays.
+    pub fn void(&self, key: u64, epoch: u64) -> PsResult<bool> {
+        self.inner.void(&key, epoch).map_err(|e| index_err("voiding a version", e))
+    }
+
+    /// Takes back everything `epoch` wrote, key by key, from the write list
+    /// of the ticket holding it, and returns how many keys gave a version
+    /// back. This is how a statement refused with SubEthaWriteConflict
+    /// takes back its own writes, and how the epoch of a dead ticket, which
+    /// DeadTickets names, is taken back before FreeDeadTicket releases its
+    /// slot.
+    pub fn void_epoch(&self, epoch: u64) -> PsResult<u64> {
+        self.inner.void_epoch(epoch).map(|n| n as u64).map_err(|e| index_err("voiding an epoch", e))
+    }
+
+    /// The value of `key` the statement reading at `pin` sees, or the one
+    /// its own ticket `own` wrote; `$null` when it sees none.
+    pub fn get_at(&self, key: u64, pin: PsProxy<IndexPin>, own: Option<PsProxy<IndexTicket>>) -> PsResult<Option<u64>> {
+        with_held(&pin, own.as_ref(), |at, mine| self.inner.get_at(&key, at, mine).map_err(|e| index_err("reading", e)))
+    }
+
+    /// The entries the statement reading at `pin` sees from `low` to
+    /// `high`, both inclusive and `$null` for no bound there, those its own
+    /// ticket `own` wrote included, in key order, and the last key examined
+    /// when `limit` (1024 when absent) versions examined stopped the walk
+    /// short of the end. The next page passes that key plus one as `low`;
+    /// `$null` in its place means the range is exhausted. A key's versions
+    /// are never split across two pages, every page examines at least one
+    /// key, and bounds that cross read as no rows.
+    pub fn range_at(
+        &self,
+        pin: PsProxy<IndexPin>,
+        low: Option<u64>,
+        high: Option<u64>,
+        limit: Option<u64>,
+        own: Option<PsProxy<IndexTicket>>,
+    ) -> PsResult<Scan> {
+        let limit = size(limit.unwrap_or(1024), "the limit")?;
+        with_held(&pin, own.as_ref(), |at, mine| {
+            let (pairs, resume_from) = self
+                .inner
+                .range_at(bound_of(&low), bound_of(&high), limit, at, mine)
+                .map_err(|e| index_err("reading a range", e))?;
+            Ok(Scan { entries: entries(pairs), resume_from })
+        })
+    }
+
+    /// Whether any key from `low` to `high` gained a version after `since`
+    /// from an epoch other than the one of `own`, a deletion included: what
+    /// a statement validates for each range it read before it publishes.
+    /// `pin` is held for the walk rather than read.
+    pub fn changed_since(
+        &self,
+        pin: PsProxy<IndexPin>,
+        since: u64,
+        low: Option<u64>,
+        high: Option<u64>,
+        own: Option<PsProxy<IndexTicket>>,
+    ) -> PsResult<bool> {
+        with_held(&pin, own.as_ref(), |at, mine| {
+            self.inner
+                .changed_since(bound_of(&low), bound_of(&high), since, mine, at)
+                .map_err(|e| index_err("checking a range", e))
+        })
+    }
+
+    /// Drops every version superseded at or below the epoch table's
+    /// reclaim horizon and every key whose newest version is a deletion at
+    /// or below it, and returns how many versions holding a value went. A
+    /// held pin keeps the horizon where it is, so what it can still see
+    /// stays.
+    pub fn sweep(&self) -> PsResult<u64> {
+        self.inner.sweep().map(|n| n as u64).map_err(|e| index_err("sweeping", e))
+    }
+
+    /// The versions held, current and superseded, deletions included. It
+    /// walks every key.
+    pub fn version_count(&self) -> PsResult<u64> {
+        self.inner.version_count().map(|n| n as u64).map_err(|e| index_err("counting versions", e))
+    }
+
+    /// The keys whose newest version holds a value. It walks every key.
+    pub fn live_count(&self) -> PsResult<u64> {
+        self.inner.live_count().map(|n| n as u64).map_err(|e| index_err("counting keys", e))
+    }
+
+    /// The published epoch, held one below any open ticket's: the `since`
+    /// a statement records before it reads, for ChangedSince.
+    pub fn now(&self) -> PsResult<u64> {
+        Ok(self.inner.epochs().now())
+    }
+
+    /// The epochs of tickets whose holders are gone: statements that will
+    /// never publish, each taken back with VoidEpoch.
+    pub fn dead_tickets(&self) -> PsResult<Vec<u64>> {
+        Ok(self.inner.epochs().dead_tickets())
+    }
+
+    /// Releases a dead holder's ticket once VoidEpoch has taken its epoch
+    /// back. True when one was freed; a live holder's ticket is left
+    /// alone.
+    pub fn free_dead_ticket(&self, epoch: u64) -> PsResult<bool> {
+        Ok(self.inner.epochs().free_dead_ticket(epoch))
+    }
+}
+
+/// Obtains the versioned index at Path with its epochs at EpochsPath,
+/// creating either that does not exist.
+///
+/// # Examples
+///
+/// `$index = New-SubEthaVersionedIndex -Path C:\ipc\vindex -EpochsPath C:\ipc\epochs`
+#[cmdlet(verb = "New", noun = "SubEthaVersionedIndex", alias = "New-SEVersionedIndex", output = ["SubEtha.VersionedIndex"])]
+#[derive(Default)]
+pub struct NewSubEthaVersionedIndex {
+    /// The file the index lives in; its chunk files sit beside it.
+    #[param(mandatory, position = 0)]
+    pub path: String,
+    /// The file the epochs live in, which other structures may share.
+    #[param(mandatory, position = 1)]
+    pub epochs_path: String,
+    /// How many pins, and as many tickets, may be held at once; sixteen
+    /// when absent.
+    #[param(validate_range(1, 9223372036854775807))]
+    pub max_pins: Option<u64>,
+    /// The log2 of the slots each chunk file holds, 4 to 20; sixteen when
+    /// absent.
+    #[param]
+    pub chunk_bits: Option<u32>,
+}
+
+impl Cmdlet for NewSubEthaVersionedIndex {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let path = full_path(ps, &self.path)?;
+        let epochs = full_path(ps, &self.epochs_path)?;
+        ps.write(VersionedIndex::obtain(path, epochs, self.max_pins.unwrap_or(16), self.chunk_bits.unwrap_or(DEFAULT_CHUNK_BITS), false)?)
+    }
+}
+
+/// Attaches to the versioned index at Path, which must exist with the pin
+/// count it was made with.
+///
+/// # Examples
+///
+/// `$index = Open-SubEthaVersionedIndex -Path C:\ipc\vindex -EpochsPath C:\ipc\epochs`
+#[cmdlet(verb = "Open", noun = "SubEthaVersionedIndex", alias = "Open-SEVersionedIndex", output = ["SubEtha.VersionedIndex"])]
+#[derive(Default)]
+pub struct OpenSubEthaVersionedIndex {
+    /// The file the index lives in.
+    #[param(mandatory, position = 0)]
+    pub path: String,
+    /// The file the epochs live in.
+    #[param(mandatory, position = 1)]
+    pub epochs_path: String,
+    /// How many pins the epochs were made to hold; sixteen when absent.
+    #[param(validate_range(1, 9223372036854775807))]
+    pub max_pins: Option<u64>,
+}
+
+impl Cmdlet for OpenSubEthaVersionedIndex {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let path = full_path(ps, &self.path)?;
+        let epochs = full_path(ps, &self.epochs_path)?;
+        ps.write(VersionedIndex::obtain(path, epochs, self.max_pins.unwrap_or(16), DEFAULT_CHUNK_BITS, true)?)
+    }
+}
+
+/// Removes every file of the versioned index at Path: its main file and
+/// each chunk file beside it, and writes how many were removed and how
+/// many were not there. The epochs file stays, since other structures
+/// may stamp through it. A removal the operating system refuses is an
+/// error naming the first file refused.
+///
+/// # Examples
+///
+/// `Remove-SubEthaVersionedIndex -Path C:\ipc\vindex`
+#[cmdlet(verb = "Remove", noun = "SubEthaVersionedIndex", supports_should_process, alias = "Remove-SEVersionedIndex", output = ["SubEtha.UnlinkReport"])]
+#[derive(Default)]
+pub struct RemoveSubEthaVersionedIndex {
+    /// The file the index lives in; its chunk files sit beside it.
+    #[param(mandatory, position = 0)]
+    pub path: String,
+}
+
+impl Cmdlet for RemoveSubEthaVersionedIndex {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let path = full_path(ps, &self.path)?;
+        if !ps.should_process(&path, "Remove the index's files")? {
+            return Ok(());
+        }
+        ps.write(unlinked("the index's files", RawSharedVersionedIndex::unlink(&path))?)
+    }
+}
+
+/// One fixed epoch for a statement to read a versioned index at. A pin held
+/// open stops reclaiming, so release it when done; disposing or collecting
+/// the object does that too.
+#[psclass(name = "SubEtha.IndexPin", mode = proxy)]
+pub struct IndexPin {
+    /// Declared first so it is dropped first, for the reason the slab pin
+    /// gives.
+    #[psfield(skip)]
+    guard: Option<SubethaPinGuard<'static>>,
+    /// The index this came from, kept alive for as long as the pin is.
+    #[psfield(skip)]
+    _index: Arc<SharedVersionedIndex<u64, u64>>,
+}
+
+impl IndexPin {
+    fn guard(&self) -> PsResult<&SubethaPinGuard<'static>> {
+        self.guard.as_ref().ok_or_else(|| given_back("pin"))
+    }
+}
+
+/// The operations of a `SubEtha.IndexPin`.
+#[psmethods]
+impl IndexPin {
+    /// The epoch this pin fixed.
+    pub fn epoch(&self) -> PsResult<u64> {
+        Ok(self.guard()?.epoch())
+    }
+
+    /// Whether the pin is still held.
+    pub fn held(&self) -> PsResult<bool> {
+        Ok(self.guard.is_some())
+    }
+
+    /// Gives the pin back now rather than when the object goes. Calling it
+    /// twice is harmless.
+    pub fn release(&mut self) -> PsResult<()> {
+        self.guard = None;
+        Ok(())
+    }
+}
+
+/// One statement's writes to a versioned index: the epoch each is stamped
+/// with, none seen until the ticket publishes. Disposing or collecting the
+/// object publishes it too, so a statement that must not be seen takes
+/// back what it wrote with VoidEpoch first.
+#[psclass(name = "SubEtha.IndexTicket", mode = proxy)]
+pub struct IndexTicket {
+    /// Declared first so it is dropped first, for the reason the slab pin
+    /// gives.
+    #[psfield(skip)]
+    guard: Option<SubethaEpochTicket<'static>>,
+    /// The index this came from, kept alive for as long as the ticket is.
+    #[psfield(skip)]
+    _index: Arc<SharedVersionedIndex<u64, u64>>,
+}
+
+impl IndexTicket {
+    fn guard(&self) -> PsResult<&SubethaEpochTicket<'static>> {
+        self.guard
+            .as_ref()
+            .ok_or_else(|| PsError::new(ErrorCategory::InvalidOperation, "SubEthaPublished", "this ticket has been published".to_string()))
+    }
+}
+
+/// The operations of a `SubEtha.IndexTicket`.
+#[psmethods]
+impl IndexTicket {
+    /// The epoch this statement's writes are stamped with.
+    pub fn epoch(&self) -> PsResult<u64> {
+        Ok(self.guard()?.epoch())
+    }
+
+    /// Whether the ticket is still open.
+    pub fn held(&self) -> PsResult<bool> {
+        Ok(self.guard.is_some())
+    }
+
+    /// Publishes now rather than when the object goes: every write under
+    /// the ticket is seen by every pin taken from now on, all at once.
+    /// Calling it twice is harmless.
+    pub fn publish(&mut self) -> PsResult<()> {
+        self.guard = None;
+        Ok(())
+    }
+}
+
 /// The shape traffic between participants takes.
 #[psenum(name = "SubEtha.Topology")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1680,9 +2050,6 @@ pub struct TopologyMap {
 
 impl TopologyMap {
     fn obtain(path: String, participants: u64, fan_out: Option<u32>, fan_in: Option<u32>, open: bool, reset: bool) -> PsResult<Self> {
-        if participants < 1 {
-            return Err(arg_err("a topology has at least one participant"));
-        }
         let n = size(participants, "the participant count")?;
         let out = fan_out.unwrap_or(DEFAULT_FAN_OUT_THRESHOLD);
         let in_ = fan_in.unwrap_or(DEFAULT_FAN_IN_THRESHOLD);
@@ -1800,7 +2167,7 @@ pub struct NewSubEthaTopologyMap {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many participants there are, numbered from zero.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub participants: u64,
     /// Places a participant must send to before it counts as one to
     /// many.
@@ -1836,7 +2203,7 @@ pub struct OpenSubEthaTopologyMap {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many participants there are.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub participants: u64,
 }
 
@@ -1882,9 +2249,6 @@ pub struct Graph {
 
 impl Graph {
     fn obtain(path: String, max_nodes: u64, max_edges: u64, open: bool) -> PsResult<Self> {
-        if max_nodes < 1 || max_edges < 1 {
-            return Err(arg_err("a graph holds at least one node and one edge"));
-        }
         let n = size(max_nodes, "the node count")?;
         let e = size(max_edges, "the edge count")?;
         let inner = if open { SharedGraph::open(&path, n, e) } else { SharedGraph::create(&path, n, e) }.map_err(|e| open_err("the graph", &path, e))?;
@@ -1995,10 +2359,10 @@ pub struct NewSubEthaGraph {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many nodes it can hold.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub max_nodes: u64,
     /// How many edges it can hold.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub max_edges: u64,
 }
 
@@ -2022,10 +2386,10 @@ pub struct OpenSubEthaGraph {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many nodes it can hold.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub max_nodes: u64,
     /// How many edges it can hold.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub max_edges: u64,
 }
 
@@ -2074,13 +2438,15 @@ pub struct OpCounts {
     pub lookups: u64,
 }
 
-/// A set that changes how it stores itself as it grows.
+/// A set that can change how it stores itself as it grows.
 ///
 /// A small set is a plain list, which is the fastest thing to walk when
 /// there is little to walk. Past a point walking costs more than
-/// hashing does, and the set moves itself to a map. Strategy says which
-/// it is using now, and MigrateTo moves it by hand. The set lives in
-/// files beside the path given, one per way of storing it.
+/// hashing does, and the set is better as a map. Strategy says which it
+/// is using now, OpCounts what it has been asked, and MigrateTo moves
+/// it. Any number of threads and processes add to it at once, and none
+/// waits on another. The set lives in files beside the path given: a
+/// state file, and a table for each way of storing it.
 #[psclass(name = "SubEtha.Universal", mode = proxy)]
 pub struct Universal {
     /// The path the set's files sit beside.
@@ -2093,9 +2459,6 @@ pub struct Universal {
 
 impl Universal {
     fn obtain(path: String, capacity: u64, open: bool, reset: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("a set holds at least one value"));
-        }
         let cap = size(capacity, "the capacity")?;
         let inner = if reset {
             SharedUniversal::reset(&path, cap)
@@ -2118,17 +2481,22 @@ impl Universal {
         observe(Arc::clone(&self.inner), policy)
     }
 
-    /// Adds `value`.
-    pub fn insert(&self, value: u64) -> PsResult<()> {
+    /// Adds `value`: true when it was new, false when the set already
+    /// held it. Of several holders adding one value at once, in any
+    /// processes, exactly one is told it was new.
+    pub fn insert(&self, value: u64) -> PsResult<bool> {
         self.inner.insert(value).map_err(|e| op_err("inserting", e))
     }
 
-    /// Adds a run of values in one call.
+    /// Adds a run of values in one call, and returns how many were new.
     pub fn insert_many(&self, values: Vec<u64>) -> PsResult<u64> {
-        for value in &values {
-            self.inner.insert(*value).map_err(|e| op_err("inserting", e))?;
+        let mut added = 0;
+        for value in values {
+            if self.inner.insert(value).map_err(|e| op_err("inserting", e))? {
+                added += 1;
+            }
         }
-        Ok(values.len() as u64)
+        Ok(added)
     }
 
     /// Whether `value` is in the set.
@@ -2155,7 +2523,8 @@ impl Universal {
         self.inner.len().map(|n| n as u64).map_err(|e| op_err("reading", e))
     }
 
-    /// Removes every value.
+    /// Removes every value. The set keeps the way of storing itself it
+    /// had, and Version steps as for a migration.
     pub fn clear(&self) -> PsResult<()> {
         self.inner.clear().map_err(|e| op_err("clearing", e))
     }
@@ -2165,27 +2534,30 @@ impl Universal {
         Ok(SetStrategy::from_rust(self.inner.strategy()))
     }
 
-    /// Steps each time the set moves to another way of storing itself,
-    /// so a holder can tell that what it read the shape of has changed.
-    pub fn migrations(&self) -> PsResult<u32> {
+    /// Steps each time the set migrates or is cleared, so a holder that
+    /// reads it before and after a look at the set can tell whether the
+    /// set moved underneath.
+    pub fn version(&self) -> PsResult<u32> {
         Ok(self.inner.strategy_version())
     }
 
-    /// Steps only when Migrations runs past what a thirty-two bit count
+    /// Steps only when Version runs past what a thirty-two bit count
     /// holds and starts again. A holder comparing what it saw before
-    /// has to compare this and Migrations together.
+    /// has to compare this and Version together.
     pub fn generation(&self) -> PsResult<u16> {
         Ok(self.inner.strategy_generation())
     }
 
-    /// Moves the set to `strategy` by hand. Moving it to where it
-    /// already is does nothing.
+    /// Moves the set to `strategy`, carrying every value across. Moving
+    /// it to where it already is does nothing. When another holder moves
+    /// the set first, that move is finished and this fails, naming the
+    /// state that stands.
     pub fn migrate_to(&self, strategy: SetStrategy) -> PsResult<()> {
         self.inner.migrate_to(strategy.rust()).map_err(|e| op_err("migrating", e))
     }
 
-    /// How many inserts and lookups have been made, which is what the
-    /// set weighs when deciding to move itself.
+    /// How many inserts and lookups every holder has made: what a caller
+    /// deciding whether to move the set weighs.
     pub fn op_counts(&self) -> PsResult<OpCounts> {
         let (inserts, lookups) = self.inner.op_histogram();
         Ok(OpCounts { inserts, lookups })
@@ -2193,8 +2565,9 @@ impl Universal {
 }
 
 /// Obtains the self-storing set beside Path holding Capacity values,
-/// creating it when the files do not exist; with Reset, empties it and
-/// remakes it at that capacity.
+/// creating it when the files do not exist; with Reset, removes every
+/// table and starts an empty set at that capacity, for a caller that
+/// knows nobody else holds the set.
 ///
 /// # Examples
 ///
@@ -2206,9 +2579,9 @@ pub struct NewSubEthaUniversal {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many values it holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
-    /// Empty the set and remake it at this capacity.
+    /// Remove every table and start an empty set at this capacity.
     #[param]
     pub reset: bool,
 }
@@ -2233,7 +2606,7 @@ pub struct OpenSubEthaUniversal {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many values it holds at most.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
 }
 
@@ -2241,6 +2614,33 @@ impl Cmdlet for OpenSubEthaUniversal {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
         ps.write(Universal::obtain(path, self.capacity, true, false)?)
+    }
+}
+
+/// Removes every file of the set beside Path: its state file and each
+/// table, and writes how many were removed and how many were not there.
+/// A removal the operating system refuses is an error naming the first
+/// file refused. A set still open keeps its mapping until it is
+/// disposed.
+///
+/// # Examples
+///
+/// `Remove-SubEthaUniversal -Path C:\ipc\universal`
+#[cmdlet(verb = "Remove", noun = "SubEthaUniversal", supports_should_process, alias = "Remove-SEUniversal", output = ["SubEtha.UnlinkReport"])]
+#[derive(Default)]
+pub struct RemoveSubEthaUniversal {
+    /// The path the set's files sit beside.
+    #[param(mandatory, position = 0)]
+    pub path: String,
+}
+
+impl Cmdlet for RemoveSubEthaUniversal {
+    fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
+        let path = full_path(ps, &self.path)?;
+        if !ps.should_process(&path, "Remove the set's files")? {
+            return Ok(());
+        }
+        ps.write(unlinked("the set's files", SharedUniversal::<u64>::unlink(&path))?)
     }
 }
 
@@ -2282,7 +2682,7 @@ impl Tower {
         let cap = size(capacity, "the capacity")?;
         let vs = size(value_size, "the value size")?;
         let inner = if open { RawKTower::open(&path, cap, vs, &levels) } else { RawKTower::create(&path, cap, vs, &levels) }
-            .map_err(|e| tower_err("opening the tower", e))?;
+            .map_err(|e| tower_err(&format!("cannot obtain the tower at {path}"), e))?;
         Ok(Self { path, depth: inner.depth() as u64, value_size, inner })
     }
 }

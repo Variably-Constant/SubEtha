@@ -28,7 +28,7 @@ use crate::shared_ring::{RingError, SharedRing};
 pub const DEFAULT_GRACE_EPOCHS: u64 = 1;
 
 /// Report from one watchdog scan.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ReclaimReport {
     /// Slot index -> last snapshot of a dead process whose
     /// in-flight bits should be reclaimed.

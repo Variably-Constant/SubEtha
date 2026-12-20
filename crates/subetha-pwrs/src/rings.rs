@@ -9,8 +9,16 @@ use std::sync::Arc;
 use pwrs::prelude::*;
 
 use subetha_cxc::adaptive_ring::{
-    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, SCAN_INTERVAL_DEFAULT_US,
+    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, RingItem as SubethaRingItem, SCAN_INTERVAL_DEFAULT_US,
 };
+use subetha_cxc::blocking_adaptive_ring::{BlockingAdaptiveRing, MAX_WAITERS_DEFAULT};
+use subetha_cxc::blocking_broadcast_ring::BlockingBroadcastRing;
+use subetha_cxc::blocking_capacity_ring::BlockingCapacityRing;
+use subetha_cxc::blocking_deque::BlockingDeque;
+use subetha_cxc::blocking_locale_ring::BlockingLocaleRing;
+use subetha_cxc::blocking_stack::BlockingStack;
+use subetha_cxc::blocking_spsc_ring::BlockingError;
+use subetha_cxc::frame_ring::{FrameClass, LayoutHint};
 use subetha_cxc::capacity_adaptive_ring::{
     CapacityAdaptiveRing, CapacityAdaptiveRingSidecar, DefaultCapacityPolicy,
 };
@@ -29,7 +37,7 @@ use subetha_cxc::shared_ring::{Consumer, Producer, RingError, SharedRingSpsc};
 use subetha_cxc::shared_treiber_stack::StackError;
 use subetha_cxc::spsc_ring::{SpscRingCore, SPSC_PAYLOAD_BYTES};
 
-use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, power_of_two, size, StampedItem};
+use crate::common::{arg_err, assert_send, bytes, full_path, not_a_frame_err, op_err, open_err, optional_duration, out_bytes, power_of_two, power_of_two_count, ring_capacity, size, StampedItem};
 use crate::primitives::layout;
 use crate::sidecar::{observe, scan_cadence, Registration};
 
@@ -168,6 +176,30 @@ fn push_packed(data: &PsObject, item_len: u64, mut push: impl FnMut(&[u8]) -> Ps
     Ok(pushed)
 }
 
+/// The error for a wait that failed while `doing`: `SubEthaClosed` when a
+/// `SubEtha.RingCloser` ended it, so a script tells a stop it asked for
+/// from a fault, and `SubEthaOperation` for anything else.
+fn wait_err(doing: &str, e: BlockingError) -> PsError {
+    match e {
+        BlockingError::Closed => PsError::new(ErrorCategory::OperationStopped, "SubEthaClosed", format!("{doing}: the wait was ended by its ring's closer")),
+        other => op_err(doing, other),
+    }
+}
+
+/// Receives one item through `recv`, which fills a place of `slot` bytes
+/// and answers the length or nothing, into the front of `buffer`, the
+/// caller's own `byte[]`: the length `recv` answers, or `$null` when none
+/// is waiting. A `buffer` shorter than `slot`, the ring's largest item, is
+/// refused before anything is taken, so no item is lost to a short one.
+fn receive_into(buffer: &mut PsArrayMut<u8>, slot: usize, recv: impl FnOnce(&mut [u8]) -> PsResult<Option<usize>>) -> PsResult<Option<u64>> {
+    let mut view = buffer.pin()?;
+    let held = view.len();
+    let Some(front) = view.get_mut(..slot) else {
+        return Err(arg_err(format!("the buffer holds {held} bytes where the ring's largest item takes {slot}")));
+    };
+    Ok(recv(front)?.map(|n| n as u64))
+}
+
 /// Pops through `pop`, which fills a buffer and answers the length or
 /// nothing, up to `max_items` times, and returns a `byte[]` per item.
 fn pop_each(max_items: u64, slot: usize, mut pop: impl FnMut(&mut [u8]) -> PsResult<Option<usize>>) -> PsResult<Vec<PsObject>> {
@@ -208,6 +240,30 @@ pub struct PackedItems {
     pub count: u64,
     /// The items, one slot width each, a `byte[]`.
     pub bytes: PsObject,
+}
+
+/// An item `RecvAny` took off an adaptive ring, and which kind it was.
+#[psclass(name = "SubEtha.RingItem")]
+#[derive(Clone, Default)]
+pub struct RingItem {
+    /// `Plain` for an item sent with `Send`, `FrameInline` or
+    /// `FrameOffset` for a frame sent with `SendFrame`, by the way it
+    /// travelled.
+    pub kind: String,
+    /// The item's bytes, a `byte[]`: a plain item's slot payload, or a
+    /// frame's payload.
+    pub bytes: PsObject,
+}
+
+impl RingItem {
+    fn new(item: SubethaRingItem, data: &[u8]) -> PsResult<Self> {
+        let kind = match item {
+            SubethaRingItem::Plain => "Plain",
+            SubethaRingItem::Frame(FrameClass::Inline) => "FrameInline",
+            SubethaRingItem::Frame(FrameClass::Offset) => "FrameOffset",
+        };
+        Ok(Self { kind: kind.to_string(), bytes: out_bytes(data)? })
+    }
 }
 
 /// A single-producer single-consumer ring in a file two processes map.
@@ -355,16 +411,21 @@ pub struct BroadcastRing {
     pub capacity: u64,
     /// The bytes one slot carries; a longer item is refused.
     pub payload_size: u64,
+    /// The ring with the two wakers beside its file. Every push and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
     #[psfield(skip)]
-    inner: Arc<SharedBroadcastRing>,
+    inner: BlockingBroadcastRing,
 }
 
 impl BroadcastRing {
     fn obtain(path: String, capacity: u64, open: bool) -> PsResult<Self> {
         let slots = size(capacity, "the capacity")?;
-        let inner = if open { SharedBroadcastRing::open(&path, slots) } else { SharedBroadcastRing::create(&path, slots) }
+        let ring = if open { SharedBroadcastRing::open(&path, slots) } else { SharedBroadcastRing::create(&path, slots) }
             .map_err(|e| open_err("the broadcast ring", &path, e))?;
-        Ok(Self { path, capacity, payload_size: BROADCAST_PAYLOAD_BYTES as u64, inner: Arc::new(inner) })
+        let inner = BlockingBroadcastRing::beside_file(Arc::new(ring), &path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("the broadcast ring's wakers", &path, e))?;
+        Ok(Self { path, capacity, payload_size: BROADCAST_PAYLOAD_BYTES as u64, inner })
     }
 
     fn try_push(&self, item: &[u8]) -> PsResult<bool> {
@@ -390,16 +451,17 @@ impl BroadcastRing {
     /// Registers this ring with the process's sidecar, under `policy`
     /// when given one; see SubEtha.Registration.
     pub fn observe(&self, policy: Option<PsObject>) -> PsResult<Registration> {
-        observe(Arc::clone(&self.inner), policy)
+        observe(Arc::clone(self.inner.ring()), policy)
     }
 
     /// Takes a consumer position. Every registered consumer sees every
     /// item published after it registered.
     pub fn register_consumer(&self) -> PsResult<u64> {
-        self.inner.register_consumer().map(|c| c as u64).map_err(|e| op_err("registering a consumer", e))
+        self.inner.ring().register_consumer().map(|c| c as u64).map_err(|e| op_err("registering a consumer", e))
     }
 
-    /// Gives a consumer position back.
+    /// Gives a consumer position back, and a producer waiting for room
+    /// wakes.
     pub fn unregister_consumer(&self, consumer: u64) -> PsResult<()> {
         self.inner.unregister_consumer(size(consumer, "the consumer")?);
         Ok(())
@@ -425,7 +487,7 @@ impl BroadcastRing {
             return Err(arg_err("the timeout must be a number of seconds above zero"));
         }
         let want = size(want, "the consumer count")?;
-        let waited = self.inner.wait_for_consumers(
+        let waited = self.inner.ring().wait_for_consumers(
             want,
             std::time::Duration::from_secs_f64(timeout_seconds),
         );
@@ -445,17 +507,17 @@ impl BroadcastRing {
     /// up by this measure and saw none of it. Read ProducerPosition at
     /// the moment you register to learn how much you will never see.
     pub fn lag(&self, consumer: u64) -> PsResult<Option<u64>> {
-        Ok(self.inner.try_lag(size(consumer, "the consumer")?))
+        Ok(self.inner.ring().try_lag(size(consumer, "the consumer")?))
     }
 
     /// The position the producer has reached.
     pub fn producer_position(&self) -> PsResult<u64> {
-        Ok(self.inner.producer_position())
+        Ok(self.inner.ring().producer_position())
     }
 
     /// How many consumers are registered.
     pub fn active_consumers(&self) -> PsResult<u64> {
-        Ok(self.inner.active_consumer_count() as u64)
+        Ok(self.inner.ring().active_consumer_count() as u64)
     }
 
     /// Publishes one item. False means the ring was full.
@@ -479,6 +541,15 @@ impl BroadcastRing {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
+    }
+
+    /// The next item for `consumer` into the front of `buffer`, the
+    /// caller's own `byte[]`, making no array: the bytes written, the whole
+    /// slot `Recv` hands back, or `$null` when it has caught up with the
+    /// producer. `buffer` must hold the ring's largest item.
+    pub fn recv_into(&self, consumer: u64, mut buffer: PsArrayMut<u8>) -> PsResult<Option<u64>> {
+        let consumer = size(consumer, "the consumer")?;
+        receive_into(&mut buffer, BROADCAST_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
     }
 
     /// Up to `maxItems` for `consumer` in one call.
@@ -559,6 +630,11 @@ pub struct CapacityRing {
     pub managed: bool,
     #[psfield(skip)]
     inner: Arc<CapacityAdaptiveRing>,
+    /// The ring with the two wakers beside its files. Every send and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    #[psfield(skip)]
+    waiting: BlockingCapacityRing,
     #[psfield(skip)]
     sidecar: Option<CapacityAdaptiveRingSidecar>,
 }
@@ -566,10 +642,7 @@ pub struct CapacityRing {
 impl CapacityRing {
     #[allow(clippy::too_many_arguments)]
     fn obtain(path: String, capacity: u64, producers: u64, consumers: u64, stamped: bool, open: bool, managed: bool, scan_interval_us: Option<u64>) -> PsResult<Self> {
-        let slots = power_of_two(capacity)?;
-        if producers < 1 || consumers < 1 {
-            return Err(arg_err("a ring needs at least one producer and one consumer"));
-        }
+        let slots = size(capacity, "the capacity")?;
         let cadence = scan_cadence(managed, scan_interval_us, None, "capacity ring")?;
         let p = size(producers, "the producer count")?;
         let c = size(consumers, "the consumer count")?;
@@ -582,14 +655,16 @@ impl CapacityRing {
         }
         .map_err(|e| open_err("the ring", &path, e))?;
         let inner = Arc::new(inner);
+        let waiting = BlockingCapacityRing::beside_file(Arc::clone(&inner), &path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("the ring's wakers", &path, e))?;
         let sidecar = cadence.map(|every| {
             CapacityAdaptiveRingSidecar::spawn(Arc::clone(&inner), DefaultCapacityPolicy::default(), every)
         });
-        Ok(Self { path, max_producers: producers, max_consumers: consumers, stamped, managed: sidecar.is_some(), inner, sidecar })
+        Ok(Self { path, max_producers: producers, max_consumers: consumers, stamped, managed: sidecar.is_some(), inner, waiting, sidecar })
     }
 
     fn try_send(&self, producer: usize, item: &[u8]) -> PsResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(op_err("sending", e)),
@@ -597,7 +672,7 @@ impl CapacityRing {
     }
 
     fn try_recv(&self, consumer: usize, out: &mut [u8]) -> PsResult<Option<usize>> {
-        match self.inner.try_recv(consumer, out) {
+        match self.waiting.try_recv(consumer, out) {
             Ok(n) => Ok(Some(n)),
             Err(RingError::Empty) => Ok(None),
             Err(e) => Err(op_err("receiving", e)),
@@ -662,6 +737,15 @@ impl CapacityRing {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
+    }
+
+    /// The next item for `consumer` into the front of `buffer`, the
+    /// caller's own `byte[]`, making no array: the bytes written, the whole
+    /// slot `Recv` hands back, or `$null` when the ring is empty. `buffer`
+    /// must hold the ring's largest item.
+    pub fn recv_into(&self, consumer: u64, mut buffer: PsArrayMut<u8>) -> PsResult<Option<u64>> {
+        let consumer = size(consumer, "the consumer")?;
+        receive_into(&mut buffer, SPSC_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
     }
 
     /// Up to `maxItems` for `consumer` in one call.
@@ -739,13 +823,13 @@ pub struct NewSubEthaCapacityRing {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the ring holds, a power of two and at least two.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = ring_capacity)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// Put ordering stamps on the items, which is what OrderingMode and
     /// Inversions read. Stamps cost space and a write per item.
@@ -757,7 +841,7 @@ pub struct NewSubEthaCapacityRing {
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds. The
     /// library names no default for this ring.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -781,13 +865,13 @@ pub struct OpenSubEthaCapacityRing {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the ring holds, a power of two and at least two.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = ring_capacity)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// The ring was created with ordering stamps.
     #[param]
@@ -796,7 +880,7 @@ pub struct OpenSubEthaCapacityRing {
     #[param]
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -835,6 +919,11 @@ pub struct LocaleRing {
     pub managed: bool,
     #[psfield(skip)]
     inner: Arc<LocaleAdaptiveRing>,
+    /// The ring with the two wakers beside its files. Every send and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    #[psfield(skip)]
+    waiting: BlockingLocaleRing,
     #[psfield(skip)]
     sidecar: Option<LocaleAdaptiveRingSidecar>,
 }
@@ -842,10 +931,7 @@ pub struct LocaleRing {
 impl LocaleRing {
     #[allow(clippy::too_many_arguments)]
     fn obtain(path: String, capacity: u64, producers: u64, consumers: u64, stamped: bool, open: bool, managed: bool, scan_interval_us: Option<u64>) -> PsResult<Self> {
-        let slots = power_of_two(capacity)?;
-        if producers < 1 || consumers < 1 {
-            return Err(arg_err("a ring needs at least one producer and one consumer"));
-        }
+        let slots = size(capacity, "the capacity")?;
         let cadence = scan_cadence(managed, scan_interval_us, None, "locale ring")?;
         let p = size(producers, "the producer count")?;
         let c = size(consumers, "the consumer count")?;
@@ -858,14 +944,16 @@ impl LocaleRing {
         }
         .map_err(|e| open_err("the ring", &path, e))?;
         let inner = Arc::new(inner);
+        let waiting = BlockingLocaleRing::beside_file(Arc::clone(&inner), &path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("the ring's wakers", &path, e))?;
         let sidecar = cadence.map(|every| {
             LocaleAdaptiveRingSidecar::spawn(Arc::clone(&inner), DefaultLocalePolicy::default(), every)
         });
-        Ok(Self { path, capacity, max_producers: producers, max_consumers: consumers, stamped, managed: sidecar.is_some(), inner, sidecar })
+        Ok(Self { path, capacity, max_producers: producers, max_consumers: consumers, stamped, managed: sidecar.is_some(), inner, waiting, sidecar })
     }
 
     fn try_send(&self, producer: usize, item: &[u8]) -> PsResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(op_err("sending", e)),
@@ -873,7 +961,7 @@ impl LocaleRing {
     }
 
     fn try_recv(&self, consumer: usize, out: &mut [u8]) -> PsResult<Option<usize>> {
-        match self.inner.try_recv(consumer, out) {
+        match self.waiting.try_recv(consumer, out) {
             Ok(n) => Ok(Some(n)),
             Err(RingError::Empty) => Ok(None),
             Err(e) => Err(op_err("receiving", e)),
@@ -924,6 +1012,23 @@ impl LocaleRing {
         self.inner.register_consumer().map(|c| c as u64).map_err(|e| op_err("registering a consumer", e))
     }
 
+    /// Gives back a producer id RegisterProducer returned, on all three
+    /// backings. The id is handed out again; what the producer sent stays
+    /// until a consumer receives it.
+    pub fn unregister_producer(&self, producer: u64) -> PsResult<()> {
+        self.inner.unregister_producer(size(producer, "the producer")?);
+        Ok(())
+    }
+
+    /// Gives back a consumer id, on all three backings. The rings the
+    /// consumer owned pass to the consumers that remain, which wake if
+    /// they are waiting; the id is handed out again. An id past the
+    /// consumer table is ignored.
+    pub fn unregister_consumer(&self, consumer: u64) -> PsResult<()> {
+        self.inner.unregister_consumer(size(consumer, "the consumer")?);
+        Ok(())
+    }
+
     /// Sends one item as `producer`. False means the ring was full.
     pub fn send(&self, producer: u64, item: PsObject) -> PsResult<bool> {
         let item = bytes(&item)?;
@@ -946,6 +1051,15 @@ impl LocaleRing {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
+    }
+
+    /// The next item for `consumer` into the front of `buffer`, the
+    /// caller's own `byte[]`, making no array: the bytes written, the whole
+    /// slot `Recv` hands back, or `$null` when the ring is empty. `buffer`
+    /// must hold the ring's largest item.
+    pub fn recv_into(&self, consumer: u64, mut buffer: PsArrayMut<u8>) -> PsResult<Option<u64>> {
+        let consumer = size(consumer, "the consumer")?;
+        receive_into(&mut buffer, SPSC_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
     }
 
     /// Up to `maxItems` for `consumer` in one call.
@@ -999,13 +1113,13 @@ pub struct NewSubEthaLocaleRing {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the ring holds, a power of two and at least two.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = ring_capacity)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// Put ordering stamps on the items, which is what lets a
     /// migration preserve order across every sender.
@@ -1017,7 +1131,7 @@ pub struct NewSubEthaLocaleRing {
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds. The
     /// library names no default for this ring.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -1041,13 +1155,13 @@ pub struct OpenSubEthaLocaleRing {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many slots the ring holds, a power of two and at least two.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = ring_capacity)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// The ring was created with ordering stamps.
     #[param]
@@ -1056,7 +1170,7 @@ pub struct OpenSubEthaLocaleRing {
     #[param]
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -1093,6 +1207,12 @@ pub struct Ring {
     pub managed: bool,
     #[psfield(skip)]
     inner: Arc<AdaptiveRing>,
+    /// The ring with the two wakers and the notify record beside its
+    /// files. Every send and receive goes through it, an ordered
+    /// receiver's included, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    #[psfield(skip)]
+    waiting: Arc<BlockingAdaptiveRing>,
     #[psfield(skip)]
     sidecar: Option<AdaptiveRingSidecar>,
 }
@@ -1100,9 +1220,6 @@ pub struct Ring {
 impl Ring {
     #[allow(clippy::too_many_arguments)]
     fn obtain(path: String, capacity: u64, producers: u64, consumers: u64, stamps: Option<StampKind>, open: bool, managed: bool, scan_interval_us: Option<u64>) -> PsResult<Self> {
-        if producers < 1 || consumers < 1 {
-            return Err(arg_err("a ring needs at least one producer and one consumer"));
-        }
         let cadence = scan_cadence(managed, scan_interval_us, Some(SCAN_INTERVAL_DEFAULT_US), "ring")?;
         let slots = size(capacity, "the capacity")?;
         let p = size(producers, "the producer count")?;
@@ -1115,14 +1232,25 @@ impl Ring {
         };
         let stamps = ring.stamp_kind().map(StampKind::from_rust);
         let inner = Arc::new(ring);
+        let waiting = BlockingAdaptiveRing::beside_files(Arc::clone(&inner), &path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("the ring's wakers", &path, e))?;
         let sidecar = cadence.map(|every| {
             AdaptiveRingSidecar::spawn(Arc::clone(&inner), DefaultRingShapePolicy::default(), every)
         });
-        Ok(Self { path, max_producers: producers, max_consumers: consumers, stamps, managed: sidecar.is_some(), inner, sidecar })
+        Ok(Self {
+            path,
+            max_producers: producers,
+            max_consumers: consumers,
+            stamps,
+            managed: sidecar.is_some(),
+            inner,
+            waiting: Arc::new(waiting),
+            sidecar,
+        })
     }
 
     fn try_send(&self, producer: usize, item: &[u8]) -> PsResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(op_err("sending", e)),
@@ -1130,7 +1258,7 @@ impl Ring {
     }
 
     fn try_recv(&self, consumer: usize, out: &mut [u8]) -> PsResult<Option<usize>> {
-        match self.inner.try_recv(consumer, out) {
+        match self.waiting.try_recv(consumer, out) {
             Ok(n) => Ok(Some(n)),
             Err(RingError::Empty) => Ok(None),
             Err(e) => Err(op_err("receiving", e)),
@@ -1196,10 +1324,25 @@ impl Ring {
         Ok(self.inner.is_empty())
     }
 
-    /// Sends one item as `producer`. False means the ring was full.
+    /// Sends one item as `producer`. False means the ring was full. A
+    /// receiver waiting on the ring, in this process or another and
+    /// through any surface, wakes on it.
     pub fn send(&self, producer: u64, item: PsObject) -> PsResult<bool> {
         let item = bytes(&item)?;
         self.try_send(size(producer, "the producer")?, &item)
+    }
+
+    /// Sends one item as `producer`, waiting for room until `timeout`
+    /// seconds have passed; absent waits as long as it takes. False on a
+    /// timeout.
+    pub fn send_for(&self, producer: u64, item: PsObject, timeout: Option<f64>) -> PsResult<bool> {
+        let item = bytes(&item)?;
+        let producer = size(producer, "the producer")?;
+        match self.waiting.send_blocking(producer, &item, optional_duration(timeout)?) {
+            Ok(()) => Ok(true),
+            Err(BlockingError::Timeout) => Ok(false),
+            Err(e) => Err(wait_err("sending", e)),
+        }
     }
 
     /// Sends a run of items as `producer`, stopping at the first
@@ -1227,37 +1370,134 @@ impl Ring {
         }
     }
 
+    /// The next item for `consumer` into the front of `buffer`, the
+    /// caller's own `byte[]`, making no array: the bytes written, the whole
+    /// slot `Recv` hands back, or `$null` when the ring is empty. `buffer`
+    /// must hold the ring's largest item.
+    pub fn recv_into(&self, consumer: u64, mut buffer: PsArrayMut<u8>) -> PsResult<Option<u64>> {
+        let consumer = size(consumer, "the consumer")?;
+        receive_into(&mut buffer, SPSC_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
+    }
+
     /// Up to `maxItems` for `consumer` in one call.
     pub fn recv_many(&self, consumer: u64, max_items: u64) -> PsResult<Vec<PsObject>> {
         let consumer = size(consumer, "the consumer")?;
         pop_each(max_items, SPSC_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
     }
 
+    /// Up to `maxItems` for `consumer` in one call, packed end to end in
+    /// one `byte[]` a slot's width each, with no object per item.
+    pub fn recv_packed(&self, consumer: u64, max_items: u64) -> PsResult<PackedItems> {
+        let consumer = size(consumer, "the consumer")?;
+        pop_packed(max_items, SPSC_PAYLOAD_BYTES, |out| self.try_recv(consumer, out))
+    }
+
+    /// The next item for `consumer`, waiting until one arrives or
+    /// `timeout` seconds have passed; absent waits as long as it takes.
+    /// `$null` on a timeout. A send from any process wakes it, whichever
+    /// surface sent.
+    pub fn recv_for(&self, consumer: u64, timeout: Option<f64>) -> PsResult<Option<PsObject>> {
+        let consumer = size(consumer, "the consumer")?;
+        let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
+        match self.waiting.recv_blocking(consumer, &mut out, optional_duration(timeout)?) {
+            Ok(n) => Ok(Some(out_bytes(&out[..n])?)),
+            Err(BlockingError::Timeout) => Ok(None),
+            Err(e) => Err(wait_err("receiving", e)),
+        }
+    }
+
+    /// Waits for an item for `consumer` as `RecvFor` does and receives it
+    /// into the front of `buffer`, the caller's own `byte[]`, making no
+    /// array: the bytes written, as many as `RecvFor` hands back, or `$null`
+    /// once the timeout passes. A buffer shorter than the ring's largest
+    /// item is refused before anything is taken.
+    pub fn recv_for_into(&self, consumer: u64, mut buffer: PsArrayMut<u8>, timeout: Option<f64>) -> PsResult<Option<u64>> {
+        let consumer = size(consumer, "the consumer")?;
+        let timeout = optional_duration(timeout)?;
+        receive_into(&mut buffer, SPSC_PAYLOAD_BYTES, |out| match self.waiting.recv_blocking(consumer, out, timeout) {
+            Ok(n) => Ok(Some(n)),
+            Err(BlockingError::Timeout) => Ok(None),
+            Err(e) => Err(wait_err("receiving", e)),
+        })
+    }
+
     /// Sends a payload longer than a slot as `producer`, carried in
     /// frames. False means the ring was full.
     pub fn send_frame(&self, producer: u64, payload: PsObject) -> PsResult<bool> {
         let payload = bytes(&payload)?;
-        match self.inner.send_frame(size(producer, "the producer")?, &payload) {
+        match self.waiting.send_frame_as(size(producer, "the producer")?, &payload, LayoutHint::Auto) {
             Ok(_) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(op_err("sending a frame", e)),
         }
     }
 
+    /// Sends a payload longer than a slot as `producer`, carried in
+    /// frames, waiting for room until `timeout` seconds have passed; absent
+    /// waits as long as it takes. False on a timeout. A receive from any
+    /// process wakes it, whichever surface received.
+    pub fn send_frame_for(&self, producer: u64, payload: PsObject, timeout: Option<f64>) -> PsResult<bool> {
+        let payload = bytes(&payload)?;
+        let producer = size(producer, "the producer")?;
+        match self.waiting.send_frame_blocking(producer, &payload, LayoutHint::Auto, optional_duration(timeout)?) {
+            Ok(_) => Ok(true),
+            Err(BlockingError::Timeout) => Ok(false),
+            Err(e) => Err(wait_err("sending a frame", e)),
+        }
+    }
+
     /// The next framed payload for `consumer`, or `$null` when none is
-    /// waiting.
+    /// waiting. A plain item next on the ring stays there and the call
+    /// fails with `SubEthaNotAFrame`; `RecvAny` takes it.
     pub fn recv_frame(&self, consumer: u64) -> PsResult<Option<PsObject>> {
         let mut out = Vec::new();
-        match self.inner.recv_frame(size(consumer, "the consumer")?, &mut out) {
+        match self.waiting.recv_frame(size(consumer, "the consumer")?, &mut out) {
             Ok(_) => Ok(Some(out_bytes(&out)?)),
             Err(RingError::Empty) => Ok(None),
+            Err(RingError::NotAFrame) => Err(not_a_frame_err("receiving a frame")),
             Err(e) => Err(op_err("receiving a frame", e)),
+        }
+    }
+
+    /// The next item for `consumer`, a plain item or a frame, as a
+    /// `SubEtha.RingItem` whose `Kind` says which, or `$null` when the
+    /// ring is empty. A plain item's bytes are its slot's payload, 63
+    /// bytes in a shape built of single-producer cores and 56 in the
+    /// Vyukov shape; a frame's are the payload it was sent with. A sender
+    /// waiting for room wakes on it.
+    pub fn recv_any(&self, consumer: u64) -> PsResult<Option<RingItem>> {
+        let mut out = Vec::new();
+        match self.waiting.recv_any(size(consumer, "the consumer")?, &mut out) {
+            Ok(item) => Ok(Some(RingItem::new(item, &out)?)),
+            Err(RingError::Empty) => Ok(None),
+            Err(e) => Err(op_err("receiving", e)),
+        }
+    }
+
+    /// `RecvAny`, waiting until an item arrives or `timeout` seconds have
+    /// passed; absent waits as long as it takes. `$null` on a timeout.
+    pub fn recv_any_for(&self, consumer: u64, timeout: Option<f64>) -> PsResult<Option<RingItem>> {
+        let consumer = size(consumer, "the consumer")?;
+        let mut out = Vec::new();
+        match self.waiting.recv_any_blocking(consumer, &mut out, optional_duration(timeout)?) {
+            Ok(item) => Ok(Some(RingItem::new(item, &out)?)),
+            Err(BlockingError::Timeout) => Ok(None),
+            Err(e) => Err(wait_err("receiving", e)),
         }
     }
 
     /// How many times the ring refused to change shape.
     pub fn morph_refusals(&self) -> PsResult<u64> {
         Ok(self.inner.morph_refusals())
+    }
+
+    /// The `SubEtha.RingCloser` that ends this object's waits. Calls on one
+    /// object from different threads take turns, so a thread waiting in
+    /// `SendFor`, `RecvFor`, `RecvForInto`, `SendFrameFor` or `RecvAnyFor`
+    /// holds this object until its wait ends; the closer is an object of
+    /// its own, which another thread calls while this one waits.
+    pub fn closer(&self) -> PsResult<RingCloser> {
+        Ok(RingCloser { waiting: Arc::clone(&self.waiting) })
     }
 
     /// A reader for `consumer` that hands items back in the order their
@@ -1275,13 +1515,40 @@ impl Ring {
         if !self.inner.is_stamped() {
             return Err(arg_err("an ordered receiver needs a ring built with stamps, such as New-SubEthaRing -Stamps Counter"));
         }
-        let ring = Arc::clone(&self.inner);
-        // The ring lives on the heap behind the shared handle, so its
-        // address does not change for as long as any handle lives, and
-        // the receiver holds one; that is what makes the borrow it
-        // takes good for the receiver's whole life.
-        let borrowed: &'static AdaptiveRing = unsafe { &*Arc::as_ptr(&ring) };
-        Ok(OrderedReceiver { inner: AdaptiveOrderedReceiver::new(borrowed, size(consumer, "the consumer")?), ring })
+        let waiting = Arc::clone(&self.waiting);
+        // The waiting ring lives on the heap behind the shared handle, so
+        // its address does not change for as long as any handle lives,
+        // and the receiver holds one; that is what makes the borrow it
+        // takes good for the receiver's whole life. Popping through it
+        // wakes a sender waiting for room, as Recv does.
+        let borrowed: &'static BlockingAdaptiveRing = unsafe { &*Arc::as_ptr(&waiting) };
+        Ok(OrderedReceiver { inner: AdaptiveOrderedReceiver::over_blocking(borrowed, size(consumer, "the consumer")?), waiting })
+    }
+}
+
+/// Ends the waits of the `SubEtha.Ring` object it came from, from any
+/// thread.
+#[psclass(name = "SubEtha.RingCloser", mode = proxy)]
+pub struct RingCloser {
+    #[psfield(skip)]
+    waiting: Arc<BlockingAdaptiveRing>,
+}
+
+/// The operations of a `SubEtha.RingCloser`.
+#[psmethods]
+impl RingCloser {
+    /// Ends every wait through the ring object this came from, now and
+    /// from here on: a wait that would sleep fails with `SubEthaClosed`,
+    /// while one that finds its item or its room at once still takes it.
+    /// Waits through other ring objects on the same ring carry on.
+    pub fn close(&self) -> PsResult<()> {
+        self.waiting.close();
+        Ok(())
+    }
+
+    /// Whether `Close()` has ended the ring object's waits.
+    pub fn is_closed(&self) -> PsResult<bool> {
+        Ok(self.waiting.is_closed())
     }
 }
 
@@ -1301,10 +1568,10 @@ pub struct NewSubEthaRing {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// Mark every item with the order its sender made it in, which is
     /// what an ordered receiver reads. Absent, the items are unmarked
@@ -1316,7 +1583,7 @@ pub struct NewSubEthaRing {
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds; 250
     /// when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -1343,10 +1610,10 @@ pub struct OpenSubEthaRing {
     #[param(mandatory, position = 1)]
     pub capacity: u64,
     /// How many producers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers may register; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
     /// The kind of stamps the ring was created with.
     #[param]
@@ -1356,7 +1623,7 @@ pub struct OpenSubEthaRing {
     pub managed: bool,
     /// How often a managed ring's sidecar scans, in microseconds; 250
     /// when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub scan_interval_us: Option<u64>,
 }
 
@@ -1378,11 +1645,11 @@ impl Cmdlet for OpenSubEthaRing {
 #[psclass(name = "SubEtha.OrderedReceiver", mode = proxy)]
 pub struct OrderedReceiver {
     /// Declared before the handle below so it is dropped first, because
-    /// it borrows from the ring that handle keeps alive.
+    /// it borrows from the waiting ring that handle keeps alive.
     #[psfield(skip)]
     inner: AdaptiveOrderedReceiver<'static>,
     #[psfield(skip)]
-    ring: Arc<AdaptiveRing>,
+    waiting: Arc<BlockingAdaptiveRing>,
 }
 
 /// The operations of a `SubEtha.OrderedReceiver`.
@@ -1453,7 +1720,7 @@ impl OrderedReceiver {
     /// Whether the ring this reads from still has other handles open in
     /// this process.
     pub fn ring_shared(&self) -> PsResult<bool> {
-        Ok(Arc::strong_count(&self.ring) > 1)
+        Ok(Arc::strong_count(self.waiting.ring()) > 1)
     }
 }
 
@@ -1595,24 +1862,35 @@ pub struct Stack {
     pub capacity: u64,
     /// The bytes one item holds.
     pub element_size: u64,
+    /// The alignment of each item, a power of two, as the stack's layout
+    /// records it; an open must name the same.
+    pub alignment: u64,
+    /// The tag the stack's layout records; an open must name the same.
+    pub tag: u64,
+    /// The stack with the two wakers beside its file. Every push and pop
+    /// goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
     #[psfield(skip)]
-    inner: RawTreiberStack,
+    inner: BlockingStack,
 }
 
 impl Stack {
     fn obtain(path: String, capacity: u64, element_size: u64, alignment: Option<u64>, tag: Option<u64>, open: bool) -> PsResult<Self> {
-        if capacity < 1 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let layout = layout(element_size, alignment, tag)?;
         let slots = size(capacity, "the capacity")?;
-        let inner = if open { RawTreiberStack::open(&path, slots, layout) } else { RawTreiberStack::create(&path, slots, layout) }
+        let stack = if open { RawTreiberStack::open(&path, slots, layout) } else { RawTreiberStack::create(&path, slots, layout) }
             .map_err(|e| open_err("the stack", &path, e))?;
-        Ok(Self { path, capacity, element_size, inner })
+        let held = stack.layout();
+        let inner = BlockingStack::beside_file(stack, &path, MAX_WAITERS_DEFAULT).map_err(|e| open_err("the stack's wakers", &path, e))?;
+        Ok(Self { path, capacity, element_size, alignment: held.alignment as u64, tag: held.tag, inner })
+    }
+
+    fn stack(&self) -> &RawTreiberStack {
+        self.inner.stack()
     }
 
     fn try_push(&self, item: &[u8]) -> PsResult<bool> {
-        match self.inner.push(item) {
+        match self.inner.try_push(item) {
             Ok(()) => Ok(true),
             Err(StackError::Full) => Ok(false),
             Err(e) => Err(op_err("pushing", e)),
@@ -1626,12 +1904,12 @@ impl Stack {
     /// How many items are on it, read without stopping anyone, so a
     /// sighting rather than a promise.
     pub fn approx_len(&self) -> PsResult<u64> {
-        Ok(self.inner.approx_len() as u64)
+        Ok(self.stack().approx_len() as u64)
     }
 
     /// Whether nothing is on it.
     pub fn is_empty(&self) -> PsResult<bool> {
-        Ok(self.inner.is_empty())
+        Ok(self.stack().is_empty())
     }
 
     /// Pushes one item. False means the stack is full.
@@ -1648,8 +1926,8 @@ impl Stack {
 
     /// Takes the top item, or `$null` when the stack is empty.
     pub fn pop(&self) -> PsResult<Option<PsObject>> {
-        let mut out = vec![0u8; self.inner.slot_size()];
-        match self.inner.pop(&mut out) {
+        let mut out = vec![0u8; self.stack().slot_size()];
+        match self.inner.try_pop(&mut out) {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
@@ -1657,15 +1935,15 @@ impl Stack {
 
     /// Takes up to `maxItems` from the top.
     pub fn pop_many(&self, max_items: u64) -> PsResult<Vec<PsObject>> {
-        pop_each(max_items, self.inner.slot_size(), |out| Ok(self.inner.pop(out)))
+        pop_each(max_items, self.stack().slot_size(), |out| Ok(self.inner.try_pop(out)))
     }
 
     /// The top item without taking it, or `$null`. The bytes are a
     /// snapshot: a concurrent pop can retire the slot while this reads
     /// it.
     pub fn peek(&self) -> PsResult<Option<PsObject>> {
-        let mut out = vec![0u8; self.inner.slot_size()];
-        match self.inner.peek(&mut out) {
+        let mut out = vec![0u8; self.stack().slot_size()];
+        match self.stack().peek(&mut out) {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
@@ -1673,7 +1951,7 @@ impl Stack {
 
     /// Writes the mapping through to the file.
     pub fn flush(&self) -> PsResult<()> {
-        self.inner.flush().map_err(|e| op_err("flushing", e))
+        self.stack().flush().map_err(|e| op_err("flushing", e))
     }
 }
 
@@ -1690,13 +1968,13 @@ pub struct NewSubEthaStack {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many items it can hold.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The bytes one item holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each item, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -1723,13 +2001,13 @@ pub struct OpenSubEthaStack {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many items it can hold.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub capacity: u64,
     /// The bytes one item holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each item, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -1753,16 +2031,36 @@ pub struct Deque {
     pub capacity: u64,
     /// The bytes one item holds.
     pub element_size: u64,
+    /// The alignment of each item, a power of two, as the deque's layout
+    /// records it; an open must name the same.
+    pub alignment: u64,
+    /// The tag the deque's layout records; an open must name the same.
+    pub tag: u64,
     /// Whether this handle is a thief, which steals and neither pushes
     /// nor pops.
     pub thief: bool,
+    /// The deque with the two wakers beside its file. Every push and
+    /// steal goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
     #[psfield(skip)]
-    inner: RawDeque,
+    inner: BlockingDeque,
 }
 
 impl Deque {
+    /// The handle on `deque`, made or opened at `path`, with its wakers
+    /// beside it.
+    fn beside(path: String, capacity: u64, element_size: u64, thief: bool, deque: RawDeque) -> PsResult<Self> {
+        let held = deque.layout();
+        let inner = BlockingDeque::beside_file(deque, &path, MAX_WAITERS_DEFAULT).map_err(|e| open_err("the deque's wakers", &path, e))?;
+        Ok(Self { path, capacity, element_size, alignment: held.alignment as u64, tag: held.tag, thief, inner })
+    }
+
+    fn deque(&self) -> &RawDeque {
+        self.inner.deque()
+    }
+
     fn try_push(&self, item: &[u8]) -> PsResult<bool> {
-        match self.inner.push(item) {
+        match self.inner.try_push(item) {
             Ok(()) => Ok(true),
             Err(DequeError::Full) => Ok(false),
             Err(e) => Err(op_err("pushing", e)),
@@ -1775,7 +2073,7 @@ impl Deque {
 impl Deque {
     /// How many items are in it, read without stopping anyone.
     pub fn approx_len(&self) -> PsResult<u64> {
-        Ok(self.inner.approx_len() as u64)
+        Ok(self.deque().approx_len() as u64)
     }
 
     /// Pushes at the owner's end. False means it is full.
@@ -1792,8 +2090,8 @@ impl Deque {
 
     /// Takes from the owner's end, or `$null`.
     pub fn pop(&self) -> PsResult<Option<PsObject>> {
-        let mut out = vec![0u8; self.inner.layout().slot_size];
-        match self.inner.pop(&mut out) {
+        let mut out = vec![0u8; self.deque().layout().slot_size];
+        match self.inner.try_pop(&mut out) {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
@@ -1803,8 +2101,8 @@ impl Deque {
     /// `$null` means there was nothing to take, or that another thief
     /// won the race for it.
     pub fn steal(&self) -> PsResult<Option<PsObject>> {
-        let mut out = vec![0u8; self.inner.layout().slot_size];
-        match self.inner.steal(&mut out) {
+        let mut out = vec![0u8; self.deque().layout().slot_size];
+        match self.inner.try_steal(&mut out) {
             Some(n) => Ok(Some(out_bytes(&out[..n])?)),
             None => Ok(None),
         }
@@ -1812,12 +2110,12 @@ impl Deque {
 
     /// Steals up to `maxItems`.
     pub fn steal_many(&self, max_items: u64) -> PsResult<Vec<PsObject>> {
-        pop_each(max_items, self.inner.layout().slot_size, |out| Ok(self.inner.steal(out)))
+        pop_each(max_items, self.deque().layout().slot_size, |out| Ok(self.inner.try_steal(out)))
     }
 
     /// Writes the mapping through to the file.
     pub fn flush(&self) -> PsResult<()> {
-        self.inner.flush().map_err(|e| op_err("flushing", e))
+        self.deque().flush().map_err(|e| op_err("flushing", e))
     }
 }
 
@@ -1835,13 +2133,13 @@ pub struct NewSubEthaDeque {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many items it can hold, a power of two.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = power_of_two_count)]
     pub capacity: u64,
     /// The bytes one item holds.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each item, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -1851,12 +2149,9 @@ pub struct NewSubEthaDeque {
 impl Cmdlet for NewSubEthaDeque {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
-        if self.capacity == 0 || !self.capacity.is_power_of_two() {
-            return Err(arg_err("the capacity must be a power of two"));
-        }
         let layout = layout(self.element_size, self.alignment, self.tag)?;
-        let inner = RawDeque::create(&path, size(self.capacity, "the capacity")?, layout).map_err(|e| open_err("the deque", &path, e))?;
-        ps.write(Deque { path, capacity: self.capacity, element_size: self.element_size, thief: false, inner })
+        let deque = RawDeque::create(&path, size(self.capacity, "the capacity")?, layout).map_err(|e| open_err("the deque", &path, e))?;
+        ps.write(Deque::beside(path, self.capacity, self.element_size, false, deque)?)
     }
 }
 
@@ -1874,10 +2169,10 @@ pub struct OpenSubEthaDeque {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// The bytes one item holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub element_size: u64,
     /// The alignment of each item, a power of two; one when absent.
-    #[param]
+    #[param(validate_with = power_of_two_count)]
     pub alignment: Option<u64>,
     /// A tag stored with the layout; zero when absent.
     #[param]
@@ -1888,9 +2183,9 @@ impl Cmdlet for OpenSubEthaDeque {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let path = full_path(ps, &self.path)?;
         let layout = layout(self.element_size, self.alignment, self.tag)?;
-        let inner = RawDeque::open_as_thief(&path, layout).map_err(|e| open_err("the deque", &path, e))?;
-        let capacity = inner.capacity() as u64;
-        ps.write(Deque { path, capacity, element_size: self.element_size, thief: true, inner })
+        let deque = RawDeque::open_as_thief(&path, layout).map_err(|e| open_err("the deque", &path, e))?;
+        let capacity = deque.capacity() as u64;
+        ps.write(Deque::beside(path, capacity, self.element_size, true, deque)?)
     }
 }
 
@@ -2303,18 +2598,24 @@ impl FrameRegion {
         self.fits(&payload)?;
         match self.inner.alloc() {
             Some(index) => {
-                self.inner.write_block(index, &payload);
+                if !self.inner.write_block(index, &payload) {
+                    self.inner.free(index);
+                    return Err(arg_err("the payload is longer than a block"));
+                }
                 Ok(Some(index))
             }
             None => Ok(None),
         }
     }
 
-    /// Writes `payload` into block `index`.
+    /// Writes `payload` into block `index`; a block past the region is
+    /// refused with nothing written.
     pub fn write_block(&self, index: u32, payload: PsObject) -> PsResult<()> {
         let payload = bytes(&payload)?;
         self.fits(&payload)?;
-        self.inner.write_block(index, &payload);
+        if !self.inner.write_block(index, &payload) {
+            return Err(arg_err(format!("block {index} is past the {} the region carries", self.inner.block_count())));
+        }
         Ok(())
     }
 

@@ -15,7 +15,7 @@ throwing:
 |---|---|
 | `$false` from a send or push | the structure is full |
 | `$null` from a receive or pop | there is nothing there |
-| `$null` from `TryWrite`, `ReadFor`, `AcquireFor` | somebody else holds it, or the timeout passed |
+| `$false` from `TryClaim` | another process holds the role and is still beating |
 | `0` from a sweep | nothing was reclaimable |
 | `$null` from a sample | nothing was kept |
 
@@ -25,19 +25,23 @@ Only a genuine fault raises an error. A loop that treats `$null` from
 ## The error ids
 
 Every error the module raises has an id beginning `SubEtha`, so
-`-ErrorVariable` and `catch` can tell them apart:
+`-ErrorVariable` and `catch` can tell them apart. An argument a cmdlet
+parameter can never take is refused before that, by PowerShell while it
+binds the parameter, under PowerShell's own id in the first row:
 
 | Id | What went wrong |
 |---|---|
+| `ParameterArgumentValidationError` | PowerShell's id for an argument a parameter's validation refused: a count or capacity of zero, a capacity or alignment that is not a power of two, a rate outside the open interval (0, 1), which holds neither end, or a negative timeout. The cmdlet has not run, so nothing was touched; the message names the parameter, and where SubEtha makes the check itself it ends with SubEtha's own text after `[SubEthaArgument]` |
 | `SubEthaOpen` | the structure could not be obtained: the path, the permissions, or a capacity that disagrees with the file that is already there |
-| `SubEthaArgument` | an argument that cannot be right, caught before anything was touched |
+| `SubEthaArgument` | a method argument that cannot be right, or cmdlet arguments that disagree with one another, caught before anything was touched |
 | `SubEthaOperation` | the operation failed underneath |
 | `SubEthaLagged` | a subscriber fell far enough behind that what it asked for had been overwritten |
-| `SubEthaContended` | a lease or a lane is held by somebody else |
+| `SubEthaContended` | a lane is held by somebody else, or every lane is |
 | `SubEthaWrongLane` | the key belongs to another lane, and the message names which |
 | `SubEthaKeyAbsent` | no lane holds that key |
-| `SubEthaNotOwner`, `SubEthaLease` | from the owner lease |
-| `SubEthaReleased` | a pin, hold or claim that was already given back |
+| `SubEthaReleased` | a pin or claim that was already given back |
+| `SubEthaClosed` | a wait that the ring object's `SubEtha.RingCloser` ended |
+| `SubEthaKeyPresent` | `Add` on a `SubEtha.HashMap` named a key the map holds already; `$map[$key] = $value` and `Insert` replace instead. It reaches a script as a `MethodInvocationException`, not the `ArgumentException` a .NET dictionary throws, so match the id in the message |
 
 A method throws an exception; a cmdlet writes an error record that is
 non-terminating unless the cmdlet cannot continue, so `-ErrorAction`
@@ -70,9 +74,8 @@ $a = New-SubEthaAtomic -Path (Join-Path $env:TEMP 'check') # exercises the nativ
 
 A module folder is only complete with `runtimes/<rid>/native/` present
 for the platform you are on: `subetha_pwrs.dll` for Windows x64,
-`libsubetha_pwrs.so` for Linux x64 and FreeBSD x64, and
-`libsubetha_pwrs.dylib` for macOS arm64. The published module carries
-all four. A folder built on one platform carries only its own, which is
+`libsubetha_pwrs.so` for Linux x64, and `libsubetha_pwrs.dylib` for
+macOS arm64. The published module carries all three. A folder built on one platform carries only its own, which is
 what `cargo pwrs merge` exists to fix.
 
 ### Windows PowerShell 5.1 refuses the second of two PWRS modules
@@ -81,18 +84,33 @@ In Windows PowerShell 5.1 the runtime of the first module built with
 PWRS serves every PWRS module imported after it, so whether the second
 imports depends on the `cargo-pwrs` that built the first.
 
-This module is built by `cargo-pwrs` 0.3.2, which needs the host table
-of 0.3.2's runtime. Imported after a module built by an older
-`cargo-pwrs`, 0.2.x through 0.3.1, it fails with:
+This module is built by `cargo-pwrs` 1.2.0. Imported after a module
+built by `cargo-pwrs` 1.1.0 or 1.0.0, it fails with:
 
 ```
 pwrs_module_init failed with status 4 (runtime ABI 1)
 ```
 
-Imported first, it serves the older module as well: the host table
-only grows, so a module built by an older `cargo-pwrs` loads on the
-newer runtime, as PWRS records in its
-[0.3.0 changelog](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
+since the 1.1.0 and 1.0.0 runtimes' host tables are shorter than the
+one this module needs. Imported first, it serves the older module, which
+goes on working, so import this module before one built by 1.1.0 or
+1.0.0. PWRS records this in its
+[1.2.0 and 1.1.0 changelogs](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
+
+It cannot share a session with a module built by `cargo-pwrs` 0.8.0 or
+earlier, in either order. Imported after the older module, it fails
+with:
+
+```
+Could not load type 'Pwrs.RustJobSourceAdapter'
+```
+
+since its shell's job source adapter derives from a class the older
+runtime does not have. Imported first, it makes the older module's
+cmdlets fail with a `TypeLoadException` naming `get_PwrsCmdletId`, since
+runtimes from 1.0.0 on name those members differently. PWRS records both
+in its
+[1.0.0 changelog](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
 
 When one of two modules was built by `cargo-pwrs` 0.1.8 or earlier and
 the other by 0.2.0 or later, the one imported second fails if it
@@ -106,9 +124,8 @@ SubEtha 0.5.1 and every release before it were built by 0.1.x. PWRS
 measured that case in every import order and records it in its
 [0.2.0 changelog](https://github.com/Variably-Constant/PWRS/blob/main/CHANGELOG.md).
 PowerShell 7 gives each module its own runtime and imports them in any
-order. In 5.1, import SubEtha first, import the older module in a
-session of its own, or use a release of it built by the same
-`cargo-pwrs`.
+order. In 5.1, import the older module in a session of its own, or use
+a release of it built by the same `cargo-pwrs`.
 
 ### A PowerShell 7 older than 7.4 cannot import it
 
@@ -119,7 +136,7 @@ SubEtha needs PowerShell 7.4 or later: its PowerShell 7 half is built against .N
 ```
 
 The PowerShell 7 half needs PowerShell 7.4 or later
-([how the binding works](../../../explanation/powershell-binding/#one-folder-two-hosts-four-platforms)
+([how the binding works](../../../explanation/powershell-binding/#one-folder-two-hosts-three-platforms)
 says why). On Windows, Windows PowerShell 5.1 loads the other half.
 
 ### Windows PowerShell 5.1 cannot reach the gallery
@@ -233,6 +250,22 @@ Then check, in this order:
    rather than waiting forever. Use `Drain` rather than `Recv`, because
    `Recv` answers `$null` both while the window fills and when the ring
    is empty.
+
+## A call that waits behind another thread's wait
+
+Calls on one object from different threads take turns. A runspace
+waiting in `$ring.RecvFor($consumer, 30)` holds `$ring` until its wait
+ends, so a `$ring.Send(...)` from another thread waits behind it: in
+PowerShell 7.6.9 and 5.1, a send on the object a runspace waited on for
+3 seconds returned after 2.7. Give each thread its own object, from
+`Open-SubEthaRing` on the same path, and end a wait with the ring
+object's closer, which is an object of its own:
+
+```powershell
+$closer = $ring.Closer()          # before the wait starts
+# ...another runspace waits in $ring.SendFrameFor($producer, $frame, $null)
+$closer.Close()                   # that wait fails with SubEthaClosed
+```
 
 ## Getting help without leaving the shell
 

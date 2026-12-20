@@ -56,9 +56,6 @@ fn open_ring(ps: &Pipeline<'_>, path: &str, capacity: u64, producers: Option<u64
     let path = full_path(ps, path)?;
     let p = size(producers.unwrap_or(1), "the producer count")?;
     let c = size(consumers.unwrap_or(1), "the consumer count")?;
-    if p < 1 || c < 1 {
-        return Err(arg_err("a ring needs at least one producer and one consumer"));
-    }
     let ring = AdaptiveRing::open(&path, p, c, size(capacity, "the capacity")?).map_err(|e| open_err("the ring", &path, e))?;
     Ok((path, Arc::new(ring)))
 }
@@ -114,10 +111,10 @@ pub struct NewSubEthaTcpBridgeClient {
     #[param(mandatory, position = 3)]
     pub server_port: u16,
     /// How many producers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
 }
 
@@ -183,10 +180,10 @@ pub struct NewSubEthaTcpBridgeServer {
     #[param]
     pub local_host: Option<String>,
     /// How many producers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
 }
 
@@ -310,10 +307,10 @@ pub struct NewSubEthaQuicBridgeClient {
     #[param]
     pub local_port: Option<u16>,
     /// How many producers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
 }
 
@@ -402,10 +399,10 @@ pub struct NewSubEthaQuicBridgeServer {
     #[param]
     pub local_host: Option<String>,
     /// How many producers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_producers: Option<u64>,
     /// How many consumers the ring was made for; one when absent.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub max_consumers: Option<u64>,
 }
 

@@ -136,3 +136,15 @@ Describe 'SubEtha.QuicBridge' {
         { New-SubEthaQuicBridgeClient -RingPath (Join-Path $script:dir 'none') -Capacity 8 -ServerHost 127.0.0.1 -ServerPort 1 -Cert ([byte[]](1, 2, 3)) -ServerName x -ErrorAction Stop } | Should -Throw
     }
 }
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaTcpBridgeClient -RingPath $p -Capacity 8 -ServerHost 127.0.0.1 -ServerPort 1 -MaxProducers 0 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id
+        { New-SubEthaQuicBridgeClient -RingPath $p -Capacity 8 -ServerHost 127.0.0.1 -ServerPort 1 -Cert ([byte[]](1, 2, 3)) -ServerName x -MaxConsumers 0 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
+    }
+}

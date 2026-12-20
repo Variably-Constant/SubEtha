@@ -47,8 +47,8 @@ deref cost.
 - **Hash is `FxBloomHasher`** (FxHash-style rotate-xor-multiply,
   finished with MurmurHash3's `fmix64`). Fast but **not
   cryptographically strong** and **not stable across crate
-  versions**, so filter bits built by one version
-  may not answer `might_contain` correctly under another. Persist
+  versions**, so `might_contain` under one version may wrongly
+  reject keys in filter bits another version built. Persist
   the keys rather than the filter bits, and rebuild the filter
   where it is used.
 - **Wins only when the skipped work costs more than the check.**
@@ -150,6 +150,10 @@ flowchart LR
     class F0 fine
     class T0,TC ptr
 ```
+
+The order shown is the declared one. Neither struct is `repr(C)`, so
+the compiler may reorder their fields; only their sizes are the
+contract.
 
 ## Hash design (FxBloomHasher)
 
@@ -272,6 +276,8 @@ check when coarse fails to reject.
 | `might_contain(key)` | `fn(&self, &K) -> bool` | Same contract as Bloom64 |
 | `from_keys(iter)` | `fn(I) -> Self` | Build from iterator |
 | `popcount()` | `fn(&self) -> u32` | Bits set across 256-bit filter |
+| `words()` | `const fn(&self) -> [u64; 4]` | The four words; bit `i` is bit `i % 64` of word `i / 64` |
+| `from_words(words)` | `const fn([u64; 4]) -> Self` | The filter rebuilt from `words()` |
 
 </details>
 
@@ -606,11 +612,10 @@ let bp = BloomPointer::from_keys(target.clone(), keys_50);
 // the deref is rarely skipped and the check only adds cost.
 ```
 
-The bench `cascade.miss_query` (32 keys per pointer)
-empirically shows single-level Bloom64 at 11.85 us vs native
-10.83 us - **single Bloom loses** in the saturated regime.
-The cascade variant at the same workload runs at 4.36 us
-because the fine layer actually rejects.
+The bench `cascade.miss_query` (32 keys per pointer) shows
+single-level Bloom64 at 6.25 us against native's 7.56 us, only
+1.21x in the saturated regime. The cascade at the same workload
+runs at 3.27 us because the fine layer actually rejects.
 
 Use `BloomCascade` whenever per-pointer key counts exceed
 `Bloom64::SUGGESTED_CAPACITY`.

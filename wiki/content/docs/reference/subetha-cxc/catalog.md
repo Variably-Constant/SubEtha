@@ -21,7 +21,7 @@ Bounded, lock-free FIFO / LIFO / pub-sub structures.
 
 | Type | What it is | Use when | Reference |
 |---|---|---|---|
-| [`SharedRing<P>`](shared-ring/) | Cross-thread / cross-process lock-free MPMC ring | Multiple producers and multiple consumers compete on one bounded queue | [Shared Ring](rings/shared-ring/) |
+| [`SharedRing`](shared-ring/) | Cross-thread / cross-process lock-free MPMC ring | Multiple producers and multiple consumers compete on one bounded queue | [Shared Ring](rings/shared-ring/) |
 | [`SharedBroadcastRing`](shared-ring/#sharedbroadcastring) | Single-producer, multi-consumer pub/sub ring | One process broadcasts events; many subscribers each consume the full stream independently | [Shared Broadcast Ring](rings/shared-broadcast-ring/) |
 | [`SharedTreiberStack<T>`](shared-ring/#sharedtreiberstack) | Cross-process lock-free LIFO stack | LIFO ordering matters and contention is moderate; one CAS per push/pop | [Shared Treiber Stack](rings/shared-treiber-stack/) |
 | [`BlockingSpscRing`](rings/blocking-spsc-ring/) | SPSC ring + 2 `CrossProcessWaker` for cross-process blocking send / recv | Single producer + single consumer want to park kernel-side instead of spinning when the ring is empty / full; cross-process safe on Linux via shared `futex` | [blocking_spsc_ring.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/blocking_spsc_ring.rs) |
@@ -60,14 +60,12 @@ Scalar shared state.
 |---|---|---|---|
 | [`SharedLRUCache<K, V>`](shared-lru-cache/) | Cross-process LRU cache | Bounded keyed cache with eviction; shared by many processes | [Shared LRU Cache](caches/shared-lru-cache/) |
 
-## Locks and synchronization
+## Rate limits and clocks
 
-Mutual-exclusion and rate-limiting primitives.
+Rate-limiting and logical-clock primitives.
 
 | Type | What it is | Use when | Reference |
 |---|---|---|---|
-| [`SharedRWLock`](shared-locks/) | Cross-process reader-writer lock with writer preference | Many readers, occasional writer; readers must not block each other | [Shared RW Lock](locks/shared-rw-lock/) |
-| [`SharedSemaphore`](shared-locks/#sharedsemaphore) | Cross-process counting semaphore | Bounded resource pool (N concurrent users); acquire / release pattern | [Shared Semaphore](locks/shared-semaphore/) |
 | [`SharedRateLimiter`](shared-locks/#sharedratelimiter) | Cross-process token-bucket rate limiter | Throttle requests across many processes against one shared budget | [Shared Rate Limiter](locks/shared-rate-limiter/) |
 | [`SharedFenceClock`](shared-locks/#sharedfenceclock) | Hybrid Logical Clock (HLC) lifted to a process boundary | Need a monotonic timestamp that orders events across processes | [Shared Fence Clock](locks/shared-fence-clock/) |
 
@@ -95,6 +93,7 @@ Pool allocators backed by an MMF.
 | `SharedHandleTable<T>` | Cross-process ECS-style slotmap | Generational handles to slot-allocated entities; like an ECS world shared across processes | [Shared Handle Table](arenas/shared-handle-table/) |
 | `SharedRegion<T>` | Cross-process typed arena with position-independent pointers | Bulk allocation of T inside an MMF; offset pointers between regions | [Shared Region](arenas/shared-region/) |
 | [`RawArena`](arenas/raw-arena/) | Power-of-two blocks published, retired under an epoch and reused, with per-class bitmaps | Values that are replaced and must be reclaimed while readers may still hold the old one; recovery from a crashed writer without a repair step | [Raw Arena](arenas/raw-arena/) |
+| `RawForkArena`, `ForkArena<T>` | Fixed-size elements behind handles that fork in one 16-byte swap, with snapshots any process attaches to | A whole sequence copied per version would cost too much: undo, branching, readers of a past state beside writers | [Fork Arena](arenas/fork-arena/) |
 
 ## Ownership and election
 
@@ -102,7 +101,6 @@ Who-holds-the-token primitives.
 
 | Type | What it is | Use when | Reference |
 |---|---|---|---|
-| [`OwnerLease<T>`](ownership/) | Cross-process Mutex with auto-failover | Exclusive resource access where the holder might die; lease auto-reassigns | [Owner Lease](ownership-types/owner-lease/) |
 | [`SharedLeaderElection`](ownership/#sharedleaderelection) | Cross-process leader election | Exactly one process plays the leader role; auto-elect a replacement on death | [Shared Leader Election](ownership-types/shared-leader-election/) |
 | [`LazyConfig<T>`](ownership/#lazyconfig) | Thundering-herd-proof distributed config fetch | Many processes need the same config; only one actually fetches it; rest read | [Lazy Config](ownership-types/lazy-config/) |
 
@@ -113,7 +111,7 @@ Coordination across process boundaries.
 | Type | What it is | Use when | Reference |
 |---|---|---|---|
 | [`HeartbeatTable`](coordination/#heartbeattable) | Per-process heartbeat slots in an MMF | Discover which peer processes are alive; the table backs failover | [Heartbeat Table](coordination-types/heartbeat/) |
-| [`FailoverWatchdog`](coordination/#failoverwatchdog) | Scans the heartbeat table and reclaims work from dead peers | Reassign owner-leases / leader-roles when a process dies | [Failover Watchdog](coordination-types/failover/) |
+| [`FailoverWatchdog`](coordination/#failoverwatchdog) | Scans the heartbeat table and reclaims work from dead peers | Reassign leader roles when a process dies | [Failover Watchdog](coordination-types/failover/) |
 | [`EpochBarrier`](coordination/#epochbarrier) | Multi-process phase synchronization | All N processes must finish phase K before any starts phase K+1 | [Epoch Barrier](coordination-types/epoch-barrier/) |
 | [`SharedEpochs`](coordination-types/shared-epochs/) | Cross-process epoch counter with a shared pin table | A scan needs a fixed view of a store the writers keep changing, and a reclaimer in another process must not drop what that scan can still see | [Shared Epochs](coordination-types/shared-epochs/) |
 | [`HolderTable`](coordination-types/holder-table/) | Claimable slots stamped with the holding process | Something must be held across processes and a holder that dies has to be told from one that is busy; a bare refcount cannot be asked | [Holder Table](coordination-types/holder-table/) |
@@ -121,6 +119,7 @@ Coordination across process boundaries.
 | [`VersionedBTreeMap<K, V>`](maps/versioned-btree-map/) | Ordered map with epoch-stamped entries | A scan needs a fixed view of an ordered index while writers keep changing it | [Versioned BTree Map](maps/versioned-btree-map/) |
 | [`SharedVersionedSlab<T, D>`](specialized/shared-versioned-slab/) | Slab with a chain of epoch-stamped versions per slot | The records an epoch-stamped index names must stay readable at the version a scan pinned | [Shared Versioned Slab](specialized/shared-versioned-slab/) |
 | [`LanedVersionedMap<K, V>`](maps/laned-versioned-map/) | One versioned index across n single-writer lanes, claimed per statement | Several statements must write one ordered index at once, where a single tree takes one writer at a time | [Laned Versioned Map](maps/laned-versioned-map/) |
+| [`SharedVersionedIndex<K, V>`](maps/shared-versioned-index/) | Lock-free ordered map keeping several versions per key, written by any number of threads and processes | Statements in many processes write one ordered index at once, each must keep its pin's view across updates, deletes and reinserts, and a writer that dies must be taken back key by key | [Shared Versioned Index](maps/shared-versioned-index/) |
 
 ## Work distribution
 
@@ -135,8 +134,6 @@ Higher-level coordination layered on the substrate.
 | [`pass_registry`](coordination/#pass_registry) | Closure registry for cross-process `Pass` dispatch | Register handlers in process A; process B fires them via `execute` | [Pass Registry](coordination-types/pass-registry/) |
 | [`CrossProcessWaker`](coordination-types/cross-process-waker/) | Userspace-`futex` slot list in MMF. Every wait runs the hardware monitor tier first (MONITORX/UMONITOR on x86-64, WFE on aarch64); kernel parks are shared `futex` (Linux), non-private `_umtx_op` (FreeBSD), `os_sync_wait_on_address` shared (macOS 14.4+), `WaitOnAddress` (Windows anon backings), and on Windows file / shm backings a named auto-reset event whose id the waiter publishes in its slot | Backs the `Blocking{Spsc,Mpsc,Mpmc}Ring` wrappers; usable directly by callers who need cross-process park / wake with a per-slot target sequence | [cross_process_waker.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/cross_process_waker.rs) |
 | [`SharedCondvar`](coordination-types/shared-condvar/) | Cross-process Mesa-style condition variable; one generation counter + `CrossProcessWaker` | Callers want condvar semantics across processes; predicate atom is caller-owned (any MMF-resident bool / counter); cross-process wake on Linux/WSL via shared `futex` | [shared_condvar.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_condvar.rs) |
-| [`BlockingSemaphore`](coordination-types/blocking-semaphore/) | Cross-process counting semaphore with kernel-park slow path | Callers want `SharedSemaphore` semantics but with zero CPU at idle and microsecond wake latency on `release` | [blocking_semaphore.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/blocking_semaphore.rs) |
-| [`BlockingRWLock`](coordination-types/blocking-rw-lock/) | Cross-process reader-writer lock with kernel-park slow path | Callers want `SharedRWLock` semantics with zero CPU at idle; readers and writers both park on the same waker | [blocking_rw_lock.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/blocking_rw_lock.rs) |
 | [`AsyncSpscRing`](rings/async-spsc-ring/) | `Future`-shaped adapter on `BlockingSpscRing` | Callers want `.recv().await` / `.send().await` semantics with any async executor (tokio, smol, async-std, custom); short-lived `std::thread` per in-flight future bridges kernel-park to Rust `Waker` | [async_ring.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/async_ring.rs) |
 | [`BlockingTcpBridge`](bridges/blocking-tcp-bridge/) | TCP bridge whose forwarder uses `recv_blocking` / `send_blocking` via `spawn_blocking` | Callers want the existing `TcpBridge`'s wire format but with zero CPU at idle on both sides; replaces `tokio::task::yield_now` polling with cross-process futex park | [blocking_tcp_bridge.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/blocking_tcp_bridge.rs) |
 
@@ -150,9 +147,9 @@ Less common shapes for specific workloads.
 | `SharedTimePointTile<T>` | BSPA + Versioned tile (16-slot snapshot-isolation scan) | Time-point queries over a small set of slots; SIMD lane mask scan | [Shared Time Point](specialized/shared-time-point/) |
 | `SharedNaNValue` | 64-bit NaN-boxed heterogeneous value cell | Pack a small typed value (int / float / short string) into one f64 slot | [Shared NaN Value](specialized/shared-nan-value/) |
 | `SharedNaNTaggedValue` | NaN-boxed value where the pointer bits identify the payload type | Polymorphic value cell with no out-of-line type tag | [Shared NaN-Tagged Value](specialized/shared-nan-tagged-value/) |
-| `SharedGraph<N, E>` | Cross-process directed graph | Cross-process graph adjacency; nodes and edges in one MMF | [Shared Graph](specialized/shared-graph/) |
-| `SharedUniversal<T>` | Layer-2 cross-process container that adapts strategy | Single container that auto-picks among the IPC families based on observed load | [Shared Universal](specialized/shared-universal/) |
-| `SharedTopologyMap` | K_process axis observer + recommendation surface | Watch peer-process distribution; surface placement hints for cross-process work | [Shared Topology Map](specialized/shared-topology-map/) |
+| `SharedGraph<N, E>` | Cross-process directed graph | Cross-process graph adjacency; nodes and edges in two MMF files | [Shared Graph](specialized/shared-graph/) |
+| `SharedUniversal<T>` | Cross-process set that moves between a list and a map | A set many processes add to and test, whose work shifts from inserts to lookups | [Shared Universal](specialized/shared-universal/) |
+| `SharedTopologyMap` | Message-flow observer + recommendation surface | Watch which processes send to which; get a transport topology recommended for them | [Shared Topology Map](specialized/shared-topology-map/) |
 | `KTowerCascade<T, DEPTH>` | Recursive pow2-of-pow2 cascading container | Multi-resolution indexed access; each tower level halves resolution | [K-Tower Cascade](coordination-types/k-tower-cascade/) |
 | `SharedUmbraPointer<T>` | Cross-process content-prefixed pointer | Pointer comparisons that short-circuit on content prefix before deref | [Shared Umbra Pointer](specialized/shared-umbra-pointer/) |
 
@@ -174,7 +171,7 @@ default-composed stack does not cover automatically.
 | Type | What it is | Use when | Reference |
 |---|---|---|---|
 | [`AdaptiveRing`](rings/shared-ring-adaptive/) | Shape-morphing ring with all 4 shapes pre-allocated; peers register / unregister at runtime and the per-producer backings grow on demand (shared peer directory) | Default ring type; shape auto-morphs SPSC -> MPSC -> MPMC to the live peer counts, Vyukov on declaration; registration errors only under an explicit `with_contract` ceiling | [adaptive_ring.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/adaptive_ring.rs) |
-| [Adaptive ordering](rings/adaptive-ordering/) | Ordering axis on stamped AdaptiveRings: push stamps (TSC / counter / monotonic), cross-producer inversion metric, MMF-resident merge flag, strict watermark gate, single-drainer lease | Global FIFO as a runtime decision on the composed rings: flip the flag, the backlog orders retroactively | [ordering.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/ordering.rs) |
+| [Adaptive ordering](rings/adaptive-ordering/) | Ordering axis on stamped AdaptiveRings: push stamps (TSC / counter / monotonic), cross-producer inversion metric, MMF-resident merge flag, strict watermark gate, merge pops any consumer claims by compare-and-swap | Global FIFO as a runtime decision on the composed rings: flip the flag, the backlog orders retroactively | [ordering.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/ordering.rs) |
 | [Reorder consumer](rings/adaptive-ordering/#exact-delivery-the-reorder-consumer) | Consumer-side exact delivery for the best-effort by-stamp merge: `ReorderBuffer` (bounded min-by-stamp, adaptive window that also widens with producer growth), `ReorderingReceiver`, `AdaptiveOrderedReceiver` (auto reorder-vs-`MergeStrict`) | You need exact global FIFO on a SharedCounter stamped ring without the strict merge's slowest-producer tax | [reorder.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/reorder.rs) |
 | [`PeerDirectory`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/peer_directory.rs) | The AdaptiveRing's shared topology substrate: producer / consumer slot bitmaps (claim / release / recycle), published backing count, MPMC ring-ownership table (claim / handoff / crash takeover via pid liveness), topology epoch | Consumed by `AdaptiveRing` automatically; reach for it directly when composing a new multi-peer primitive that needs cross-process peer accounting | [peer_directory.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/peer_directory.rs) |
 | [`LocaleAdaptiveRing`](rings/locale-adaptive-ring/) | Three-locale wrapper (Anon / File / ShmFs) around AdaptiveRing; ships with `LocaleAdaptiveRingSidecar` + `DefaultLocalePolicy` for hysteresis-gated migrations | You want runtime morphability across storage locales | [locale_adaptive_ring.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/locale_adaptive_ring.rs) |
@@ -207,7 +204,7 @@ the workspace stays buildable everywhere.
 | Type | Cargo gate | What it is | Reference |
 |---|---|---|---|
 | [`DirectFileRing`](linux/direct-file-ring/) | `cfg(any(unix, windows))` | Non-mmap pread/pwrite ring with page-cache bypass: `O_DIRECT` (Linux/FreeBSD), `F_NOCACHE` (macOS), `FILE_FLAG_NO_BUFFERING` (Windows) | [protocol_direct_file.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/protocol_direct_file.rs) |
-| [`fd_handoff::send_fd` / `recv_fd`](linux/fd-handoff/) | `cfg(any(unix, windows))` | SCM_RIGHTS fd passing over a Unix socket (unix, incl. macOS); `DuplicateHandle` (Windows) | [fd_handoff.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/fd_handoff.rs) |
+| [`fd_handoff`](linux/fd-handoff/) | `cfg(any(unix, windows))` | `send_fd` / `recv_fd`: SCM_RIGHTS fd passing over a Unix socket (Unix, macOS included); `send_handle` / `recv_handle`: `DuplicateHandle` (Windows) | [fd_handoff.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/fd_handoff.rs) |
 | [`HugepageRegion`](linux/hugepages/) | `cfg(target_os = "linux")` | MAP_HUGETLB anon mmap (2 MB or 1 GB pages) | [hugepages.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/hugepages.rs) |
 | [`VsockSocket`](linux/locale-vsock/) | `cfg(any(target_os = "linux", windows))` | AF_VSOCK SOCK_STREAM for host-VM byte streaming | [locale_vsock.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/locale_vsock.rs) |
 | [`WireSocket`](linux/locale-wire/) | `wire-locale` feature (Linux / Windows / FreeBSD / macOS) | Raw-L2 NIC-bypass socket: AF_XDP (Linux), XDP (Windows), netmap (FreeBSD), BPF (macOS) | [locale_wire.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/locale_wire.rs) |
@@ -218,9 +215,10 @@ Two further OS-specific primitives, referenced here by source: `SuperPageRegion`
 mmap (FreeBSD `MAP_ALIGNED_SUPER`, macOS x86_64 `VM_FLAGS_SUPERPAGE_SIZE_2MB`)
 that backs `AdaptiveRing::create_hugepage` on those OSes; and `KernelAsyncRing`
 ([kernel_async_ring.rs](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/kernel_async_ring.rs),
-`cfg(any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos"))`)
-- the kernel async-I/O ring (io_uring on Linux, IoRing on Windows, POSIX `aio`
-on FreeBSD / macOS).
+`cfg(any(subetha_io_uring, windows, target_os = "freebsd", target_os = "macos"))`,
+where `subetha_io_uring` is Linux on x86_64, aarch64, riscv64, loongarch64 or
+powerpc64) - the kernel async-I/O ring (io_uring on Linux, IoRing on Windows,
+POSIX `aio` on FreeBSD / macOS).
 
 ## Windows-only substrate primitives
 

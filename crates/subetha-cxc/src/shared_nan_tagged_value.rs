@@ -29,11 +29,11 @@
 //!
 //! Dynamic-language-style heterogeneous values + fine-grained
 //! typed-pointer discrimination in 64 bits total, with zero heap
-//! allocation and position-independent across processes. This is
-//! strictly more expressive than V8/SpiderMonkey NaN boxing (which
-//! is single-process) and than naive `Box<dyn Trait>` polymorphism
-//! (which costs ~24 bytes per slot for box+vtable plus a heap
-//! allocation).
+//! allocation and position-independent across processes. NaN boxing
+//! in an interpreter such as SpiderMonkey holds addresses, which mean
+//! nothing in another process, and `Box<dyn Trait>` polymorphism costs
+//! 16 bytes per slot for the data and vtable pointers plus a heap
+//! allocation for a value with a size.
 //!
 //! # Use cases
 //!

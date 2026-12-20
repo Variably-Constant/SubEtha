@@ -1,11 +1,15 @@
 //! `LazyConfig<T>` - thundering-herd-proof distributed config fetch.
 //!
 //! Composite primitive built on `SharedOnceCell<T>` + (optionally)
-//! the BackgroundScheduler's Pass dispatch. Guarantees that the
-//! config-fetch closure runs exactly once across all participating
-//! processes - no matter how many of them call `get_or_fetch`
-//! concurrently. The losers of the CAS race spin until the winner
-//! publishes, then read the canonical value.
+//! the BackgroundScheduler's Pass dispatch. Guarantees that one
+//! config-fetch closure runs at a time across all participating
+//! processes and exactly one result is published - no matter how many
+//! of them call `get_or_fetch` concurrently. For a caller that finds a
+//! fetch in flight, `get_or_fetch` returns [`Fetch::Pending`] at once
+//! rather than waiting for it, and the caller reads the published value
+//! on a later call. A fetcher whose process dies, or whose fetch panics,
+//! before publishing is replaced by the next caller, whose fetch then
+//! runs, so a fetch runs more than once only after one ended unpublished.
 //!
 //! # Why this exists
 //!
@@ -19,8 +23,8 @@
 //! # Two access modes
 //!
 //! 1. **Local fetcher**: `get_or_fetch(|| { ... })` runs the
-//!    closure in the calling process if it wins the CAS; losers
-//!    block until the winner publishes.
+//!    closure in the calling process if it takes the fetch claim;
+//!    for other callers it returns Pending until the value is published.
 //!
 //! 2. **Scheduler-dispatched fetcher** (extension): submit a Pass
 //!    via the BackgroundScheduler with a registered closure_id.
@@ -28,19 +32,36 @@
 //!    fetcher; the result is published via the SharedOnceCell. This
 //!    allows the fetch to happen in a process dedicated to that
 //!    role (e.g., a privileged process with network access) while
-//!    other processes only block on the cell.
+//!    other processes only read the cell.
 //!
-//! Both modes share the same underlying CAS protocol, so the
+//! Both modes share the same fetch claim, so the
 //! thundering-herd-prevention property holds either way.
 
 use std::path::Path;
 use std::sync::Arc;
 
+pub use crate::shared_once_cell::Fetch;
 use crate::shared_once_cell::{SharedOnceCell, SharedOnceError};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LazyConfigError {
     Once(SharedOnceError),
+}
+
+impl std::fmt::Display for LazyConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Once(e) => write!(f, "once cell: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LazyConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Once(e) => Some(e),
+        }
+    }
 }
 
 impl From<SharedOnceError> for LazyConfigError {
@@ -93,23 +114,27 @@ impl<T: Copy + Send + Sync + 'static> LazyConfig<T> {
         self.cell.is_initialized()
     }
 
-    /// Get the value if cached. Otherwise, race to be the canonical
-    /// fetcher: the CAS winner runs `fetcher` and publishes; CAS
-    /// losers block until the winner publishes, then return the
-    /// canonical value.
-    ///
-    /// Across all processes mapping this file, `fetcher` runs at
-    /// most once per process and only one process's result becomes
-    /// canonical. (In practice with the CAS-then-fetch protocol
-    /// from `SharedOnceCell::get_or_init`, the winner is the
-    /// only one to actually run the fetcher.)
-    pub fn get_or_fetch<F: FnOnce() -> T>(&self, fetcher: F) -> T {
-        let was_loaded = self.cell.is_initialized();
-        let v = self.cell.get_or_init(fetcher);
-        self.ring_sidecar.push_op(
-            crate::sidecar_ops::lazy_config::OP_FETCH,
-            if was_loaded { 0 } else { 1 }, // cold-fetch path
-        );
+    /// The loaded config, or `fetcher`'s, run under the cell's one fetch
+    /// claim so that across every process mapping this file at most one
+    /// fetch runs at a time. For a caller that finds a live caller's fetch
+    /// in flight it returns [`Fetch::Pending`] at once, and that caller
+    /// reads the value on a later call; a fetch claim whose holder is gone
+    /// is taken over, and a fetch that panics gives the claim back.
+    pub fn get_or_fetch<F: FnOnce() -> T>(&self, fetcher: F) -> Fetch<T> {
+        if let Some(v) = self.cell.get() {
+            self.ring_sidecar.push_op(crate::sidecar_ops::lazy_config::OP_FETCH, 0);
+            return Fetch::Ready(v);
+        }
+        self.fetch_unloaded(fetcher)
+    }
+
+    /// [`get_or_fetch`](Self::get_or_fetch) when the config was not loaded
+    /// at its first look.
+    #[cold]
+    #[inline(never)]
+    fn fetch_unloaded<F: FnOnce() -> T>(&self, fetcher: F) -> Fetch<T> {
+        let v = self.cell.get_or_fetch(fetcher);
+        self.ring_sidecar.push_op(crate::sidecar_ops::lazy_config::OP_FETCH, 1); // cold-fetch path
         v
     }
 
@@ -163,8 +188,7 @@ mod tests {
     fn first_fetch_loads_value() {
         let p = tmp("first");
         let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
-        let v = c.get_or_fetch(|| 12345);
-        assert_eq!(v, 12345);
+        assert_eq!(c.get_or_fetch(|| 12345), Fetch::Ready(12345));
         assert!(c.is_loaded());
         assert_eq!(c.try_get(), Some(12345));
     }
@@ -174,35 +198,42 @@ mod tests {
         let p = tmp("second");
         let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
         // Prime the cache; this fetcher must run.
-        let _primed = c.get_or_fetch(|| 100);
+        assert_eq!(c.get_or_fetch(|| 100), Fetch::Ready(100));
         // Second fetcher must not run; if it ran, the panic fires.
-        let v = c.get_or_fetch(|| panic!("must not run on loaded config"));
-        assert_eq!(v, 100);
+        assert_eq!(c.get_or_fetch(|| panic!("must not run on loaded config")), Fetch::Ready(100));
     }
 
+    /// Sixteen callers fetching together run one fetch between them: the
+    /// call returns Pending to the rest, none of them waiting, and every
+    /// caller reads the one value once it is published.
     #[test]
     fn fetch_runs_at_most_once_under_concurrency() {
         let p = tmp("concurrent");
-        let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
-        let cell = c.cell.clone();
+        let c: Arc<LazyConfig<u64>> = Arc::new(LazyConfig::create(&p).unwrap());
         let runs = Arc::new(AtomicU32::new(0));
-        let mut handles = vec![];
-        for _ in 0..16 {
-            let cell = cell.clone();
-            let runs = runs.clone();
-            handles.push(thread::spawn(move || {
-                cell.get_or_init(|| {
-                    runs.fetch_add(1, Ordering::AcqRel);
-                    // Simulate slow fetch so workers actually race.
-                    thread::sleep(Duration::from_millis(5));
-                    9999u64
+        let gate = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let (c, runs, gate) = (Arc::clone(&c), Arc::clone(&runs), Arc::clone(&gate));
+                thread::spawn(move || {
+                    gate.wait();
+                    c.get_or_fetch(|| {
+                        runs.fetch_add(1, Ordering::AcqRel);
+                        // A slow fetch, so the other callers arrive while it runs.
+                        thread::sleep(Duration::from_millis(50));
+                        9999u64
+                    })
                 })
-            }));
-        }
-        let results: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert!(results.iter().all(|v| *v == 9999));
-        assert_eq!(runs.load(Ordering::Acquire), 1,
-                   "fetcher must run EXACTLY once across 16 concurrent callers");
+            })
+            .collect();
+        let results: Vec<Fetch<u64>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(runs.load(Ordering::Acquire), 1, "one fetch ran across 16 concurrent callers");
+        assert!(
+            results.iter().all(|r| matches!(r, Fetch::Ready(9999) | Fetch::Pending)),
+            "a caller got something else: {results:?}"
+        );
+        assert!(results.contains(&Fetch::Ready(9999)), "the fetcher got its value");
+        assert_eq!(c.try_get(), Some(9999), "every later caller reads it");
     }
 
     #[test]
@@ -211,10 +242,8 @@ mod tests {
         let a: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
         let b: LazyConfig<u64> = LazyConfig::open(&p).unwrap();
         // Process A fetches; B sees the result without running.
-        let v_a = a.get_or_fetch(|| 7777);
-        let v_b = b.get_or_fetch(|| panic!("must not run after A loaded"));
-        assert_eq!(v_a, 7777);
-        assert_eq!(v_b, 7777);
+        assert_eq!(a.get_or_fetch(|| 7777), Fetch::Ready(7777));
+        assert_eq!(b.get_or_fetch(|| panic!("must not run after A loaded")), Fetch::Ready(7777));
         assert!(b.is_loaded());
     }
 
@@ -232,15 +261,14 @@ mod tests {
         let p = tmp("disk-persist");
         {
             let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
-            let _primed = c.get_or_fetch(|| 8888);
+            assert_eq!(c.get_or_fetch(|| 8888), Fetch::Ready(8888));
             c.flush().unwrap();
         }
         let c2: LazyConfig<u64> = LazyConfig::open(&p).unwrap();
         assert!(c2.is_loaded());
         assert_eq!(c2.try_get(), Some(8888));
         // Subsequent fetch returns cached value.
-        let v = c2.get_or_fetch(|| panic!("must not run on already-loaded config"));
-        assert_eq!(v, 8888);
+        assert_eq!(c2.get_or_fetch(|| panic!("must not run on already-loaded config")), Fetch::Ready(8888));
     }
 
     #[test]
@@ -255,6 +283,33 @@ mod tests {
             ttl_ms: 60_000,
             debug: 1,
         });
-        assert_eq!(loaded, ConfigBytes { max_conns: 256, ttl_ms: 60_000, debug: 1 });
+        assert_eq!(loaded, Fetch::Ready(ConfigBytes { max_conns: 256, ttl_ms: 60_000, debug: 1 }));
+    }
+
+    /// A fetch claimed by a process that died before publishing is taken
+    /// over: the next caller's fetch runs and its result is the config.
+    #[test]
+    fn a_fetch_claimed_by_a_process_that_is_gone_is_taken_over() {
+        let p = tmp("gone");
+        let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
+        // No system hands out pid u32::MAX - 1, and a stamp of 0 leaves
+        // liveness to the pid alone.
+        c.cell.set_fetch_claim_for_tests(crate::process_identity::holder(u32::MAX - 1, 0));
+        assert_eq!(c.get_or_fetch(|| 31), Fetch::Ready(31));
+        assert_eq!(c.try_get(), Some(31));
+    }
+
+    /// A fetch that panics leaves the config unloaded and its claim free,
+    /// so the next caller's fetch loads it.
+    #[test]
+    fn a_fetch_that_panics_leaves_the_config_for_the_next_caller() {
+        let p = tmp("panic");
+        let c: LazyConfig<u64> = LazyConfig::create(&p).unwrap();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.get_or_fetch(|| -> u64 { panic!("the config service refused") })
+        }));
+        assert!(failed.is_err(), "the panic reached the caller");
+        assert!(!c.is_loaded());
+        assert_eq!(c.get_or_fetch(|| 64), Fetch::Ready(64));
     }
 }

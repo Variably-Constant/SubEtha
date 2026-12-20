@@ -85,35 +85,15 @@ Describe 'runspaces' {
         $ch.Dispose()
     }
 
-    It 'block a second runspace on a write hold until it is released' {
-        $lock = New-SubEthaRWLock -Path (Join-Path $script:dir 'lock')
-        $hold = $lock.Write()
-        $waiter = Start-SEJob -Arguments @($lock) -Script {
-            param($l)
-            $first = $null -eq $l.TryWrite()
-            $h = $l.WriteFor(5)
-            $second = $null -ne $h
-            if ($h) { $h.Release() }
-            "$first $second"
-        }
-        Start-Sleep -Milliseconds 200
-        $hold.Release()
-        Wait-SEJob $waiter | Should -Be 'True True'
-        $lock.Dispose()
-    }
-
-    It 'share two permits among four runspaces' {
-        $sem = New-SubEthaSemaphore -Path (Join-Path $script:dir 'sem') -Initial 2
+    It 'add the same values to one set from four runspaces, each new to exactly one' {
+        $set = New-SubEthaUniversal -Path (Join-Path $script:dir 'set') -Capacity 1024
         $jobs = 1..4 | ForEach-Object {
-            Start-SEJob -Arguments @($sem) -Script {
-                param($s)
-                $permit = $s.AcquireFor(10)
-                if ($null -eq $permit) { 'timed out' } else { Start-Sleep -Milliseconds 100; $permit.Release(); 'held' }
-            }
+            Start-SEJob -Arguments @($set) -Script { param($s) $s.InsertMany([uint64[]] (0..199)) }
         }
-        $jobs | ForEach-Object { Wait-SEJob $_ | Should -Be 'held' }
-        $sem.Available() | Should -Be 2
-        $sem.Dispose()
+        $new = ($jobs | ForEach-Object { Wait-SEJob $_ } | Measure-Object -Sum).Sum
+        $new | Should -Be 200 -Because 'every value is new to exactly one of the runspaces adding it'
+        $set.Count() | Should -Be 200
+        $set.Dispose()
     }
 
     It 'drain two producers sending from two runspaces' {

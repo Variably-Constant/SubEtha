@@ -30,6 +30,21 @@ Describe 'SubEtha.Channel' {
         $other.Dispose()
         $c.Dispose()
     }
+
+    It 'rounds a capacity up, so an open naming the same number attaches' {
+        $path = Join-Path $script:dir 'rounded'
+        $c = New-SubEthaChannel -Path $path -Capacity 1000
+        $c.Send('rounded') | Should -BeTrue
+        $other = Open-SubEthaChannel -Path $path -Capacity 1000
+        Get-SEText $other.Recv() | Should -Be 'rounded'
+        $other.Dispose()
+        $exact = Open-SubEthaChannel -Path $path -Capacity 1024
+        $null -eq $exact.Recv() | Should -BeTrue
+        $exact.Dispose()
+        { Open-SubEthaChannel -Path $path -Capacity 64 -ErrorAction Stop } | Should -Throw '*capacity is 1024 where 64 was asked for*'
+        { Open-SubEthaChannel -Path (Join-Path $script:dir 'absent') -ErrorAction Stop } | Should -Throw
+        $c.Dispose()
+    }
 }
 
 Describe 'SubEtha.AdaptiveQueue' {
@@ -53,6 +68,19 @@ Describe 'SubEtha.AdaptiveQueue' {
         $moved = $q.MaybeChangeShape()
         ($null -eq $moved) -or ($moved -is [SubEtha.QueueShape]) | Should -BeTrue
         { $q.ChangeShapeTo([SubEtha.QueueShape]::Map) } | Should -Throw
+        $q.Dispose()
+    }
+
+    It 'rounds its capacity up and answers how much of a batch went in' {
+        # Three rounds up to four, which a batch of ten overfills.
+        $q = New-SubEthaAdaptiveQueue -Path (Join-Path $script:dir 'adaptive-small') -Capacity 3
+        $sent = $q.SendMany(@(0..9 | ForEach-Object { "item$_" }))
+        $sent | Should -BeGreaterThan 0
+        $sent | Should -BeLessThan 10
+        $q.SendMany(@('more')) | Should -Be 0 -Because 'a full queue takes nothing'
+        $taken = @($q.RecvMany(16) | ForEach-Object { Get-SEText $_ })
+        $taken.Count | Should -Be $sent
+        $taken[0] | Should -Be 'item0'
         $q.Dispose()
     }
 }
@@ -130,5 +158,24 @@ Describe 'SubEtha.QosPolicy' {
         $s.Durability() | Should -Be ([SubEtha.Durability]::Volatile)
         $s.Dispose()
         { New-SubEthaQosPolicy -KeepAll -KeepLast 5 -ErrorAction Stop } | Should -Throw
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaChannel -Path $p -Senders 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaChannel -Path $p -Readers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaAdaptiveQueue -Path $p -Senders 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaAdaptiveQueue -Path $p -AutoOrder -1 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*-1 is not a finite number of at least zero*'
+        { New-SubEthaAdaptiveQueue -Path $p -AutoOrder ([double]::NaN) -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaWorkQueue -Path $p -Thieves 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaKvMap -Path $p -Readers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaKvMap -Path $p -Writers 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaQosPolicy -MaxLatency -0.5 -ErrorAction Stop } |
+            Should -Throw -ErrorId $id -ExpectedMessage '*the timeout must be a non-negative number of seconds*'
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
     }
 }

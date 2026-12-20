@@ -1,7 +1,6 @@
-//! Per-instance handshake header: generation + in-flight refcounts.
-//!
-//! The header is two cache lines wide to keep the read-mostly generation
-//! field from false-sharing with the write-hot in-flight counters.
+//! Per-instance handshake header: a generation and a strategy tag on one
+//! cache line, and the in-flight op counts of the two live generations on
+//! the next.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -40,18 +39,14 @@ impl HandshakeHeader {
     /// Enter an op. Returns the captured generation, which the caller
     /// must pass to [`Self::exit_op`] to release the in-flight slot.
     ///
-    /// Uses the standard RCU/epoch **double-check** pattern: load the
-    /// generation, increment the matching in_flight slot, re-load the
-    /// generation; retry if the generation changed between loads. This
-    /// closes the race where a migration completes (bump + drain + free)
-    /// after the first load but before the increment, which would
-    /// otherwise leave the reader holding an in_flight slot on a freed
-    /// generation.
-    ///
-    /// Adds ~1 cycle (a second Acquire load) on the common no-migration
-    /// path. The Acquire on the in-flight fetch_add also enables the
-    /// pair `state.store(Release) + fence(SeqCst) + in_flight.load(Acquire)`
-    /// for primitives that need to skip wakeups when no waiters exist.
+    /// Loads the generation, increments the matching in-flight slot, and
+    /// loads the generation again, retrying when it moved between the two
+    /// loads, so an op never holds a slot of a generation a migration has
+    /// bumped past and drained. With no migration under way that is one
+    /// more Acquire load. The increment is AcqRel, so a coordinator's
+    /// `state.store(Release)`, a `SeqCst` fence and
+    /// [`in_flight_count`](Self::in_flight_count) tell it whether an op is
+    /// in flight to wake.
     #[inline(always)]
     pub fn enter_op(&self) -> u32 {
         loop {
@@ -70,12 +65,9 @@ impl HandshakeHeader {
         }
     }
 
-    /// Read the in-flight count for a given generation.
-    ///
-    /// Used by primitive coordinators to decide whether to skip wakeup
-    /// after a state transition. For the safe skip-wakeup pattern,
-    /// pair this with a `SeqCst` fence after the state store and use
-    /// `Acquire` ordering on this load.
+    /// The in-flight count of `generation`'s parity slot, read with
+    /// Acquire. After a state store and a `SeqCst` fence, zero means no op
+    /// is in flight to wake.
     #[inline]
     pub fn in_flight_count(&self, generation: u32) -> u64 {
         self.in_flight[(generation & 1) as usize].load(Ordering::Acquire)
@@ -92,10 +84,9 @@ impl HandshakeHeader {
         self.strategy_tag.load(Ordering::Relaxed)
     }
 
-    /// Bump generation only. Used for data-layout migration without
-    /// changing the strategy tag.
-    ///
-    /// Returns the old generation so the caller can drain its in-flight slot.
+    /// Bump the generation and leave the strategy tag, for a data-layout
+    /// migration with no strategy change. Returns the old generation, whose
+    /// in-flight slot the caller drains.
     pub fn bump_generation(&self) -> u32 {
         let old_value = self.generation.load(Ordering::Acquire);
         self.generation.store(old_value.wrapping_add(1), Ordering::Release);
@@ -124,10 +115,7 @@ impl HandshakeHeader {
         old_value
     }
 
-    /// Wait until the given generation has zero in-flight ops.
-    ///
-    /// Spins. Caller is the migration coordinator and migration is rare,
-    /// so spinning is acceptable here.
+    /// Spin until `generation`'s in-flight slot reads zero.
     pub fn drain(&self, generation: u32) {
         let slot = (generation & 1) as usize;
         while self.in_flight[slot].load(Ordering::Acquire) != 0 {

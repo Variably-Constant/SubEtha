@@ -15,7 +15,6 @@
 //! Every push copies the caller's bytes into the slot; a payload
 //! shorter than the slot is zero-filled past its end.
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{fence, Ordering};
 
@@ -43,7 +42,7 @@ pub struct RawDeque {
     capacity: usize,
     slot_bytes: usize,
     layout: ElementLayout,
-    _file: File,
+    _file: crate::region_file::MappedFile,
 }
 
 // SAFETY: the mmap is Send and Sync, and the Chase-Lev protocol is the
@@ -96,26 +95,28 @@ impl RawDeque {
             (*header_ptr).layout_tag = layout.tag;
         }
         mmap.flush()?;
-        Ok(Self { mmap, capacity, slot_bytes, layout, _file: file })
+        Ok(Self { mmap, capacity, slot_bytes, layout, _file: crate::region_file::MappedFile::kept(file) })
     }
 
-    /// Open an existing deque as a thief. The header's slot width, tag
-    /// and alignment are checked against `layout`; a different slot
-    /// width is a `SlotBytesMismatch` and a different tag or alignment
-    /// an `InvalidMagic`, because the region is not the one the caller
-    /// described.
+    /// Open an existing deque as a thief. A file shorter than its header
+    /// or than the slots its header records, or whose magic, slot width,
+    /// element alignment or layout tag differs from what `layout`
+    /// describes, is [`DequeError::LayoutMismatch`] naming the field.
     pub fn open_as_thief(
         path: impl AsRef<Path>, layout: ElementLayout,
     ) -> Result<Self, DequeError> {
         Self::check_layout(&layout)?;
         let file = crate::region_file::open_existing(path.as_ref())?;
-        let len = file.metadata()?.len() as usize;
-        if len < std::mem::size_of::<DequeHeader>() {
-            return Err(DequeError::InvalidMagic);
+        let len = file.metadata()?.len();
+        let header = std::mem::size_of::<DequeHeader>() as u64;
+        if len < header {
+            return Err(DequeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length", len, header,
+            )));
         }
         // SAFETY: the file's bytes back this process's view; the header
         // is validated before any slot is read.
-        let mmap = unsafe { MmapOptions::new().len(len).map_mut(&file)? };
+        let mmap = unsafe { MmapOptions::new().len(len as usize).map_mut(&file)? };
         let header_ptr = mmap.as_ptr() as *const DequeHeader;
         let (magic, capacity, slot_bytes, alignment, tag) = unsafe {
             (
@@ -126,22 +127,21 @@ impl RawDeque {
                 (*header_ptr).layout_tag,
             )
         };
-        if magic != DEQUE_MAGIC { return Err(DequeError::InvalidMagic); }
-        let expected = raw_slot_bytes(layout.slot_size) as u32;
-        if slot_bytes != expected {
-            return Err(DequeError::SlotBytesMismatch {
-                file_slot_bytes: slot_bytes,
-                type_slot_bytes: expected,
-            });
-        }
-        if alignment != layout.alignment as u32 || tag != layout.tag {
-            return Err(DequeError::InvalidMagic);
+        crate::layout::Mismatch::first(&[
+            ("magic", magic, DEQUE_MAGIC),
+            ("slot size", u64::from(slot_bytes), raw_slot_bytes(layout.slot_size) as u64),
+            ("alignment", u64::from(alignment), layout.alignment as u64),
+            ("layout tag", tag, layout.tag),
+        ])
+        .map_err(DequeError::LayoutMismatch)?;
+        let slots_end = header.saturating_add(capacity.saturating_mul(u64::from(slot_bytes)));
+        if len < slots_end {
+            return Err(DequeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length", len, slots_end,
+            )));
         }
         let capacity = capacity as usize;
-        if len < std::mem::size_of::<DequeHeader>() + capacity * slot_bytes as usize {
-            return Err(DequeError::InvalidMagic);
-        }
-        Ok(Self { mmap, capacity, slot_bytes: slot_bytes as usize, layout, _file: file })
+        Ok(Self { mmap, capacity, slot_bytes: slot_bytes as usize, layout, _file: crate::region_file::MappedFile::kept(file) })
     }
 
     fn header(&self) -> &DequeHeader {
@@ -365,11 +365,12 @@ mod tests {
         assert_eq!(stolen, (0..5).collect::<Vec<_>>());
         assert!(matches!(
             RawDeque::open_as_thief(&p, layout(24)),
-            Err(DequeError::SlotBytesMismatch { file_slot_bytes: 8, type_slot_bytes: 24 })
+            Err(DequeError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("slot size", 8, 24)
         ));
         assert!(matches!(
             RawDeque::open_as_thief(&p, ElementLayout { tag: 5, ..layout(8) }),
-            Err(DequeError::InvalidMagic)
+            Err(DequeError::LayoutMismatch(m))
+                if m == crate::layout::Mismatch::new("layout tag", 0x5241_5744_4551_5545, 5)
         ));
         drop(thief);
         drop(owner);
@@ -390,7 +391,7 @@ mod tests {
         ), "alignment zero is not a layout");
         assert!(matches!(
             RawDeque::open_as_thief(&p, ElementLayout { slot_size: 8, alignment: 1, tag: 0 }),
-            Err(DequeError::InvalidMagic)
+            Err(DequeError::LayoutMismatch(m)) if m == crate::layout::Mismatch::new("alignment", 8, 1)
         ), "a typed u64 region declares alignment 8");
         let raw_thief = RawDeque::open_as_thief(&p, ElementLayout { slot_size: 8, alignment: 8, tag: 0 }).unwrap();
         let mut out = [0u8; 8];

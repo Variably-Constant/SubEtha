@@ -3,15 +3,11 @@ title: "Wait Calibration"
 weight: 51
 ---
 
-# Wait calibration
-
 Every blocking wait in `subetha-cxc` holds its thread in up to three
 phases before it sleeps: a spin, a hardware monitor wait where the
 processor has one, and the kernel park. That covers the `Blocking*`
-rings, [`BlockingSemaphore`]({{< ref "blocking-semaphore" >}}),
-[`BlockingRWLock`]({{< ref "blocking-rw-lock" >}}),
-[`SharedCondvar`]({{< ref "shared-condvar" >}}) and every other caller
-of [`CrossProcessWaker::wait`]({{< ref "cross-process-waker" >}}).
+rings, [`SharedCondvar`]({{< ref "shared-condvar" >}}) and every other
+caller of [`CrossProcessWaker::wait`]({{< ref "cross-process-waker" >}}).
 `subetha_cxc::wait_calibration` measures what each phase costs on the
 host it runs on, in the background, and gives each wait the lengths
 the ski-rental rule derives from those costs. Until it has measured,
@@ -39,14 +35,19 @@ a wait keeps 0.5.1's fixed ladder.
   remainder of the monitor phase shorter than the guard floor spins
   without arming, since its timer alone would end it that fast.
 
-`wait_active::active_plan(park_kind)` answers the plan a wait of that
+`wait_active::active_plan(park_kind)` returns the plan a wait of that
 park kind takes now, on the calling thread.
+`wait_active::plan_in_force(park_kind)` returns the same plan without
+starting the calibration, with `PlanSource::Calibrated` or
+`PlanSource::Fallback` saying where it came from. A contended
+`claim::Claim` waits by it.
 
 ## What is measured
 
 The first blocking wait in a process starts one background thread,
-`subetha-wait-calibration`. For each class of core it takes, from the
-cache or by measuring:
+`subetha-wait-calibration`; a claim's wait reads the plan without
+starting it. For each class of core it takes, from the cache or by
+measuring:
 
 - the intrinsic facts, once: the counter's rate against the monotonic
   clock, its tick, the cycles one spin hint takes, and for each timed
@@ -64,12 +65,20 @@ cache or by measuring:
   second reading is the park it meets, and on a host where a park costs
   less the shorter it lasts it is the smaller of the two.
 
-The thread reads the machine's busy logical processors every second.
-The four bands are under a quarter busy, a quarter to a half, a half to
-three quarters, and the rest. A wait takes the plan of the band the
-last reading named, and a wake set is filed under the band the reading
-before it named. Each band is measured at most once per process, and a
-band with no wake set in force keeps the fixed ladder.
+The thread reads the machine's busy logical processors 100 ms after it
+has the intrinsic facts, then every second. The four bands are under a
+quarter busy, a quarter to a half, a half to three quarters, and the
+rest. A wait takes the plan of the band the last reading named, and a
+wake set is filed under the band the reading before it named. Each band
+is measured at most once per process, and a band with no wake set in
+force keeps the fixed ladder.
+
+Before its first reading, the thread takes from the cache the band the
+host's last reading named. From the moment it has read the cache, a
+wait takes that band's plan, where the cache holds the band's wake set,
+so a process that lives less than a second still waits calibrated. Each
+reading whose band differs from the one this process last wrote is
+written to the cache.
 
 Each fact is the smallest statistic of five windows run back to back,
 kept with the busy logical processors across its window. A fact is not
@@ -104,9 +113,16 @@ measuring:
   not a directory, or belongs to another user, is refused and nothing is
   cached.
 
-Each record is one text file, `wait-<class>-intrinsic.txt` or
-`wait-<class>-band-<band>.txt`, written under a temporary name and
-renamed into place, so a reader finds a whole record. A record names
+Each record is one text file: `wait-<class>-intrinsic.txt`,
+`wait-<class>-band-<band>.txt`, or `wait-load-band.txt`, the band of the
+host's last load reading. A record is written under a temporary name
+and renamed into place, so a reader finds a whole record. The temporary
+name is `<record>.<pid>.<stamp>.<n>.tmp`: the writer's pid, a stamp of
+when the writer started, and a count. Before each write, the writer
+removes the record's temporary files whose writer is gone, which a
+process that died between its write and its rename leaves behind. A
+writer is gone when its pid names no process, or names one that started
+at another time. A record names
 its schema, the processor's vendor, family, model and stepping, the
 logical processor count and the hypervisor. One that names anything
 else, holds a line it does not know, or holds a value outside its bound
@@ -129,7 +145,7 @@ A value these cannot use is ignored and named, with the reason, by
 
 ## Report
 
-`wait_calibration::report()` answers the thread's state, the cache
+`wait_calibration::report()` returns the thread's state, the cache
 directory, the last load reading and its band, and for each class its
 placement, its intrinsic record, and each band's wake set with the plans
 in force for a local and a cross-process park. A record in force says

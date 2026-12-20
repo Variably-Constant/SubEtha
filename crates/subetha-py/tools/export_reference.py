@@ -26,6 +26,9 @@ STUB = HERE.parent / "python" / "subetha" / "__init__.pyi"
 SIDECAR = HERE.parent / "python" / "subetha" / "sidecar.py"
 RUST = HERE.parent / "src" / "lib.rs"
 
+# A method's name in the Rust where it differs from its name in the stub.
+RUST_NAMES = {"__buffer__": "__getbuffer__"}
+
 
 PYCLASS_NAME_RE = re.compile(r'#\[pyclass\([^)]*name\s*=\s*"([^"]+)"')
 STRUCT_RE = re.compile(r"^\s*(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")
@@ -90,7 +93,7 @@ def rust_docs(path: pathlib.Path) -> tuple[dict[tuple[str, str], str], dict[str,
     # `#[pyo3(signature = ...)]` reads as undocumented.
     attr_open = 0
 
-    fn_re = re.compile(r"^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
+    fn_re = re.compile(r"^\s*(?:pub\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")
     impl_re = re.compile(r"^\s*impl\s+([A-Za-z_][A-Za-z0-9_]*)")
     name_re = re.compile(r'name\s*=\s*"([^"]+)"')
 
@@ -270,7 +273,7 @@ def main() -> int:
                 out.append("")
             if members:
                 def describe(m):
-                    return first_line(m) or rust_methods.get((c.name, m.name), "")
+                    return first_line(m) or rust_methods.get((c.name, RUST_NAMES.get(m.name, m.name)), "")
 
                 described = any(describe(m) for m in members)
                 if described:
@@ -343,7 +346,7 @@ def main() -> int:
             for m in c.body:
                 if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and "property" not in decorators(m):
                     total += 1
-                    if first_line(m) or rust_methods.get((c.name, m.name), ""):
+                    if first_line(m) or rust_methods.get((c.name, RUST_NAMES.get(m.name, m.name)), ""):
                         described_count += 1
         missing = total - described_count
         pct = round(100 * described_count / total) if total else 0

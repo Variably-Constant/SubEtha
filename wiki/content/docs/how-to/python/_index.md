@@ -11,8 +11,8 @@ rather than from the Rust. Each answers one question for someone who
 has already sent a message across two processes in
 [SubEtha from Python](../../tutorial/python/).
 
-- [Install the package](install/) - from PyPI, from a build, and which
-  wheel a free-threaded interpreter needs.
+- [Install the package](install/) - from PyPI, from a build, and the
+  wheels a free-threaded interpreter takes.
 - [Choose a structure](choose-a-structure/) - name the shape you have,
   read off the structure that fits it.
 - [Make it fast](make-it-fast/) - the two shapes that cross the

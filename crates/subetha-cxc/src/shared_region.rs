@@ -2,9 +2,14 @@
 //! independent `OffsetPtr<T>` references.
 //!
 //! The foundational building block for cross-process pointer-bearing
-//! data structures (BTree nodes, trie nodes, linked lists, any
-//! pointer-graph). Pointers are `OffsetPtr<T> { index: u32 }` which
-//! resolve via `mmap_base + index * size_of::<T>()` in any process.
+//! data structures. Pointers are `OffsetPtr<T> { index: u32 }` which
+//! resolve via the slot array's base `+ index * size_of::<T>()` in any
+//! process.
+//!
+//! Allocation is lock-free; slots are not. `get`, `set` and `free` copy a
+//! whole `T` with no synchronization of their own, so a read racing a
+//! write of the same slot can tear, and a pointer kept past `free` reads
+//! whatever the slot holds next.
 //!
 //! # Layout
 //!
@@ -32,10 +37,12 @@
 //! 1. Try to pop from `free_head` (lock-free Treiber stack):
 //!    - Load packed `(counter, index)`.
 //!    - If `index == NIL_INDEX`, free list is empty; fall through.
+//!    - If `index == REGION_EXHAUSTED`, the list is empty and every slot
+//!      has been bumped: return Full, with no locked operation.
 //!    - Read `next[index]`; CAS `free_head` to `(counter+1, next)`.
 //!    - On success, return `OffsetPtr { index }`.
-//! 2. Bump alloc: `bump_next.fetch_add(1, AcqRel)`.
-//!    - If the returned index >= capacity, rollback and return Full.
+//! 2. Bump alloc: take an index below the capacity from `bump_next`.
+//!    - If the cursor refuses, mark the list and return Full.
 //!    - Write `value` into `slots[index]`; return `OffsetPtr { index }`.
 //!
 //! Free:
@@ -66,8 +73,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
-pub const REGION_MAGIC: u32 = 0x4150_5247;
+use crate::bump::Refusal;
+
+pub const REGION_MAGIC: u32 = 0x4150_5232;
 pub const NIL_INDEX: u32 = u32::MAX;
+
+/// The free-list head's index once the list is empty and an allocate has
+/// found the bump cursor spent: an allocate that finds it refuses with no
+/// locked operation. No slot has this index, since a region holds fewer
+/// than [`NIL_INDEX`] slots. A slot freed onto it carries it as its link,
+/// so the list empties back to it.
+pub(crate) const REGION_EXHAUSTED: u32 = NIL_INDEX - 1;
 
 #[repr(C, align(64))]
 pub struct RegionHeader {
@@ -97,22 +113,55 @@ pub const fn region_file_size(capacity: usize, slot_size: usize) -> usize {
         + capacity * slot_size                 // slots[]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum RegionError {
     Full,
     InvalidPtr,
     PayloadTooLarge,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The call passed what the region cannot take; the text says which
+    /// argument and what it must be.
+    InvalidArgument(&'static str),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for RegionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "every slot is allocated"),
+            Self::InvalidPtr => write!(f, "the pointer names no allocated slot"),
+            Self::PayloadTooLarge => {
+                write!(f, "the value does not fit a slot, or a slice is the wrong size")
+            }
+            Self::LayoutMismatch(m) => write!(f, "a region of another shape: {m}"),
+            Self::InvalidArgument(what) => write!(f, "{what}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RegionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full
+            | Self::InvalidPtr
+            | Self::PayloadTooLarge
+            | Self::LayoutMismatch(_)
+            | Self::InvalidArgument(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for RegionError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 /// Position-independent pointer to a slot in a SharedRegion. Stable
-/// across processes because the underlying MMF is byte-identical;
-/// adding `mmap_base + ptr.index * size_of::<T>()` resolves in any
+/// across processes because the underlying MMF is byte-identical; the
+/// slot array's base `+ ptr.index * size_of::<T>()` resolves in any
 /// process.
 #[derive(Debug)]
 #[repr(C)]
@@ -156,12 +205,35 @@ fn unpack(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
 }
 
+/// Put [`REGION_EXHAUSTED`] in the free-list head `free` while the list is
+/// empty, after the bump cursor refused an allocate. A slot freed first
+/// leaves the mark to the next allocate that finds the list empty and the
+/// cursor spent.
+#[cold]
+#[inline(never)]
+pub(crate) fn mark_exhausted(free: &AtomicU64) {
+    let mut head = free.load(Ordering::Acquire);
+    loop {
+        let (counter, idx) = unpack(head);
+        if idx != NIL_INDEX {
+            return;
+        }
+        let marked = pack(counter.wrapping_add(1), REGION_EXHAUSTED);
+        match free.compare_exchange_weak(head, marked, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(now) => head = now,
+        }
+    }
+}
+
 pub struct SharedRegion<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     next_offset: usize,
     slots_offset: usize,
+    /// The bump cursor's limit, the capacity, as a take reads it.
+    bump: crate::bump::Limit,
     _phantom: PhantomData<T>,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -194,7 +266,8 @@ impl<T: Copy + 'static> SharedRegion<T> {
             path.as_ref(),
             region_file_size(capacity, size_of::<T>()),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const RegionHeader)).magic == REGION_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const RegionHeader)).magic) },
+            u64::from(REGION_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, RegionError::LayoutMismatch))?;
         crate::mmf_warm::warm_mmap(&mut mmap);
@@ -255,16 +328,19 @@ impl<T: Copy + 'static> SharedRegion<T> {
         let next_offset = size_of::<RegionHeader>();
         let slots_offset = Self::slots_offset_for(capacity);
         let hdr = unsafe { &*(mmap.as_ptr() as *const RegionHeader) };
-        if hdr.magic != REGION_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size != size_of::<T>() as u32
-            || (hdr.slots_offset != 0 && hdr.slots_offset as usize != slots_offset)
-            || hdr.layout_tag != 0
-        {
-            return Err(RegionError::LayoutMismatch);
+        use crate::layout::Mismatch;
+        if let Err(m) = Mismatch::first(&[
+            ("magic", u64::from(hdr.magic), u64::from(REGION_MAGIC)),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("slot size", u64::from(hdr.slot_size), size_of::<T>() as u64),
+            Mismatch::recorded("slot start", u64::from(hdr.slots_offset), slots_offset as u64),
+            ("layout tag", hdr.layout_tag, 0),
+        ]) {
+            return Err(RegionError::LayoutMismatch(m));
         }
         Ok(Self {
-            _file: file, mmap, capacity, next_offset, slots_offset,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, next_offset, slots_offset,
+            bump: crate::bump::Limit::new(capacity as u64),
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -276,8 +352,13 @@ impl<T: Copy + 'static> SharedRegion<T> {
     ) -> Result<Self, RegionError> {
         let total = region_file_size(expected_capacity, size_of::<T>());
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(RegionError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(RegionError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mut mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         crate::mmf_warm::warm_mmap(&mut mmap);
@@ -324,7 +405,7 @@ impl<T: Copy + 'static> SharedRegion<T> {
         let mut count = 0usize;
         let (_, mut idx) = unpack(self.header().free_head.load(Ordering::Acquire));
         let mut visited = 0;
-        while idx != NIL_INDEX && (visited as usize) < self.capacity {
+        while idx < REGION_EXHAUSTED && (visited as usize) < self.capacity {
             count += 1;
             visited += 1;
             idx = self.next_link(idx as usize).load(Ordering::Acquire);
@@ -333,38 +414,56 @@ impl<T: Copy + 'static> SharedRegion<T> {
     }
 
     /// Allocate a slot. Tries the free list first, then bump
-    /// allocates. Returns `Err(Full)` when both are exhausted.
+    /// allocates. Returns `Err(Full)` when both are exhausted: the free-list
+    /// head holds the mark of an exhausted region, read with no locked
+    /// operation, or the bump cursor refused.
     pub fn allocate(&self, value: T) -> Result<OffsetPtr<T>, RegionError> {
         // 1. Try Treiber-stack pop from the free list.
         loop {
             let head = self.header().free_head.load(Ordering::Acquire);
             let (counter, idx) = unpack(head);
-            if idx == NIL_INDEX { break; } // free list empty; bump path
-            let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
-            let new_head = pack(counter.wrapping_add(1), next_idx);
-            if self.header().free_head.compare_exchange(
-                head, new_head, Ordering::AcqRel, Ordering::Acquire,
-            ).is_ok() {
-                unsafe { std::ptr::write(self.slot_ptr(idx as usize), value); }
-                self.ring_sidecar
-                    .push_op(crate::sidecar_ops::region::OP_ALLOCATE, 0);
-                return Ok(OffsetPtr::new(idx));
+            // Both tests compare with REGION_EXHAUSTED, so one compare's flags
+            // serve them; above it is NIL_INDEX, the empty list.
+            if idx < REGION_EXHAUSTED {
+                let next_idx = self.next_link(idx as usize).load(Ordering::Acquire);
+                let new_head = pack(counter.wrapping_add(1), next_idx);
+                if self.header().free_head.compare_exchange(
+                    head, new_head, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok() {
+                    unsafe { std::ptr::write(self.slot_ptr(idx as usize), value); }
+                    self.ring_sidecar
+                        .push_op(crate::sidecar_ops::region::OP_ALLOCATE, 0);
+                    return Ok(OffsetPtr::new(idx));
+                }
+                continue; // CAS lost; retry.
             }
-            // CAS lost; retry.
+            if idx == REGION_EXHAUSTED {
+                return self.refuse_allocate(Refusal::Recorded);
+            }
+            break; // free list empty; bump path
         }
         // 2. Bump allocation.
-        let idx = self.header().bump_next.fetch_add(1, Ordering::AcqRel);
-        if idx >= self.capacity as u64 {
-            self.header().bump_next.fetch_sub(1, Ordering::AcqRel);
-            self.ring_sidecar
-                .push_op(crate::sidecar_ops::region::OP_ALLOCATE, 1); // full
-            return Err(RegionError::Full);
-        }
-        let idx = idx as u32;
+        let Some(idx) = crate::bump::take64(&self.header().bump_next, &self.bump) else {
+            return self.refuse_allocate(Refusal::Counter);
+        };
         unsafe { std::ptr::write(self.slot_ptr(idx as usize), value); }
         self.ring_sidecar
             .push_op(crate::sidecar_ops::region::OP_ALLOCATE, 0);
-        Ok(OffsetPtr::new(idx))
+        Ok(OffsetPtr::new(idx as u32))
+    }
+
+    /// A refused allocate's return: marks the free-list head exhausted when
+    /// the bump cursor refused, then records the refusal. Out of line, so an
+    /// allocate holds nothing across a call.
+    #[cold]
+    #[inline(never)]
+    fn refuse_allocate(&self, why: Refusal) -> Result<OffsetPtr<T>, RegionError> {
+        if why == Refusal::Counter {
+            mark_exhausted(&self.header().free_head);
+        }
+        self.ring_sidecar
+            .push_op(crate::sidecar_ops::region::OP_ALLOCATE, 1); // full
+        Err(RegionError::Full)
     }
 
     /// Free a slot, returning the T it held. Pushes onto the
@@ -480,10 +579,10 @@ mod tests {
         let ptr = r.allocate(777).unwrap();
 
         let r2: SharedRegion<u64> = SharedRegion::create(&p, 16).unwrap();
-        assert_eq!(r2.get(ptr), Ok(777), "attach lost an allocation");
+        assert_eq!(r2.get(ptr).unwrap(), 777, "attach lost an allocation");
         assert!(matches!(
             SharedRegion::<u64>::create(&p, 8),
-            Err(RegionError::LayoutMismatch),
+            Err(RegionError::LayoutMismatch(_)),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -516,8 +615,68 @@ mod tests {
         let p = tmp("full");
         let r: SharedRegion<u32> = SharedRegion::create(&p, 4).unwrap();
         for i in 0..4u32 { r.allocate(i).unwrap(); }
-        assert_eq!(r.allocate(99).err(), Some(RegionError::Full));
+        assert!(matches!(r.allocate(99).err(), Some(RegionError::Full)));
         assert_eq!(r.len(), 4);  // rolled back
+    }
+
+    /// The allocate the bump cursor refuses puts the exhausted mark in the
+    /// free-list head: a later allocate refuses without moving the cursor,
+    /// the free-list walk stops at the mark, a slot freed onto the mark is
+    /// handed out again, the list empties back to the mark, and clear takes
+    /// the mark away.
+    #[test]
+    fn an_exhausted_region_refuses_from_its_free_list_head() {
+        let p = tmp("exhausted");
+        let r: SharedRegion<u32> = SharedRegion::create(&p, 4).unwrap();
+        let ptrs: Vec<_> = (0..4u32).map(|i| r.allocate(i).unwrap()).collect();
+        let free = || unpack(r.header().free_head.load(Ordering::Acquire)).1;
+        let cursor = || r.header().bump_next.load(Ordering::Acquire);
+        assert_eq!(free(), NIL_INDEX, "taking the last slot leaves the list empty, unmarked");
+        assert_eq!(cursor(), 4, "no take passed the capacity");
+        assert!(matches!(r.allocate(8), Err(RegionError::Full)));
+        assert_eq!(free(), REGION_EXHAUSTED, "the refused allocate left the mark");
+        assert_eq!(cursor(), 4, "the refused take was given back");
+        assert!(matches!(r.allocate(9), Err(RegionError::Full)));
+        assert_eq!(cursor(), 4, "a refusal from the mark moves no counter");
+        assert_eq!((r.free_count(), r.len()), (0, 4), "the walk stops at the mark");
+        assert_eq!(r.free(ptrs[2]).unwrap(), 2);
+        assert_eq!((r.free_count(), r.len()), (1, 3));
+        assert_eq!(r.allocate(7).unwrap(), ptrs[2], "a slot freed onto the mark is handed out again");
+        assert_eq!(free(), REGION_EXHAUSTED, "the list empties back to the mark");
+        r.clear();
+        assert_eq!(free(), NIL_INDEX, "clear takes the mark away");
+        assert_eq!(r.allocate(5).unwrap().index, 0);
+    }
+
+    /// Allocates racing past the capacity take every slot once between them,
+    /// and the region ends marked with its cursor at the capacity.
+    #[test]
+    fn racing_allocates_take_every_slot_once_and_leave_the_mark() {
+        const CAPACITY: usize = 4096;
+        let p = tmp("race-mark");
+        let r: Arc<SharedRegion<u64>> = Arc::new(SharedRegion::create(&p, CAPACITY).unwrap());
+        let takers: Vec<_> = (0..8u64)
+            .map(|t| {
+                let r = r.clone();
+                thread::spawn(move || {
+                    let mut got = Vec::new();
+                    loop {
+                        match r.allocate(t) {
+                            Ok(ptr) => got.push(ptr.index),
+                            Err(RegionError::Full) => return got,
+                            Err(e) => panic!("an allocate failed other than full: {e:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for idx in takers.into_iter().flat_map(|h| h.join().unwrap()) {
+            assert!((idx as usize) < CAPACITY && seen.insert(idx), "slot {idx} out of range or handed out twice");
+        }
+        assert_eq!(seen.len(), CAPACITY);
+        assert_eq!(r.header().bump_next.load(Ordering::Acquire), CAPACITY as u64);
+        assert_eq!(unpack(r.header().free_head.load(Ordering::Acquire)).1, REGION_EXHAUSTED);
     }
 
     #[test]
@@ -552,9 +711,9 @@ mod tests {
     fn free_invalid_ptr_returns_error() {
         let p = tmp("invalid");
         let r: SharedRegion<u64> = SharedRegion::create(&p, 4).unwrap();
-        assert_eq!(r.free(OffsetPtr::NIL).err(), Some(RegionError::InvalidPtr));
+        assert!(matches!(r.free(OffsetPtr::NIL).err(), Some(RegionError::InvalidPtr)));
         let oob = OffsetPtr::<u64>::new(100);
-        assert_eq!(r.free(oob).err(), Some(RegionError::InvalidPtr));
+        assert!(matches!(r.free(oob).err(), Some(RegionError::InvalidPtr)));
     }
 
     #[test]

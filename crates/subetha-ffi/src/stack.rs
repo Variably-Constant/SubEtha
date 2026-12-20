@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use subetha_cxc::adaptive_ring::UnlinkReport;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_stack::BlockingStack;
 use subetha_cxc::raw_treiber_stack::{ElementLayout, RawTreiberStack};
 use subetha_cxc::shared_treiber_stack::{StackError, STACK_NIL};
 
@@ -30,13 +30,13 @@ use crate::ring::{
 };
 use crate::batch::{run_pop_many, run_push_many};
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
-use crate::wait::{wait_until, Waiting, WAKE_ANY};
+use crate::wait::{wait_until, Waiting};
 
 /// The element layout a stack or deque is created with and every attach
 /// states. `element_size` bytes are stored per element; `alignment` is
 /// the element's alignment, a power of two; `tag` is a value the caller
 /// chooses to name the element's type, and an attach whose tag differs
-/// from the creator's is refused with `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// from the creator's is refused with `SUBETHA_E_LAYOUT_MISMATCH`.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Default)]
@@ -71,9 +71,9 @@ pub struct subetha_stack_stats {
 }
 
 pub(crate) struct StackObject {
-    stack: RawTreiberStack,
-    consumer_waker: CrossProcessWaker,
-    producer_waker: CrossProcessWaker,
+    /// The stack with its two wakers: every push and pop goes through it,
+    /// so a waiter on any surface wakes on any surface's push or pop.
+    blocking: BlockingStack,
     mode: u32,
     waiting: Waiting,
 }
@@ -83,9 +83,7 @@ impl StackObject {
         let mode = resolve_mode(options.mode)?;
         let (consumer_waker, producer_waker) = wakers_for(&Locale::File(path), options.max_waiters)?;
         Ok(Self {
-            stack,
-            consumer_waker,
-            producer_waker,
+            blocking: BlockingStack::from_parts(stack, consumer_waker, producer_waker),
             mode,
             waiting: Waiting::new(),
         })
@@ -95,12 +93,16 @@ impl StackObject {
     /// `SUBETHA_E_DESTROYED`.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.consumer_waker.wake_all();
-        self.producer_waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
+        self.blocking.producer_waker().wake_all();
+    }
+
+    fn stack(&self) -> &RawTreiberStack {
+        self.blocking.stack()
     }
 
     fn element_size(&self) -> usize {
-        self.stack.slot_size()
+        self.stack().slot_size()
     }
 
     fn try_push(&self, payload: &[u8]) -> Result<(), i32> {
@@ -110,45 +112,41 @@ impl StackObject {
                 format!("{} bytes exceed the {}-byte element", payload.len(), self.element_size()),
             ));
         }
-        self.stack.push(payload).map_err(stack_code)?;
-        self.consumer_waker.wake_one_up_to(WAKE_ANY);
-        Ok(())
+        self.blocking.try_push(payload).map_err(stack_code)
     }
 
     fn try_pop(&self, out: &mut [u8]) -> Result<usize, i32> {
-        match self.stack.pop(out) {
-            Some(n) => {
-                self.producer_waker.wake_one_up_to(WAKE_ANY);
-                Ok(n)
-            }
+        match self.blocking.try_pop(out) {
+            Some(n) => Ok(n),
             None => Err(SUBETHA_E_RING_EMPTY),
         }
     }
 
     fn push_wait(&self, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
-        wait_until(&self.waiting, &self.producer_waker, deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
+        wait_until(&self.waiting, self.blocking.producer_waker(), deadline, SUBETHA_E_RING_FULL, || self.try_push(payload))
     }
 
     fn pop_wait(&self, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
-        wait_until(&self.waiting, &self.consumer_waker, deadline, SUBETHA_E_RING_EMPTY, || self.try_pop(out))
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || self.try_pop(out))
     }
 
     fn peek(&self, out: &mut [u8]) -> Result<usize, i32> {
-        match self.stack.peek(out) {
+        match self.stack().peek(out) {
             Some(n) => Ok(n),
             None => Err(SUBETHA_E_RING_EMPTY),
         }
     }
 
     fn stats(&self) -> subetha_stack_stats {
-        let layout = self.stack.layout();
+        let stack = self.stack();
+        let layout = stack.layout();
         subetha_stack_stats {
             mode: self.mode,
-            capacity: self.stack.capacity() as u64,
+            capacity: stack.capacity() as u64,
             element_size: layout.slot_size as u64,
             alignment: layout.alignment as u64,
             tag: layout.tag,
-            approx_len: self.stack.approx_len() as u64,
+            approx_len: stack.approx_len() as u64,
             waker_full: self.waiting.waker_full(),
         }
     }
@@ -238,7 +236,7 @@ fn place(stack: Result<RawTreiberStack, StackError>, path: &Path, options: subet
 /// Obtain the stack at `path`: an empty one is initialized when the file
 /// does not exist, and an existing one is attached with its entries in
 /// place. A file built with another capacity or layout is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`. `capacity` is at least 1;
+/// `SUBETHA_E_LAYOUT_MISMATCH`. `capacity` is at least 1;
 /// `scan_interval_us` in the options is ignored, the stack has no sidecar.
 ///
 /// # Safety
@@ -263,8 +261,8 @@ pub unsafe extern "C" fn subetha_stack_create(
 
 /// Attach to the stack another process created at `path`; the file must
 /// exist, which is what tells this apart from `subetha_stack_create`.
-/// `SUBETHA_E_RING_IO` names an absent file and
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH` one of another shape.
+/// `SUBETHA_E_IO` names an absent file and
+/// `SUBETHA_E_LAYOUT_MISMATCH` one of another shape.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout`, `options` and `out`
@@ -507,7 +505,7 @@ pub unsafe extern "C" fn subetha_stack_read_stats(handle: subetha_handle, out: *
 /// Write the stack's dirty pages to its file.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_stack_flush(handle: subetha_handle) -> i32 {
-    with_stack(handle, |s| match s.stack.flush() {
+    with_stack(handle, |s| match s.stack().flush() {
         Ok(()) => SUBETHA_OK,
         Err(e) => stack_code(e),
     })
@@ -518,8 +516,8 @@ pub extern "C" fn subetha_stack_flush(handle: subetha_handle) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_stack_wake_all(handle: subetha_handle) -> i32 {
     with_stack(handle, |s| {
-        s.consumer_waker.wake_all();
-        s.producer_waker.wake_all();
+        s.blocking.consumer_waker().wake_all();
+        s.blocking.producer_waker().wake_all();
         SUBETHA_OK
     })
 }
@@ -651,5 +649,35 @@ mod tests {
         assert_eq!(stack_capacity(0).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
         assert_eq!(stack_capacity(u32::MAX).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
         assert_eq!(stack_capacity(1).unwrap(), 1);
+    }
+
+    /// A C consumer parked on the stack wakes on a push made through
+    /// another handle's blocking stack beside the same file, as a Python
+    /// or PowerShell push is.
+    #[test]
+    fn a_waiting_pop_wakes_on_a_push_through_another_handle_on_the_file() {
+        let scratch = Scratch::new("wake");
+        let object = Arc::new(build(&scratch.0, 4, 16));
+        // Every handle names the waiter count `build` makes the C handle
+        // with; a waker of another count is refused.
+        let other = BlockingStack::beside_file(
+            RawTreiberStack::create(&scratch.0, 4, layout(16)).expect("attach to the stack"),
+            &scratch.0,
+            4,
+        )
+        .expect("another handle's wakers");
+        let waiting = Arc::clone(&object);
+        let waiter = std::thread::spawn(move || {
+            let mut out = [0u8; 16];
+            let began = Instant::now();
+            let taken = waiting.pop_wait(&mut out, Some(Instant::now() + Duration::from_secs(20)));
+            (taken, out, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        other.try_push(b"from python").expect("push through the other handle");
+        let (taken, out, waited) = waiter.join().expect("the waiting thread");
+        assert!(taken.is_ok(), "the pop took the item: {taken:?}");
+        assert_eq!(&out[..11], b"from python");
+        assert!(waited < Duration::from_secs(10), "woken by the push, not by the timeout: {waited:?}");
     }
 }

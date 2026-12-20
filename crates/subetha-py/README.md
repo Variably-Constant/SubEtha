@@ -19,9 +19,10 @@ ring = subetha.Ring("/tmp/events", capacity=4096)
 producer = ring.register_producer()
 ring.send_many(producer, [b"one", b"two", b"three"])
 
-# A lock held across processes, given back when the block ends.
-lock = subetha.RWLock("/tmp/lock")
-with lock.write():
+# A role one process holds at a time. A claim answers at once, and a
+# holder that stops beating loses the role to the next process to claim it.
+election = subetha.LeaderElection("/tmp/role")
+if election.try_claim():
     ...
 ```
 
@@ -71,6 +72,11 @@ than asking you to believe these numbers.
 
 ## What is here
 
+**The front door.** `Channel`, a queue between processes that can be
+waited on; `WorkQueue`, work one process owns and others steal from;
+`KvMap`; and `AdaptiveQueue`, which picks its shape from the traffic it
+sees.
+
 **Rings and channels.** `Ring`, the adaptive ring, with producer and
 consumer registration, framing for payloads larger than a slot, and a
 shape that changes under the traffic. `SpscRing`, one writer and one
@@ -91,21 +97,21 @@ by them, choosing its own strategy from how the ring is built.
 `ReorderWindow` is the same window over items from anywhere else.
 
 **Shared state.** `Atomic`, `Cell`, `Vec`, `Slab`, `HashMap`,
-`BTreeMap`, `LinkedList`, `Arena`, `Region` and `FrameRegion`.
+`BTreeMap`, `LinkedList`, `Stack`, `Deque`, `LruCache`, `Arena`,
+`Region` and `FrameRegion`.
 
 **State with a history.** `VersionChain` is one value's versions, read
 as of any of them. `VersionedSlab` is numbered slots each keeping their
 recent history, read through a pin that fixes one epoch. `VersionedMap`
 is an ordered index scanned the same way, and `LanedMap` is that map
-split across several trees so several writers work at once.
+split across several trees so several writers work at once. `Epochs` is
+the table they pin against.
 
-**Coordination.** `RWLock` and `Semaphore`, whose holds are context
-managers rather than tokens. `Condvar`, whose predicate really is called
-from inside the wait. `LazyValue`, computed once across processes.
-`OwnerLease`, which gives one process a small shared value and hands it
-to another when that one dies. `Heartbeat`, `EpochBarrier`,
-`LeaderElection`, `HolderTable`, `FenceClock`, `SharedArc`, and the
-`NotifierSet`.
+**Coordination.** `Condvar`, whose predicate really is called from
+inside the wait. `LazyValue`, computed once across processes.
+`LeaderElection`, which gives one process a role and hands it to another
+when that one stops beating. `Heartbeat`, `EpochBarrier`, `HolderTable`,
+`FenceClock`, `SharedArc`, and the `NotifierSet`.
 
 **Probabilistic.** `BloomFilter`, `CountMinSketch`, `HyperLogLog`,
 `Histogram`, `RateLimiter`, `BitVec`, `BlockedBloomFilter` whose bits
@@ -120,6 +126,14 @@ which reads the shape of the traffic off who sends to whom, and
 `Universal`, a set that changes how it stores itself as it grows.
 `QosPolicy` is what a stream needs written down, and its snapshot says
 where the bytes should live.
+
+**The sidecar.** `observe()` on twenty-eight structures registers them
+with the process's sidecar and returns a `Registration` reading its
+stats and the object's tag. A policy passed to it, a callable taking the
+stats and the tag, is asked after each scan that drained something new.
+`Adaptive` is an object of the caller's own that records its operations
+and runs at the tag its policy answers, and `subetha.sidecar` reads the
+instance count, moves the cap and scans now.
 
 Anything holding a resource is a context manager and gives it back when
 its block ends, including on the way out of an exception. Everything
@@ -184,13 +198,13 @@ answer a timestamp can never give.
 from subetha import aio
 
 item = await aio.recv(channel, timeout=5)
-answer = await aio.with_write_lock(lock, lambda: do_the_work())
+arrived = await aio.wait(notifier, timeout=5)
 ```
 
 Only some of the surface can be awaited soundly, and the module says
-which. A hold belongs to the thread that took it, so `with_permit` and
-the two lock forms run the caller's work on that thread rather than
-handing the hold back.
+which. A queue can, because what comes back is bytes. A `SensReceiver`
+cannot leave its thread at all, so `poll` asks on this one and yields
+between tries.
 
 ## Threads
 
@@ -200,17 +214,23 @@ several threads really do run inside these calls at once.
 
 That declaration is backed by `tests/test_threading.py`, which runs
 every call that releases the interpreter under eight threads: the
-counters, both kinds of lock hold, the semaphore's permits, a ring
-several senders share, a pinned scan running beside writers, and a
-buffer view held across other threads' work. It passes on CPython
-3.14 free-threaded with the lock reported off.
+counters, a ring several senders share, a map, a filter, a pinned scan
+running beside writers, and a buffer view held across other threads'
+work. It passes on CPython 3.14 free-threaded with the lock reported
+off.
 
-`subetha.free_threaded` says which build is installed.
+`subetha.free_threaded` says whether the interpreter running the module
+has no lock.
 
-A wheel for a free-threaded interpreter is a separate wheel, because
-the stable ABI does not cover free-threading until 3.15:
+Three wheels cover the interpreters. The default build targets the
+stable ABI and serves every interpreter with the lock from 3.11 up. The
+`abi3t` build targets the free-threaded stable ABI and serves every
+interpreter from 3.15 up, with the lock or without it. A free-threaded
+interpreter before 3.15 has no stable ABI, so it takes a wheel built for
+its one version, with neither feature:
 
 ```bash
+maturin build --release --no-default-features --features abi3t
 maturin build --release --no-default-features
 ```
 

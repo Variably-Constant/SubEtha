@@ -23,6 +23,7 @@ use std::sync::{Mutex, OnceLock};
 use criterion::{criterion_group, criterion_main, Criterion};
 
 use subetha_cxc::LazyConfig;
+use subetha_cxc::lazy_config::Fetch;
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -66,7 +67,10 @@ fn get_or_fetch_loaded(c: &mut Criterion) {
     let lc: LazyConfig<u64> = LazyConfig::create(&path).unwrap();
     let _val = lc.get_or_fetch(|| 0xCAFE_BABE);
     c.bench_function("lazyconf.get_or_fetch_loaded/mmf", |b| {
-        b.iter(|| black_box(lc.get_or_fetch(|| panic!("must not run"))));
+        b.iter(|| match lc.get_or_fetch(|| panic!("must not run")) {
+            Fetch::Ready(v) => black_box(v),
+            Fetch::Pending => unreachable!("the config is loaded"),
+        });
     });
     drop(lc);
     std::fs::remove_file(&path).ok();

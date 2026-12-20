@@ -277,13 +277,14 @@ Canonical docs:
 
 ### `SharedUmbraPointer`
 
-Cross-process variant of the Umbra inline-prefix pointer (16 B
-prefix inline, fallback to OffsetPtr beyond). The prefix
+Cross-process variant of the Umbra inline-prefix pointer: a 16-byte
+slot holding a 4-byte prefix beside an `OffsetPtr`. The prefix
 compare lets equality and prefix queries short-circuit without
 deref; the full value is reached via the offset pointer.
 
-Op kinds use the `umbra_pointer` module: `OP_PREFIX_EQ = 1`,
-`OP_RESOLVE = 2`.
+The pointer is plain data and records no op kinds of its own;
+`resolve` records the region's `OP_GET` on the `SharedRegion` it
+reads.
 
 Canonical doc:
 [Shared Umbra Pointer](specialized/shared-umbra-pointer/).
@@ -291,10 +292,13 @@ Canonical doc:
 ### Vec and linked list
 
 `SharedVec<T>` and `SharedLinkedList<T>` round out the
-collection shapes. The vec is indexed access with `OP_PUSH`,
-`OP_POP`, `OP_GET`, `OP_SET`, `OP_LEN`, `OP_CLONE`; the linked
-list adds both-end ops via `OP_PUSH_HEAD`, `OP_PUSH_TAIL`,
-`OP_POP_HEAD`, `OP_POP_TAIL`.
+collection shapes. The vec records `sidecar_ops::ordered` op
+kinds: `OP_INSERT` (push and set), `OP_POP`, `OP_GET`,
+`OP_REMOVE` (clear) and `OP_ITER` (snapshot and for_each). The
+linked list records `sidecar_ops::linked_list` op kinds:
+`OP_PUSH_FRONT`, `OP_PUSH_BACK` (push_back and set),
+`OP_POP_FRONT`, `OP_POP_BACK`, `OP_REMOVE`, and `OP_ITER` (get,
+first, last and the walks).
 
 Canonical docs:
 [Shared Vec](specialized/shared-vec/),
@@ -332,10 +336,10 @@ any process. Canonical doc:
 
 ## See also
 
-- [Ownership primitives](ownership.md) - `OwnerLease` /
-  `SharedLeaderElection` / `LazyConfig` for resource ownership.
+- [Ownership primitives](ownership.md) - `SharedLeaderElection` /
+  `LazyConfig` for resource ownership.
 - [Architecture](../../explanation/architecture.md) - where
   these coordination primitives sit in the stack.
 - [Role-pair selection](../../how-to/role-pair-selection.md) - the
-  liveness, owner/lease, event/observer, and submitter/
-  scheduler shapes the coordination primitives fit.
+  liveness, event/observer, and submitter/scheduler shapes the
+  coordination primitives fit.

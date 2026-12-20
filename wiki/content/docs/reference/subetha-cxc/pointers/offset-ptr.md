@@ -532,23 +532,24 @@ documentation.
 
 ## Composition with other primitives
 
-`OffsetPtr` + `SharedRegion` is the base of these other primitives
-in this crate:
+`SharedGraph` is built on `SharedRegion` directly. The others lay out
+slots of their own and hold positions the same way, as indices into
+the mapping:
 
-| Primitive | Composition |
+| Primitive | Storage |
 |---|---|
-| `SharedHashMap<K, V>` | inline slots; not built on SharedRegion, but follows the same MMF + atomic-state pattern |
+| `SharedGraph<N, E>` | one `SharedRegion` for nodes, one for edges; an edge names its destination and the next edge by `u32` slot index |
+| `SharedHashMap<K, V>` | inline slots in its own MMF, following the same atomic-state pattern |
 | `SharedVec<T>` | inline slots in its own MMF, indexed positionally; conceptually a region with no free-list |
-| `SharedLinkedList<T>` | `SharedRegion<LinkedListNode<T>>` where each node carries `OffsetPtr<LinkedListNode<T>>` for prev / next |
-| `SharedTreiberStack<T>` | `SharedRegion<StackNode<T>>` with one `OffsetPtr` link per node |
-| `SharedGraph<N, E>` | one `SharedRegion` for nodes, one for edges; each edge is a node-to-node `OffsetPtr` pair |
-| `SharedVersionedChain<T>` | `SharedRegion`-like layout with its own header; chains MVCC versions via `OffsetPtr` next links |
-| `SharedStringArena` | byte-region with intern-table indices |
+| `SharedLinkedList<T>` | a node array of its own, whose nodes link by slot index and whose handles name a slot and a generation |
+| `SharedTreiberStack<T>` | a slot array of its own with a parallel array of `next` indices, and a head packing `(counter, top_index)` |
+| `SharedVersionedChain<T>` | its own header and 64-byte nodes, chaining versions by `u32` `next` indices |
+| `SharedStringArena` | an append-only byte region; a `StringRef` is `(offset, len)` |
 
-Every pointer-graph data structure in the crate uses some variant
-of this pattern. The `OffsetPtr` index is the universal way to
-talk about a slot, and the `SharedRegion` is the universal way to
-host slots that other processes can see.
+Every pointer-graph structure in the crate links its slots by index
+rather than by address, which is what lets a process that maps the
+file at another base follow them. `OffsetPtr` is that index as a type,
+and `SharedRegion` is a ready-made allocator of such slots.
 
 ---
 

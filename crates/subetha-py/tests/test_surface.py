@@ -11,8 +11,23 @@ These tests are what keeps them in step.
 
 import ast
 import os
+import pathlib
+import subprocess
+import sys
+
+import pytest
 
 import subetha
+
+TOOLS = pathlib.Path(__file__).resolve().parents[1] / "tools"
+REFERENCE = (
+    pathlib.Path(__file__).resolve().parents[3]
+    / "wiki"
+    / "content"
+    / "docs"
+    / "reference"
+    / "subetha-py"
+)
 
 
 def stub_source():
@@ -101,3 +116,23 @@ def test_the_extension_is_inside_the_package():
     from subetha import _subetha
 
     assert _subetha is not None
+
+
+@pytest.mark.parametrize("section", ["classes", "module"])
+def test_a_reference_page_is_what_its_generator_writes(section, tmp_path):
+    written = tmp_path / f"{section}.md"
+    subprocess.run(
+        [
+            sys.executable,
+            str(TOOLS / "export_reference.py"),
+            "--section",
+            section,
+            "--out",
+            str(written),
+        ],
+        check=True,
+    )
+    page = REFERENCE / f"{section}.md"
+    assert written.read_text(encoding="utf-8") == page.read_text(encoding="utf-8"), (
+        f"{page} differs from what export_reference.py writes; regenerate it"
+    )

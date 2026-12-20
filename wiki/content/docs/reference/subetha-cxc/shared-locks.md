@@ -2,73 +2,11 @@
 weight: 60
 ---
 
-# Locks and synchronization
+# Rate limits and logical clocks
 
-Four cross-process synchronization primitives. Each lifts a
-classic in-memory shape into an MMF byte layout so two
-processes can coordinate without an IPC channel.
-
-## `SharedRWLock`
-
-A reader-writer lock with shared (read) and exclusive (write)
-acquisition. Multiple processes share the lock state via the
-MMF; the lock's word lives at a known offset in the file.
-
-```rust,no_run
-pub fn create(path: impl AsRef<Path>) -> Result<Self, RWLockError>;
-pub fn create_or_open(path: impl AsRef<Path>) -> Result<Self, RWLockError>;
-pub fn open(path: impl AsRef<Path>) -> Result<Self, RWLockError>;
-pub fn reset(path: impl AsRef<Path>) -> Result<Self, RWLockError>;
-
-pub fn read_lock(&self) -> ReadGuard<'_>;       // blocking
-pub fn write_lock(&self) -> WriteGuard<'_>;     // blocking
-pub fn try_read_lock(&self) -> Result<ReadGuard<'_>, RWLockError>;
-pub fn try_write_lock(&self) -> Result<WriteGuard<'_>, RWLockError>;
-pub fn reader_count(&self) -> u32;
-pub fn has_writer(&self) -> bool;
-```
-
-`create` obtains the lock: it initializes the file only when the path
-does not yet exist, and otherwise attaches, leaving a held writer flag
-in place. Exactly one of any set of racing callers initializes; the
-rest attach to what that one built (`create_or_open` is the same call
-by its older name). `reset` is the truncating form - it discards
-whatever a live holder owns and is for a caller that owns the path.
-
-The guards are RAII; drop releases the lock. The blocking
-`read_lock` / `write_lock` spin with periodic yields and return the
-guard directly; the `try_*` variants return `Err` when the lock
-cannot be acquired immediately. The cross-process unfair-fast path is
-the same fast path as in-process locks.
-
-Op kinds: `OP_READ = 1`, `OP_WRITE = 2`, `OP_TRY_READ = 3`,
-`OP_TRY_WRITE = 4`.
-
-Canonical doc:
-[Shared RW Lock](locks/shared-rw-lock/).
-
-## `SharedSemaphore`
-
-Counting semaphore. `try_acquire` takes one permit if the count is
-positive; `acquire` blocks until one is free. The permit count lives in
-a `SharedAtomicU32` (`<base>.count.bin`), with a second
-`SharedAtomicU32` tracking waiters; CAS-loop on acquire, `fetch_add` on
-release.
-
-```rust,no_run
-pub fn create(base_path: impl AsRef<Path>, initial: u32, max_permits: u32) -> Result<Self, SemaphoreError>;
-pub fn open(base_path: impl AsRef<Path>, max_permits: u32) -> Result<Self, SemaphoreError>;
-
-pub fn try_acquire(&self) -> Result<Permit<'_>, SemaphoreError>;  // Err if none free
-pub fn acquire(&self) -> Permit<'_>;                             // blocks
-pub fn release(&self) -> Result<(), SemaphoreError>;
-```
-
-`Permit<'_>` is the RAII permit type; drop releases one permit.
-Op kinds: `OP_ACQUIRE = 1`, `OP_RELEASE = 2`, `OP_TRY_ACQUIRE = 3`.
-
-Canonical doc:
-[Shared Semaphore](locks/shared-semaphore/).
+Two cross-process primitives. Each lifts a classic in-memory shape into
+an MMF byte layout so two processes can coordinate without an IPC
+channel.
 
 ## `SharedRateLimiter`
 
@@ -113,7 +51,9 @@ pub fn open(path: impl AsRef<Path>, expected_capacity: usize) -> Result<Self, Fe
 
 pub fn register(&self, pid: u32) -> Result<usize, FenceClockError>;  // claim a slot
 pub fn tick(&self, idx: usize) -> Hlc;
+pub fn checked_tick(&self, idx: usize) -> Option<Hlc>;
 pub fn merge(&self, idx: usize, remote: Hlc) -> Hlc;
+pub fn checked_merge(&self, idx: usize, remote: Hlc) -> Option<Hlc>;
 pub fn get_local(&self, idx: usize) -> Hlc;
 pub fn compute_global_fence(&self) -> Hlc;
 pub fn slot_snapshot(&self, idx: usize) -> Option<HlcSlotSnapshot>;
@@ -122,8 +62,11 @@ pub fn slot_snapshot(&self, idx: usize) -> Option<HlcSlotSnapshot>;
 The use case is distributed event ordering across processes
 without a central coordinator. Each event carries an HLC; the
 receiver's `merge` integrates the incoming clock with its local
-one. Op kinds: `OP_TICK = 1`, `OP_MERGE = 2`, `OP_GET_LOCAL = 3`,
-`OP_COMPUTE_FENCE = 4`.
+one. A step from a logical counter already at `u64::MAX` has no
+reading after it: `tick` and `merge` panic there, and
+`checked_tick` and `checked_merge` answer `None` with the slot left
+as it was. Op kinds: `OP_TICK = 1`, `OP_MERGE = 2`,
+`OP_GET_LOCAL = 3`, `OP_COMPUTE_FENCE = 4`.
 
 Canonical doc:
 [Shared Fence Clock](locks/shared-fence-clock/).
@@ -131,6 +74,6 @@ Canonical doc:
 ## See also
 
 - [Role-pair selection](../../how-to/role-pair-selection.md) -
-  the mutex role pair.
+  where a rate limit and a logical clock fit.
 - [Coordination primitives](coordination.md) - higher-level
-  liveness and election primitives built on these.
+  liveness and election primitives.

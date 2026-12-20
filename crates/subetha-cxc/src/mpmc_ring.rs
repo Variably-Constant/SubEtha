@@ -125,9 +125,13 @@ impl SharedRingMpmc {
         let lane_bytes = crate::spsc_ring::spsc_ring_file_size(capacity);
         let need = lane_bytes
             .checked_mul(n_producers)
-            .ok_or(RingError::LayoutMismatch)?;
+            .ok_or(RingError::InvalidArgument("the grid needs more bytes than an address can reach"))?;
         if region.region_len() < need {
-            return Err(RingError::LayoutMismatch);
+            return Err(RingError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                region.region_len() as u64,
+                need as u64,
+            )));
         }
         // Capture the base pointer while we still hold the region
         // exclusively, then move it behind an Arc every lane keeps

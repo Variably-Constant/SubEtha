@@ -106,21 +106,6 @@ pub mod lru_cache {
     pub const OP_EVICT: u16 = 5;
 }
 
-/// Op kinds for [`SharedRWLock`](crate::SharedRWLock).
-pub mod rw_lock {
-    pub const OP_READ: u16 = 1;
-    pub const OP_WRITE: u16 = 2;
-    pub const OP_TRY_READ: u16 = 3;
-    pub const OP_TRY_WRITE: u16 = 4;
-}
-
-/// Op kinds for [`SharedSemaphore`](crate::SharedSemaphore).
-pub mod semaphore {
-    pub const OP_ACQUIRE: u16 = 1;
-    pub const OP_RELEASE: u16 = 2;
-    pub const OP_TRY_ACQUIRE: u16 = 3;
-}
-
 /// Op kinds for [`SharedRateLimiter`](crate::SharedRateLimiter).
 pub mod rate_limiter {
     pub const OP_TRY_ACQUIRE: u16 = 1;
@@ -164,7 +149,6 @@ pub mod liveness {
 }
 
 /// Op kinds for [`SharedHandleTable`](crate::SharedHandleTable) and
-/// [`OwnerLease`](crate::OwnerLease) and
 /// [`SharedLeaderElection`](crate::SharedLeaderElection).
 pub mod ownership {
     pub const OP_ACQUIRE: u16 = 1;

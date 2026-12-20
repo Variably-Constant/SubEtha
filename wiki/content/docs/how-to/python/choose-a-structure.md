@@ -143,19 +143,17 @@ raises `WrongLane` naming the right one.
 
 | You want | Take |
 |---|---|
-| exclusive or shared access to something | `RWLock` |
-| at most N processes doing something at once | `Semaphore` |
+| at most N processes doing something at once | `HolderTable` |
 | to wait until a condition holds | `Condvar` |
 | one process to compute a value the rest use | `LazyValue` |
-| one process to own something, another to take over when it dies | `OwnerLease` |
+| one process to hold a role, another to take over when it stops | `LeaderElection` |
 | everyone to reach the same point before continuing | `EpochBarrier` |
 | to know which processes are alive | `Heartbeat` |
-| to agree which process leads | `LeaderElection` |
 
-Every waiting form that takes a timeout sleeps rather than spins, and
-none waits past its deadline even if whoever holds the lock never gives
-it back. To wait from a coroutine without blocking the loop, use
-`subetha.aio`; see
+A `LeaderElection` claim and a `HolderTable` claim answer at once, so no
+process waits on another to have its turn. Every waiting form that takes
+a timeout sleeps rather than spins, and none waits past its deadline. To
+wait from a coroutine without blocking the loop, use `subetha.aio`; see
 [Threads, asyncio and lifetimes](../threads-and-lifetimes/).
 
 ## Counting and sampling without keeping everything

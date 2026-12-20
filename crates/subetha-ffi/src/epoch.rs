@@ -23,8 +23,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use parking_lot::Mutex;
 use subetha_core::SwapCell;
+use subetha_cxc::claim::Claim;
 
 use crate::error::{fail, SUBETHA_E_NOT_SUPPORTED};
 
@@ -71,23 +71,23 @@ struct Registry {
     free: Vec<usize>,
 }
 
-/// The mutex is what threads joining and leaving serialize on, and it is
-/// still required for that after [`PUBLISHED`] took over the reads.
-/// Registering against the snapshot alone would be load, clone, push,
-/// store, and two threads arriving at once would lose one of them.
-static REGISTRY: Mutex<Registry> = Mutex::new(Registry { all: Vec::new(), free: Vec::new() });
+/// The claim threads joining and leaving serialize on. [`PUBLISHED`]
+/// serves the walk's reads and cannot serve this: registering against the
+/// snapshot alone would be load, clone, push, store, and two threads
+/// arriving at once would lose one of them.
+static REGISTRY: Claim<Registry> = Claim::new(Registry { all: Vec::new(), free: Vec::new() });
 
 /// The same words as `REGISTRY.all`, published for the walk to read
-/// without taking the lock.
+/// without claiming `REGISTRY`.
 ///
 /// The walk cannot hold `REGISTRY` while it runs, because it spins
 /// waiting for threads to leave their calls and a thread on its way out
-/// takes that same lock to give its word back - so holding it would wait
-/// on something that is waiting on the lock. The previous shape solved
-/// that by cloning the `Vec<Arc<..>>` under the lock, which costs an
-/// allocation and two atomic read-modify-writes per registered thread on
-/// a path that runs whenever a handle closes. This is the same snapshot
-/// for one refcount operation and no lock.
+/// claims `REGISTRY` to give its word back - so holding it would wait on
+/// something that is waiting on the claim. Cloning the `Vec<Arc<..>>`
+/// under the claim instead would cost an allocation and two atomic
+/// read-modify-writes per registered thread on a path that runs whenever
+/// a handle closes; this snapshot costs one refcount operation and no
+/// claim.
 ///
 /// It is republished only when a thread arrives and finds no free word,
 /// so it changes at most once per thread of the process's high-water
@@ -121,13 +121,13 @@ struct Local {
 impl Drop for Local {
     fn drop(&mut self) {
         self.epoch.word.store(0, Ordering::Release);
-        REGISTRY.lock().free.push(self.index);
+        REGISTRY.claim().free.push(self.index);
     }
 }
 
 thread_local! {
     static LOCAL: Local = {
-        let mut registry = REGISTRY.lock();
+        let mut registry = REGISTRY.claim();
         match registry.free.pop() {
             Some(index) => {
                 let epoch = Arc::clone(&registry.all[index]);
@@ -241,40 +241,59 @@ impl Drop for Inside {
     }
 }
 
+/// Why a thread could not publish itself inside a call.
+pub(crate) enum Refused {
+    /// The thread is already inside a call: the word holds a single slot,
+    /// and a call that borrowed a second handle inside the first would
+    /// unpublish the one a destroy is waiting on.
+    AlreadyInside,
+    /// The thread's locals have been torn down, so it is on its way out
+    /// and has no word to publish into.
+    TornDown(std::thread::AccessError),
+}
+
 /// Publish that this thread is inside a call on `slot`, before it reads
-/// whether that slot's object is live.
-///
-/// Refused on a thread whose locals have already been torn down, which is
-/// a thread on its way out and so not one that should be starting a call,
-/// and refused while this thread is already inside one: the word holds a
-/// single slot, and a call that borrowed a second handle inside the first
-/// would unpublish the one a destroy is waiting on.
+/// whether that slot's object is live, recording why in the thread's error
+/// detail when it is refused.
 pub(crate) fn enter(slot: u32) -> Result<Inside, i32> {
-    LOCAL
-        .try_with(|local| {
-            if local.epoch.word.load(Ordering::Relaxed) != 0 {
-                return Err(fail(
-                    SUBETHA_E_NOT_SUPPORTED,
-                    "this thread is already inside a call; an entry point cannot borrow a second handle",
-                ));
-            }
-            let mark = pack(slot, GLOBAL.load(Ordering::Relaxed));
-            local.epoch.word.store(mark, Ordering::Relaxed);
-            if barrier_kind() != BARRIER_PROCESS_WIDE {
-                // Nothing else will fence this thread, so it fences itself:
-                // the publish above must land before the load of the slot's
-                // state below, and a store followed by a load of another
-                // word is exactly what a processor is free to reorder.
-                std::sync::atomic::fence(Ordering::SeqCst);
-            }
-            Ok(Inside { word: Arc::as_ptr(&local.epoch), _not_send: PhantomData })
-        })
-        .unwrap_or_else(|gone| {
-            Err(fail(
-                SUBETHA_E_NOT_SUPPORTED,
-                format!("the calling thread is being torn down and has no call word: {gone}"),
-            ))
-        })
+    try_enter(slot).map_err(|refused| match refused {
+        Refused::AlreadyInside => fail(
+            SUBETHA_E_NOT_SUPPORTED,
+            "this thread is already inside a call; an entry point cannot borrow a second handle",
+        ),
+        Refused::TornDown(gone) => fail(
+            SUBETHA_E_NOT_SUPPORTED,
+            format!("the calling thread is being torn down and has no call word: {gone}"),
+        ),
+    })
+}
+
+/// [`enter`], leaving the thread's error detail alone when refused.
+pub(crate) fn try_enter(slot: u32) -> Result<Inside, Refused> {
+    match LOCAL.try_with(|local| {
+        if local.epoch.word.load(Ordering::Relaxed) != 0 {
+            return Err(Refused::AlreadyInside);
+        }
+        let mark = pack(slot, GLOBAL.load(Ordering::Relaxed));
+        local.epoch.word.store(mark, Ordering::Relaxed);
+        if barrier_kind() != BARRIER_PROCESS_WIDE {
+            // Nothing else will fence this thread, so it fences itself:
+            // the publish above must land before the load of the slot's
+            // state below, and a store followed by a load of another
+            // word is exactly what a processor is free to reorder.
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        Ok(Inside { word: Arc::as_ptr(&local.epoch), _not_send: PhantomData })
+    }) {
+        Ok(published) => published,
+        Err(gone) => Err(Refused::TornDown(gone)),
+    }
+}
+
+/// Whether this thread's word names `slot` now.
+#[cfg(test)]
+pub(crate) fn this_thread_is_inside(slot: u32) -> bool {
+    LOCAL.with(|local| unpack(local.epoch.word.load(Ordering::Acquire)).0 == u64::from(slot) + 1)
 }
 
 /// Wait until no thread is inside a call on `slot` that began before the
@@ -295,7 +314,7 @@ pub(crate) fn wait_for_calls_on(slot: u32) {
 /// the registry happens to be empty, and how full it is at the moment of
 /// a measurement is a property of what ran before, not of the design.
 pub(crate) fn registry_len() -> usize {
-    REGISTRY.lock().all.len()
+    REGISTRY.claim().all.len()
 }
 
 /// [`wait_for_calls_on`] for a batch of slots under a single barrier.
@@ -308,8 +327,8 @@ pub(crate) fn registry_len() -> usize {
 /// seven threads running, so a caller that reclaims often batches rather
 /// than paying it per slot.
 ///
-/// The registry is read once for the whole batch, so a sweep also takes
-/// the global lock once rather than once per slot.
+/// The published snapshot of the registry is loaded once for the whole
+/// batch, and the sweep takes no claim.
 pub(crate) fn wait_for_calls_on_all(slots: &[u32]) {
     if slots.is_empty() {
         return;
@@ -410,7 +429,7 @@ mod tests {
     #[test]
     fn a_thread_that_ends_gives_its_word_back() {
         const ROUNDS: usize = 16;
-        let before = REGISTRY.lock().all.len();
+        let before = REGISTRY.claim().all.len();
         for _ in 0..ROUNDS {
             std::thread::spawn(|| {
                 let _inside = enter(5).expect("a live thread takes its word");
@@ -418,7 +437,7 @@ mod tests {
             .join()
             .expect("the thread finishes");
         }
-        let after = REGISTRY.lock().all.len();
+        let after = REGISTRY.claim().all.len();
         assert!(after >= before, "the table never shrinks");
         assert!(
             after - before < ROUNDS,

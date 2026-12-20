@@ -91,26 +91,23 @@ ring hands the line back rather than dropping it. The two cmdlets serve
 every structure that moves items: a channel, a stack, a subscriber, a
 work queue.
 
-## Hold a lock across processes
+## Claim a role across processes
 
 ```powershell
-$lock = New-SubEthaRWLock -Path C:\ipc\lock
-$hold = $lock.Write()
-try {
-    ...          # nothing else holds the write side while this runs
-} finally {
-    $hold.Release()
+$election = New-SubEthaLeaderElection -Path C:\ipc\role
+if ($election.TryClaim()) {
+    ...          # this session holds the role while it beats
+    $null = $election.Beat()
 }
 ```
 
-The hold is an object rather than a token to remember to return. It
-gives the lock back on `Release()`, on `Dispose()`, and when the garbage
-collector finalizes it, so a script that leaves the block early does
-not strand the lock. `WriteFor(2)` gives up after two seconds and
-answers `$null` instead.
-
-`Semaphore` works the same way with `Acquire`, and `OwnerLease` with
-`Hold`.
+A claim returns at once: `$true` when this session now holds the role,
+`$false` while another live process holds it, so no session waits on the
+holder. The holder calls `Beat()` to keep the role and `StepDown()` to
+hand it on. One that stops beating loses the role once the epoch, which
+any process steps with `TickEpoch()`, is more than the grace period past
+its last beat. [Claim a role across processes](../claim-a-role/) runs a
+holder and a standby that takes the role over from it.
 
 ## The shapes that cost less
 

@@ -59,8 +59,8 @@ shape (SPSC / MPSC / MPMC / Vyukov), with a producer override, see the
   A region payload is capped at `region_bytes / 2` so a skip-pad on an
   empty region can never report a false `Full`.
 - **The geometry is validated, not asserted.** Every constructor runs
-  the checks above and returns `Err(RingError::LayoutMismatch)` on a
-  bad one. This is the exception in the ring family - `SharedRing` and
+  the checks above and returns `Err(RingError::InvalidArgument(_))`,
+  whose text names the argument, on a bad one. This is the exception in the ring family - `SharedRing` and
   `SpscRingCore` assert on a non-pow2 capacity - so `FrameRing` is the
   one you can hand a number straight from configuration.
 - **In-process anonymous** (`create_anon`), **file-backed**
@@ -71,7 +71,7 @@ shape (SPSC / MPSC / MPMC / Vyukov), with a producer override, see the
   only when the path does not yet exist, and otherwise attaches with
   queued frames and both region cursors intact; a ring built with
   different parameters is a `LayoutMismatch`. Racing creators on one
-  path elect one initializer. `reset` is the call that truncates and
+  path all reach one ring, published once. `reset` is the call that truncates and
   reinitializes, and on Windows it succeeds only once every mapping
   handle is gone.
 

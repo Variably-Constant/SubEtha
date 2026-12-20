@@ -117,6 +117,7 @@ what the OS refused.
 |---|---|---|
 | adaptive ring | `subetha_ring_` | anonymous, file and shared-memory locales; producer and consumer registration; frames past the slot with `send_frame` and `recv_frame`; ordering stamps, the three merge modes and the producer/consumer contract in `subetha_ring_options`; `try_pop_stamped` and `pop_wait_stamped` |
 | exact-order receiver | `subetha_ring_ordered_receiver`, `subetha_ordered_` | one consumer id of a stamped ring delivered in exact stamp order; the strategy follows the ring's stamp source and `flush` drains the window at the end of a stream |
+| reorder window | `subetha_reorder_window_` | the exact-order receiver's window on its own, in this process's memory, over items from anywhere: each goes in with its stamp, comes out smallest stamp first once more than `window` are held, and `flush` drains the rest; the window widens itself on an item further out of order than it covered and counts each widening |
 | SPSC ring | `subetha_spsc_` | one producer, one consumer, anonymous or file-backed |
 | MPSC pool | `subetha_mpsc_` | one ring per producer, drained by one consumer handle |
 | MPMC grid | `subetha_mpmc_` | one ring per producer-consumer pair |
@@ -127,12 +128,17 @@ what the OS refused.
 | capacity ring | `subetha_capacity_` | morph to another capacity with the items in flight, compound morph, prewarm, and a second process attaching with `open` |
 | locale ring | `subetha_locale_ring_` | anonymous, file and shared-memory backings with `migrate` between them, the managed request, and a second process attaching with `open` |
 | capacity broadcast and pub/sub | `subetha_capacity_broadcast_`, `subetha_capacity_pubsub_`, `subetha_capacity_subscriber_` | the broadcast and pub/sub rings with capacity morphs, consumers following a morph across the chain |
+| channel | `subetha_channel_` | the front door's channel, the queue Python's `Channel` and PowerShell's `New-SubEthaChannel` make, so a channel any of the three made at a path is one channel to all of them; an item of up to `SUBETHA_CHANNEL_ITEM_MAX` bytes keeps its length, a capacity rounds up to a power of two, and the batch forms carry a length for each item. Its wakers are the Rust channel's own, at `<path>.cw` and `<path>.pw`, so it has no `read_stats` or `wake_all` |
+| work queue | `subetha_work_queue_` | the front door's work queue, Python's `WorkQueue` and PowerShell's `New-SubEthaWorkQueue`: the owner pushes and pops the newest at its own end, and a handle from `steal_from` steals the oldest; a thief's push and pop return `SUBETHA_E_DEQUE_NOT_OWNER`. The file is made afresh, so one process makes it |
+| adaptive queue | `subetha_adaptive_queue_` | the front door's adaptive queue, which moves between a ring and a work-stealing deque as its traffic says, with an ordering (`SUBETHA_QOS_PER_PRODUCER` or `_GLOBAL_FIFO`) and an `auto_order` rate or `SUBETHA_AUTO_ORDER_NEVER`. A batch send stops at a full queue and is what tells the queue its traffic comes in batches. Strict mode changes shape when `maybe_change_shape` asks; managed runs a scanner that asks. Its files go when the handle is destroyed |
 | shared stack | `subetha_stack_` | a bounded lock-free LIFO in a file, at an element size the caller declares |
 | work-stealing deque | `subetha_deque_` | one owner pushing and popping the bottom, thieves in any process stealing the top; a thief handle's push and pop return `SUBETHA_E_DEQUE_NOT_OWNER` |
 | pollable notifier | `subetha_ring_notifier`, `subetha_spsc_notifier`, `subetha_notifier_` | a consumer's own object an event loop watches, signaled by every push on the ring from any process; `native` hands out the file descriptor or event `HANDLE`, `drain` clears it, `wait` and `is_signaled` serve a caller without a loop |
+| key-value map | `subetha_kv_map_` | the front door's map of 64-bit keys to 64-bit values, Python's `KvMap` and PowerShell's `New-SubEthaKvMap`, with the shape picked from the readers and writers named; a key is written over and never taken out. Create obtains: an existing map is attached with its keys in place |
+| handle table | `subetha_handle_table_` | values of up to `SUBETHA_HANDLE_TABLE_VALUE_MAX` (44) bytes reached by a `uint64_t` table handle rather than by a place, the table Python's `HandleTable` and PowerShell's `New-SubEthaHandleTable` make. A handle carries the times its slot has been reused, so one whose value was removed stays dead after the slot is reused and answers `SUBETHA_E_MAP_KEY_ABSENT`; a full table is `SUBETHA_E_MAP_FULL`. A remove refused for a short buffer leaves the value in the table |
 | shared hash map | `subetha_hashmap_` | an open-addressed table in a file at key and value sizes the caller declares, keys hashed and compared as bytes; insert, insert-if-absent, get, contains, remove, compare-exchange under the entry's lock, a cursor walk, compact, clear |
 | shared string arena | `subetha_arena_` | an append-only byte pool in a file; an intern returns a 64-bit reference packing offset and length that resolves to the same bytes from every process, by copy with `get` or in place with `view`; a read-only open for a process that may not write the file; clear. An intern appends and does not deduplicate, so the same bytes twice take the room twice and answer with two references; a caller wanting one copy per value keeps its own map, which is what makes an intern a bump of the cursor rather than a lookup |
-| shared vec | `subetha_vec_` | a bounded, indexable, append-only sequence in a file at an element layout the caller declares; a push lands at the next index and publishes it once every earlier push has, get and set by index under the slot's SeqLock, pop, clear, a read-only open |
+| shared vec | `subetha_vec_` | a bounded, indexable sequence in a file at an element layout the caller declares, with a writer table sized at create; any number of processes push, pop, get and set at once, none waiting on another, each slot claiming and publishing its element with one swap, and a get answers `SUBETHA_E_OUT_OF_BOUNDS` for a hole a pop left below the length; clear, a read-only open |
 | shared slab | `subetha_slab_` | a fixed array of records in a file at a record layout the caller declares, addressed by the caller's own index with no length, allocator or free list; get and set under the slot's SeqLock, the slot's version, a read-only open |
 | shared region | `subetha_region_` | a slot arena in a file at an element layout the caller declares, allocated from a free list in front of a bump cursor; a slot is named by a 32-bit index every process resolves the same way, so a pointer-bearing structure travels between them; allocate, free, get, set, clear |
 | shared atomics | `subetha_atomic_` | a 32-bit, 64-bit or boolean counter or flag in a file every process operates on atomically; load, store, swap, add, subtract, and, or, exclusive-or and compare-exchange, each in a sequentially-consistent form and an `_explicit` form taking a `SUBETHA_ORDER_` value, as `<stdatomic.h>` shapes them |
@@ -141,15 +147,12 @@ what the OS refused.
 | shared cell | `subetha_cell_` | one value in a file at a size the caller declares, written under a version a reader retries on, so it never sees half of one value and half of another; a reader that only wants to know whether it changed watches the version instead of the bytes |
 | frame region | `subetha_frame_region_` | fixed-size blocks in a file for payloads too large to travel inside a ring slot: a producer takes a block, writes it and sends the index, a consumer reads it and frees it, and any consumer may free any block. This is the region an adaptive ring builds for itself when a frame outgrows a slot, reached directly. The free list runs through the blocks, so a free overwrites the first four bytes of the one it takes |
 | epoch table | `subetha_epochs_`, `subetha_pin_`, `subetha_ticket_` | a counter in a file and the pins held against it, so a scan reads one fixed view while writers keep running. A pin and a ticket are `uint64_t` tokens: `subetha_pin_release(table, token)` lets a pin go and `subetha_ticket_publish(table, token)` makes a compound write visible. Both are visible to every attached process, which is what lets one process reclaim safely while another is mid-scan, and `subetha_epochs_held` reports how many of each are out |
-| reader-writer lock | `subetha_rwlock_` | many readers or one writer across processes, with writer priority. A hold is a `uint64_t` token, not a handle: `subetha_rwlock_unlock(lock, token)` gives it back. The waiting acquires take a timeout and poll, since a release here signals nobody, and a destroy of the lock's handle releases every caller waiting on it and gives back every hold it issued |
-| counting semaphore | `subetha_semaphore_` | a bounded number of permits any number of processes take and give back, for limiting how many of them work on something at once. A permit is a `uint64_t` token: `subetha_semaphore_release(sem, token)` returns it, and `subetha_semaphore_held` reports how many are out, which is where a leak shows. Three files carry the state: the count, the wakeup generation a release advances, and the waiter count |
 | condition variable | `subetha_condvar_` | park until another process says something changed. The predicate stays with the caller, as it does in C: read `subetha_condvar_generation` first, check your own predicate, and hand that generation to `subetha_condvar_wait`, which returns at once if a notify has already moved past it. That is what stops a notify landing between the check and the wait from being lost |
-| owner lease | `subetha_owner_lease_` | one process at a time holds a resource, and a holder that dies loses it. A lower process id preempts outright; a heartbeat that has fallen past the grace window marks a holder gone. The window is counted in epochs and nothing ticks them on its own, so whatever calls `subetha_owner_lease_tick_epoch` sets how quickly that happens. A payload of up to 48 bytes travels with the lease, readable and writable only by the holder |
 | leader election | `subetha_leader_` | among the processes attached to one file, exactly one leads, and which one converges without a vote: the lowest live process id wins. Process ids are unique on a host, so a set of live processes always agrees, and it takes one compare-exchange rather than a quorum. The election term goes up on every handover, so a follower watching for a change polls the term rather than the process id |
-| heartbeat table | `subetha_heartbeat_` | the lease and the election each track one holder; this tracks a whole fleet. Each process registers a slot and beats into it, and the slot carries the process id, the epoch it last beat at, a bitmap of the work units it has taken, and a role. A supervisor walks the slots to find who has gone quiet and what work they were holding when they went |
+| heartbeat table | `subetha_heartbeat_` | the election tracks one holder; this tracks a whole fleet. Each process registers a slot and beats into it, and the slot carries the process id, the epoch it last beat at, a bitmap of the work units it has taken, and a role. A supervisor walks the slots to find who has gone quiet and what work they were holding when they went |
 | holder table | `subetha_holders_` | the substrate under the epoch table's pins and tickets, reached directly: a fixed array of claimable slots, each carrying one `uint64_t` of the caller's own meaning and the process that claimed it. `subetha_holders_reap_dead` frees every slot whose process is gone, which is the question a bare count cannot answer. Claim in one step, or reserve and publish when the payload depends on state read after the slot is visible |
 | shared fence clock | `subetha_fence_clock_` | a hybrid logical clock per participant and the global fence beneath which every one of them has been heard from. A participant ticks as it works and merges the clock that traveled beside a message, which is what makes the order total across processes: a merge takes the later of the two and steps it, so an event that caused another compares below it. The fence is the latest clock across live slots: every event any participant has recorded stands at or below it, so it is the point by which all of their work is accounted for. One participant publishes it on a schedule and the rest read it without walking the slots. A slot is a plain index, so a participant costs nothing to register and nothing to close |
-| lazy value | `subetha_lazy_` | a value produced once across every process that asks for it, so a fleet starting together makes one request against whatever serves the value rather than one each. `claim` hands the right to produce it to a single caller and refuses the rest; the winner produces it however it likes and calls `publish`; the others `wait`, which returns as soon as the value is there. A claim stands across the caller's own code, so a claimant can die holding one: the claim carries the process that took it, `wait` answers `SUBETHA_E_LAZY_CLAIMANT_GONE` once that process is gone rather than waiting out a deadline for a publish that will never come, and `reclaim` frees it for the next caller. `publish` takes the claiming process id, so a caller that lost the claim cannot overwrite the winner's value |
+| lazy value | `subetha_lazy_` | a value produced once across every process that asks for it, so a fleet starting together makes one request against whatever serves the value rather than one each. `claim` hands the right to produce it to a single caller and refuses the rest; the winner produces it however it likes and calls `publish`; the others read it with `try_get`, which never blocks and returns `SUBETHA_E_LAZY_NOT_CLAIMED` until the value is published. A claim stands across the caller's own code, so a claimant can die holding one: the claim carries the process that took it, and the next `claim` takes over a claim whose process is gone. `publish` takes the claiming process id, so a caller that lost the claim cannot overwrite the winner's value |
 | cross-process waker | `subetha_waker_` | parking and waking between processes, down on the platform's own wait - `futex` on Linux, `_umtx_op` on FreeBSD, and on Windows the hardware monitor followed by a named event the parker publishes in its slot - so a parked thread costs nothing until it is woken. A consumer parks at the sequence number it is waiting for and a producer that reaches that number wakes it; the sequence is the caller's own, a ring's write position or a job counter or anything a producer can compare against. `park` reserves a slot and returns a token, `wait` blocks on it and gives the slot back before returning, and `release` is for a parker that decides not to wait. A full table answers `SUBETHA_E_RING_WAKER_FULL`, which the caller handles by spinning on whatever it wanted - what it would do with no waker at all |
 | shared value | `subetha_shared_arc_` | a region of shared memory kept alive by the processes holding it, and released when the last one lets go. Ownership is a holder table, one slot per holder stamped with the process that took it, so a holder whose process dies never releases and its slot is reclaimed by probing whether that process is still there - `reap_dead_holders` on demand, and an open that would otherwise report the table full does it first. `SUBETHA_ARC_UNLINK` removes the backing when the last holder releases, the `Arc` shape; `SUBETHA_ARC_KEEP` leaves it for a process attaching later. The region's length is fixed at create and the bytes mean whatever the caller decides: nothing here orders one holder's write against another's read, so a caller that mutates puts an atomic in the region or shares it under a lock. It is the same backing layout the Rust `SharedArc<T>` uses and records the region's length, so a Rust holder of a `T` and a C holder of `sizeof(T)` bytes share one value and a length that disagrees is refused |
 | epoch barrier | `subetha_epoch_barrier_` | a rendezvous: each process waits at an epoch until the others reach it, so a round of work cannot begin anywhere before it has ended everywhere. What it promises is order, not duration - the early arriver does not pass until the late one is there, and nothing is said about how long either waits. It counts arrivals in one shared word and takes its notion of how many peers exist from a heartbeat table, so a process that dies between rounds stops being waited for once its slot goes stale rather than stalling the round forever. `_wait_quorum` releases on enough arrivals instead of all of them, for when a straggler must not hold the others, and every wait has a form that takes a deadline. It is built from a heartbeat handle rather than a path, so it counts peers in the same table its caller beats into |
@@ -163,6 +166,9 @@ what the OS refused.
 | versioned structures | `subetha_versioned_chain_`, `subetha_versioned_map_`, `subetha_versioned_slab_`, `subetha_laned_map_` | epoch-versioned structures where a reader pins an epoch and a writer sweeps or voids one once every reader has left it |
 | bit vector | `subetha_bit_vec_` | a shared bit vector; `set`, `clear` and `toggle` each write what the bit was before into `was`, which is what makes `set` usable as a claim between processes |
 | NaN-boxed values | `subetha_nan_` | one 64-bit word holding a double, a 32-bit integer, a boolean, nil or a tagged offset pointer. The only family with no handle and nothing shared: a value is a `uint64_t` the caller holds, none of these can fail on a handle, none takes a mode, and `subetha_init` is not required. Reading a value as the wrong type answers false and leaves the output untouched |
+| in-process Bloom filters | `subetha_tiny_bloom_`, `subetha_fine_bloom_` | a TinyBloom is one `uint64_t` the caller holds, about eight keys; a FineBloom four words in a `subetha_fine_bloom`, about thirty-two. Like the NaN-boxed values there is no handle, nothing shared, and no `subetha_init` needed; a key is hashed as its bytes, as Python's `TinyBloom` and `FineBloom` hash it |
+| link sensors | `subetha_link_loss_kind_`, `subetha_link_loss_bursts_`, `subetha_link_timing_`, `subetha_link_round_trip_shape_`, `subetha_link_periodicity_`, `subetha_link_capacity_`, `subetha_link_forecast_`, `subetha_link_path_changes_` | the eight link estimators Python and PowerShell have, each a handle in this process's memory fed measurements a transport already has: loss told as wireless or congestion, runs of loss, jitter and delay trend, two groups of round trips, a beat in the delays, capacity from probe pairs and trains, the next interval's rate, and route changes. Each reads in one call into a struct filled under the sensor's claim, so its values come from one moment; a value that needs enough data first carries a `has_` flag and reads 0.0 while it is false, where Python answers None. A measurement in microseconds that is negative or not finite is refused, and a timing receive time earlier than the previous one is refused as the clock stepping back |
+| clocks | `subetha_hlc_`, `subetha_causal_clock_` | a hybrid logical clock is the `subetha_hlc` a fence clock answers with, so a fence clock's reading is advanced, merged and compared directly; a causal clock is `SUBETHA_CAUSAL_CLOCK_NODES` (16) counts in a `subetha_causal_clock`, ticked and merged in place, and its comparison answers before, after, equal or concurrent. Values the caller holds, as the Bloom filters are. A step from a count already at `UINT64_MAX` answers `SUBETHA_E_INVALID_ARGUMENT` and changes nothing, since no reading orders after it |
 | LRU cache | `subetha_lru_` | a cache at key and value sizes the caller declares. `get` leaves recency alone and `get_and_touch` promotes; a miss leaves the value buffer exactly as it was; `evict_oldest` hands back both halves of what it dropped |
 | directed graph | `subetha_graph_` | nodes and edges at value sizes the caller declares. Out-edges are walked with `first_edge` and `next_edge` to `SUBETHA_GRAPH_NIL` rather than returned as a list. An edge to an unallocated node is refused, removing an edge from a node that does not own it is refused, and node removal is not offered because every edge pointing at a node lives in another node's chain |
 | time-point tile | `subetha_tile_` | sixteen lanes, each a version and a payload of up to `SUBETHA_TILE_MAX_PAYLOAD` bytes; a snapshot sees the lanes at or below its version, inclusive, and `visible_mask` answers all sixteen in one call. Version 0 is refused on insert, and a removed lane clears its version before its occupancy so a reused lane cannot be seen through its predecessor |
@@ -211,6 +217,29 @@ disagree about what the bytes mean are never paired. A push copies at most
 `element_size` bytes and zeroes the rest of the element; a pop yields the
 whole element.
 
+An object whose Rust type records observations is registered with the
+process's sidecar through its own handle. `subetha_observe` starts the
+registration, `subetha_observation_stats` fills a `subetha_instance_stats`
+field for field as Rust's `InstanceStats` from the last scan that drained
+it, and `subetha_unobserve`, or destroying the handle, ends it before the
+object goes. The sidecar is the one Rust's `SidecarBox` and the bindings'
+`observe()` reach, shared by every surface in the process, and the
+`subetha_sidecar_` calls act on it: `scan_now` drains every registration
+and returns once that is done, `instance_count` reports how many objects
+it observes, `max_instances` and `set_max_instances` read and set how many
+it takes before refusing another, and `node_count` reports its scan
+threads, one per NUMA node. The header comment on `subetha_observe` names
+the families that record observations; any other answers
+`SUBETHA_E_NOT_SUPPORTED`. A registration takes the policy the object's
+Rust type makes, or with `subetha_observe_with_policy` one written in C:
+`decide` runs on the sidecar's scan thread and answers
+`SUBETHA_POLICY_STAY` or `SUBETHA_POLICY_MOVE`, any other answer counted
+by `subetha_observation_policy_errors`; unobserving or destroying returns
+only once no scan is inside it, and an optional `release` takes the
+context back after the last call. `subetha_adaptive_` is an object of the
+caller's own for such a policy: a tag its code reads, and a ring it
+records operations into.
+
 ## Threads and the two modes
 
 Every function is safe to call from any thread with respect to the handle
@@ -255,7 +284,8 @@ host without cmake.
 with every warning an error, and runs it from `cargo test`. The suite
 exercises every family in one process; then, for each family, a C peer in
 a second process attaches to a backing this process created and drains
-what it produces through the file-backed wakers, eleven peers in one run.
+what it produces through the file-backed wakers, thirty-two peers in one
+run.
 The committed header and export definition are regenerated by this crate's
 tests, and drift in either fails them. `cargo test -p subetha-ffi-tests`
 runs the suite against the library as it ships, whose transport entry
@@ -356,7 +386,7 @@ The boundary itself, the handle lookup, the panic guard and the argument
 checks, is 7.1 ns a call on this host. The atomic row is the clearest
 view of it, since the work either side of the boundary is two
 instructions: 15.4 ns through the ABI against 1.6 ns direct is 13.8 ns
-for the pair's two calls. The other rows differ by 9 to 22 ns a pair,
+for the pair's two calls. The other rows differ by 8 to 22 ns a pair,
 and the frame row by 53, because a ring or channel call carries more
 than the boundary: two handles, the ring and its producer or consumer;
 the payload copied as bytes into and out of a slot; on every push a
@@ -389,22 +419,18 @@ Measured on the AVX-512 Windows build host: sixty-four pushes and
 sixty-four pops through the batch forms take 1.23 us, and the same one
 hundred and twenty-eight operations one call at a time take 2.68 us.
 
-## A hold, a permit, a pin and a ticket are tokens
+## A pin and a ticket are tokens
 
-Everything else in this ABI is named by a handle. These four are not:
+Everything else in this ABI is named by a handle. These two are not:
 they are taken and given back in a loop, and a handle is the wrong shape
-for that. Issuing one allocates on the heap and takes two mutexes;
-closing one takes a third and runs a process-wide barrier to prove no
-call is inside it.
+for that. Issuing one allocates on the heap and serializes on the
+handle table's issue claim; closing one serializes there again and runs
+a process-wide barrier to prove no call is inside it.
 
 A token is a `uint64_t`. Taking one is a compare-exchange and giving it
 back is another; nothing is allocated and no lock is taken. Measured on
-the AVX-512 Windows build host: a write lock acquire and release costing
-3.1 ns of direct work reads 29.5 ns through the ABI as a token, 49.2 ns
-while seven other threads are inside calls of their own, and 29.0 ns
-once they have left. An epoch pin and release reads 34.4 ns against
-5.2 ns direct, and a semaphore acquire and release 32.3 ns against
-6.6 ns, in the range of every other family's pair.
+the AVX-512 Windows build host: an epoch pin and release reads 34.4 ns
+against 5.2 ns direct, in the range of every other family's pair.
 
 A cross-process waker park and release reads 5.3 ns of direct work and
 48.8 ns through the ABI, and a lazy value's `try_get` on a published
@@ -414,32 +440,30 @@ token be refused, so its figure covers that alongside the boundary.
 
 A token carries a tag bit that no handle has, so the two cannot be
 confused at the boundary: `subetha_handle_destroy` refuses a token and
-says so, and a release refuses a handle. Destroying the object that
-issued a token still gives that token's hold back.
+says so, and a release refuses a handle. Destroying the table that
+issued a token still gives that pin or ticket back.
 
 ```c
-uint64_t hold;
-subetha_rwlock_try_write(lock, &hold);
-/* ... the critical section ... */
-subetha_rwlock_unlock(lock, hold);
+uint64_t pin;
+subetha_epochs_pin(table, &pin);
+/* ... the scan ... */
+subetha_pin_release(table, pin);
 ```
 
-`subetha_semaphore_release`, `subetha_pin_release` and
-`subetha_ticket_publish` are the same shape, each taking the object the
-token came from.
+`subetha_ticket_publish` is the same shape, taking the table the ticket
+came from.
 
 A token is refused rather than misread. Each slot carries a generation
 that steps on every release, so giving one back twice is refused, and so
-is a token from a hold that ended whose slot has been taken since - which
+is a token from a pin that ended whose slot has been taken since - which
 a bare index could not tell apart. An all-zeroes token, which is what an
 uninitialized variable holds, names nothing.
 
 Two consequences worth knowing. A token belongs to the handle that issued
-it: two handles on one lock share the lock, but a token taken through one
-is refused by the other. And destroying a handle gives back every hold
-still outstanding on it, because the object holding them goes at the same
-time - without that, the lock file would say held with nothing able to
-release it.
+it: two handles on one table share the table, but a token taken through
+one is refused by the other. And destroying a handle releases every pin
+and publishes every ticket still outstanding on it, because the object
+holding them goes at the same time.
 
 Three families take a shape of their own, because their item is not a
 uniform payload. A vec push answers with the index the element landed at

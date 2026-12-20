@@ -6,7 +6,7 @@
 //! [`subetha_last_error_detail`] carries the specifics (a path, two sizes
 //! that disagreed) for the call that just failed on this thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 
 /// The call succeeded.
@@ -57,12 +57,25 @@ pub const SUBETHA_E_RING_LAYOUT_MISMATCH: i32 = 102;
 pub const SUBETHA_E_RING_PAYLOAD_TOO_LARGE: i32 = 103;
 /// The operation needs ordering stamps the ring was not built with.
 pub const SUBETHA_E_RING_NOT_STAMPED: i32 = 104;
-/// Another consumer holds the drainer lease; back off and retry.
-pub const SUBETHA_E_RING_NOT_DRAINER: i32 = 105;
+// 105 is retired: no call returns it, and no other code takes its number.
 /// A morph was asked for while the previous shape still holds a backlog.
 pub const SUBETHA_E_RING_STALE_BACKLOG: i32 = 106;
-/// The OS refused an open, map, or remove; the detail names the kind.
+/// The OS refused an open, map, or remove; the detail carries the
+/// operating system's message.
 pub const SUBETHA_E_RING_IO: i32 = 107;
+/// A backing of any family exists with a layout other than the one asked
+/// for: the code `SUBETHA_E_RING_LAYOUT_MISMATCH` names, under a name for
+/// the structures that are not rings.
+pub const SUBETHA_E_LAYOUT_MISMATCH: i32 = 102;
+/// The OS refused an open, map, or remove for a structure of any family:
+/// the code `SUBETHA_E_RING_IO` names, under a name for the structures
+/// that are not rings.
+pub const SUBETHA_E_IO: i32 = 107;
+
+const _: () = {
+    assert!(SUBETHA_E_LAYOUT_MISMATCH == SUBETHA_E_RING_LAYOUT_MISMATCH);
+    assert!(SUBETHA_E_IO == SUBETHA_E_RING_IO);
+};
 /// Producer registration refused by a declared contract or the slot ceiling.
 pub const SUBETHA_E_RING_TOO_MANY_PRODUCERS: i32 = 108;
 /// Consumer registration refused by a declared contract or the slot ceiling.
@@ -100,10 +113,10 @@ pub const SUBETHA_E_OUT_OF_BOUNDS: i32 = 123;
 pub const SUBETHA_E_EPOCHS_PINS_EXHAUSTED: i32 = 124;
 /// Every ticket slot in the epoch table is held by a live process.
 pub const SUBETHA_E_EPOCHS_TICKETS_EXHAUSTED: i32 = 125;
-/// Someone else holds the lock, or a writer is waiting for it.
+/// The call would have to wait to succeed: something it needs is held by
+/// another participant or not free yet, and the same call can land later.
 pub const SUBETHA_E_WOULD_BLOCK: i32 = 126;
-/// The call needs the lease and this process does not hold it.
-pub const SUBETHA_E_NOT_OWNER: i32 = 127;
+// Code 127 is out of use, and no new code takes it.
 /// Every slot in the fence clock is registered.
 pub const SUBETHA_E_FENCE_CLOCK_FULL: i32 = 128;
 /// The barrier has no live peer to wait for, so a wait would never be
@@ -114,18 +127,30 @@ pub const SUBETHA_E_BARRIER_NO_LIVE_PEERS: i32 = 129;
 pub const SUBETHA_E_BARRIER_EPOCH_PASSED: i32 = 130;
 /// Every holder slot on the shared value is held by a live process.
 pub const SUBETHA_E_ARC_HOLDERS_EXHAUSTED: i32 = 131;
-/// The claim on a lazy value belongs to a process that is gone, so no
-/// one will publish it. `subetha_lazy_reclaim` frees it for the next
-/// caller to claim.
-pub const SUBETHA_E_LAZY_CLAIMANT_GONE: i32 = 132;
+// Code 132 is out of use, and no new code takes it.
 /// The lazy value is claimed by a live process and not yet published.
 pub const SUBETHA_E_LAZY_NOT_CLAIMED: i32 = 133;
+/// A newer version than the one the write was made against landed first,
+/// so the write did not. On a versioned index the key's newest version was
+/// born after the statement's pin by another epoch: the statement takes
+/// back what it wrote, publishes, and runs again under a fresh pin. On a
+/// cell another write moved the generation the write named.
+pub const SUBETHA_E_WRITE_CONFLICT: i32 = 134;
+/// The next item on the ring is a plain item where a frame was asked for;
+/// it stays on the ring for a receive that takes it.
+pub const SUBETHA_E_NOT_A_FRAME: i32 = 135;
 
 /// The name of a code, as a static NUL-terminated string. Safe from any
 /// thread at any time; an unknown code names itself as unknown.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_strerror(code: i32) -> *const c_char {
-    let s: &'static CStr = match code {
+    code_name(code).as_ptr()
+}
+
+/// The name [`subetha_strerror`] gives a code, which is also the detail of
+/// a failing call that wrote none of its own.
+fn code_name(code: i32) -> &'static CStr {
+    match code {
         SUBETHA_OK => c"ok",
         SUBETHA_E_NOT_INITIALIZED => c"subetha_init has not been called",
         SUBETHA_E_INIT_CONFLICT => c"subetha_init was called again with a different default mode",
@@ -147,7 +172,6 @@ pub extern "C" fn subetha_strerror(code: i32) -> *const c_char {
         SUBETHA_E_RING_LAYOUT_MISMATCH => c"a backing exists with a different layout",
         SUBETHA_E_RING_PAYLOAD_TOO_LARGE => c"the payload exceeds one slot",
         SUBETHA_E_RING_NOT_STAMPED => c"the ring carries no ordering stamps",
-        SUBETHA_E_RING_NOT_DRAINER => c"another consumer holds the drainer lease",
         SUBETHA_E_RING_STALE_BACKLOG => c"the previous shape still holds a backlog",
         SUBETHA_E_RING_IO => c"the OS refused an open, map or remove",
         SUBETHA_E_RING_TOO_MANY_PRODUCERS => c"producer registration refused",
@@ -172,28 +196,114 @@ pub extern "C" fn subetha_strerror(code: i32) -> *const c_char {
         SUBETHA_E_BARRIER_NO_LIVE_PEERS => c"the barrier has no live peer to wait for",
         SUBETHA_E_BARRIER_EPOCH_PASSED => c"the barrier has already passed the epoch waited on",
         SUBETHA_E_ARC_HOLDERS_EXHAUSTED => c"every holder slot on the shared value is held",
-        SUBETHA_E_LAZY_CLAIMANT_GONE => c"the claim on the lazy value belongs to a process that is gone",
         SUBETHA_E_LAZY_NOT_CLAIMED => c"the caller does not hold the claim on the lazy value",
-        SUBETHA_E_WOULD_BLOCK => c"someone else holds the lock, or a writer is waiting for it",
-        SUBETHA_E_NOT_OWNER => c"the call needs the lease and this process does not hold it",
+        SUBETHA_E_WRITE_CONFLICT => c"a newer version than the one the write was made against landed first",
+        SUBETHA_E_NOT_A_FRAME => c"the next item is a plain item, not a frame",
+        SUBETHA_E_WOULD_BLOCK => c"something the call needs is held by another participant or not free yet",
         _ => c"unknown subetha code",
-    };
-    s.as_ptr()
+    }
 }
 
+/// The text of a call's failure: a code's own name, which a failing call
+/// stores without allocating, or the specifics an arm formatted.
+enum DetailText {
+    Name(&'static CStr),
+    Owned(String),
+}
+
+/// No code: nothing written during the current call, or a detail of
+/// formatted specifics rather than a code's name.
+const CODE_NONE: i32 = i32::MIN;
+
+/// The code of specifics whose writer did not name one, which stand for
+/// whatever code the call returns.
+const CODE_ANY: i32 = i32::MIN + 1;
+
 thread_local! {
-    static DETAIL: RefCell<String> = const { RefCell::new(String::new()) };
+    static DETAIL: RefCell<DetailText> = const { RefCell::new(DetailText::Name(c"")) };
+    /// The code the detail was written for during the current call, and
+    /// the code whose own name the detail holds. One copyable cell, so a
+    /// polling caller's repeated refusal reads it once and writes nothing.
+    static CODES: Cell<(i32, i32)> = const { Cell::new((CODE_NONE, CODE_NONE)) };
+    /// The paths the current call was given, quoted and in order, which a
+    /// failing call names ahead of its detail.
+    static OPENED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Whether `OPENED` holds anything, so a call that opened nothing
+    /// reads one cell.
+    static HAS_OPENED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record a path the current call was given, so its failure names it.
+pub(crate) fn opened(path: &str) {
+    OPENED.with(|o| {
+        let mut o = o.borrow_mut();
+        if !o.is_empty() {
+            o.push_str(", ");
+        }
+        o.push('\'');
+        o.push_str(path);
+        o.push('\'');
+    });
+    HAS_OPENED.set(true);
+}
+
+/// Drop the paths an earlier call recorded, at the start of a call.
+pub(crate) fn forget_opened() {
+    if HAS_OPENED.get() {
+        HAS_OPENED.set(false);
+        OPENED.with(|o| o.borrow_mut().clear());
+    }
 }
 
 /// Record the specifics of the failure the current call is about to report.
 pub(crate) fn set_detail(text: impl Into<String>) {
-    DETAIL.with(|d| *d.borrow_mut() = text.into());
+    DETAIL.with(|d| *d.borrow_mut() = DetailText::Owned(text.into()));
+    CODES.set((CODE_ANY, CODE_NONE));
 }
 
 /// Record a failure's specifics and return its code, so a failing arm reads
 /// as one expression.
 pub(crate) fn fail(code: i32, text: impl Into<String>) -> i32 {
-    set_detail(text);
+    DETAIL.with(|d| *d.borrow_mut() = DetailText::Owned(text.into()));
+    CODES.set((code, CODE_NONE));
+    code
+}
+
+/// Finish an entry point's call: a failing code whose call wrote no detail
+/// for it gets the code's own name, so the detail always describes this
+/// call's failure and never an earlier one's. A successful call is passed
+/// through untouched, and a refusal whose name the detail already holds
+/// writes nothing.
+#[inline]
+pub(crate) fn finish(code: i32) -> i32 {
+    if code != SUBETHA_OK {
+        let (written_for, named) = CODES.get();
+        if written_for == code || written_for == CODE_ANY {
+            CODES.set((CODE_NONE, named));
+        } else if named != code {
+            DETAIL.with(|d| *d.borrow_mut() = DetailText::Name(code_name(code)));
+            CODES.set((CODE_NONE, code));
+        } else if written_for != CODE_NONE {
+            CODES.set((CODE_NONE, named));
+        }
+    }
+    if HAS_OPENED.get() {
+        HAS_OPENED.set(false);
+        let paths = OPENED.with(|o| std::mem::take(&mut *o.borrow_mut()));
+        if code != SUBETHA_OK {
+            DETAIL.with(|d| {
+                let mut d = d.borrow_mut();
+                let text = match &*d {
+                    DetailText::Name(name) => name.to_string_lossy().into_owned(),
+                    DetailText::Owned(text) => text.clone(),
+                };
+                *d = DetailText::Owned(format!("{paths}: {text}"));
+            });
+            // The detail now holds more than a code's name, so the next
+            // refusal writes its own.
+            CODES.set((CODE_NONE, CODE_NONE));
+        }
+    }
     code
 }
 
@@ -211,15 +321,19 @@ pub(crate) fn fail(code: i32, text: impl Into<String>) -> i32 {
 pub unsafe extern "C" fn subetha_last_error_detail(buf: *mut c_char, cap: usize) -> usize {
     DETAIL.with(|d| {
         let d = d.borrow();
-        let needed = d.len() + 1;
+        let bytes = match &*d {
+            DetailText::Name(name) => name.to_bytes(),
+            DetailText::Owned(text) => text.as_bytes(),
+        };
+        let needed = bytes.len() + 1;
         if buf.is_null() || cap == 0 {
             return needed;
         }
-        let n = d.len().min(cap - 1);
+        let n = bytes.len().min(cap - 1);
         // SAFETY: the caller guarantees `cap` writable bytes at `buf`, and
         // `n + 1 <= cap`.
         unsafe {
-            std::ptr::copy_nonoverlapping(d.as_ptr(), buf.cast::<u8>(), n);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
             *buf.add(n) = 0;
         }
         needed
@@ -232,12 +346,15 @@ pub(crate) fn ring_code(e: subetha_cxc::shared_ring::RingError) -> i32 {
     match e {
         RingError::Full => SUBETHA_E_RING_FULL,
         RingError::Empty => SUBETHA_E_RING_EMPTY,
-        RingError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ (RingError::LayoutMismatch(_) | RingError::UnknownStampKind(_) | RingError::Stamped) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
+        }
         RingError::PayloadTooLarge => SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
         RingError::NotStamped => SUBETHA_E_RING_NOT_STAMPED,
-        RingError::NotDrainer => SUBETHA_E_RING_NOT_DRAINER,
+        RingError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
         RingError::StaleBacklog => SUBETHA_E_RING_STALE_BACKLOG,
-        RingError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        RingError::NotAFrame => SUBETHA_E_NOT_A_FRAME,
+        RingError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -245,8 +362,8 @@ pub(crate) fn ring_code(e: subetha_cxc::shared_ring::RingError) -> i32 {
 pub(crate) fn notify_code(e: subetha_cxc::cross_process_notifier::NotifyError) -> i32 {
     use subetha_cxc::cross_process_notifier::NotifyError;
     match e {
-        NotifyError::Io(kind, text) => fail(SUBETHA_E_RING_IO, format!("notifier io error: {kind:?}: {text}")),
-        NotifyError::LayoutMismatch => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, "a notifier record exists with another layout"),
+        NotifyError::Io(e) => fail(SUBETHA_E_RING_IO, format!("notifier: {e}")),
+        e @ NotifyError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
     }
 }
 
@@ -270,12 +387,11 @@ pub(crate) fn last_holder_code(e: subetha_cxc::adaptive_ring::LastHolderError) -
             SUBETHA_E_RING_FULL,
             "every holder slot on this ring is held by a live process",
         ),
-        LastHolderError::Region(HoldersError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the holders region beside this ring was built for a different max_holders",
-        ),
-        LastHolderError::Region(HoldersError::IoError(kind)) => {
-            fail(SUBETHA_E_RING_IO, format!("holders region io error: {kind:?}"))
+        LastHolderError::Region(e @ HoldersError::LayoutMismatch(_)) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
+        }
+        LastHolderError::Region(HoldersError::IoError(e)) => {
+            fail(SUBETHA_E_RING_IO, format!("holders region: {e}"))
         }
     }
 }
@@ -286,9 +402,20 @@ pub(crate) fn map_code(e: subetha_cxc::shared_hash_map::MapError) -> i32 {
     match e {
         MapError::Full => SUBETHA_E_MAP_FULL,
         MapError::PayloadTooLarge => fail(SUBETHA_E_INVALID_ARGUMENT, "a key or value is not its declared size, or the sizes exceed one entry"),
-        MapError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ MapError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         MapError::KeyAbsent => SUBETHA_E_MAP_KEY_ABSENT,
-        MapError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        MapError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
+    }
+}
+
+/// The map from a handle table's error to the code that names it.
+pub(crate) fn handle_table_code(e: subetha_cxc::shared_handle_table::HandleTableError) -> i32 {
+    use subetha_cxc::shared_handle_table::HandleTableError;
+    match e {
+        HandleTableError::Full => fail(SUBETHA_E_MAP_FULL, "every slot in the table holds a live value"),
+        HandleTableError::PayloadTooLarge => fail(SUBETHA_E_INVALID_ARGUMENT, "the value type is larger than a slot"),
+        e @ HandleTableError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        HandleTableError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -299,9 +426,25 @@ pub(crate) fn arena_code(e: subetha_cxc::shared_string_arena::ArenaError) -> i32
         ArenaError::Full => SUBETHA_E_ARENA_FULL,
         ArenaError::InvalidRef => SUBETHA_E_ARENA_INVALID_REF,
         ArenaError::InvalidUtf8 => fail(SUBETHA_E_INVALID_UTF8, "the value is not UTF-8"),
-        ArenaError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ ArenaError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        ArenaError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
         ArenaError::ReadOnly => fail(SUBETHA_E_READ_ONLY, "the arena was opened read-only"),
-        ArenaError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        ArenaError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
+    }
+}
+
+/// The map from a forkable arena's error to the code that names it.
+pub(crate) fn fork_arena_code(e: subetha_cxc::fork_arena::ArenaError) -> i32 {
+    use std::io::ErrorKind;
+    use subetha_cxc::fork_arena::ArenaError;
+    match e {
+        e @ ArenaError::Full(_) => fail(SUBETHA_E_ARENA_FULL, e.to_string()),
+        e @ ArenaError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        ArenaError::Io(e) => match e.kind() {
+            ErrorKind::InvalidInput => fail(SUBETHA_E_INVALID_ARGUMENT, e.to_string()),
+            ErrorKind::Unsupported => fail(SUBETHA_E_NOT_SUPPORTED, e.to_string()),
+            _ => fail(SUBETHA_E_RING_IO, e.to_string()),
+        },
     }
 }
 
@@ -309,9 +452,9 @@ pub(crate) fn arena_code(e: subetha_cxc::shared_string_arena::ArenaError) -> i32
 pub(crate) fn holders_code(e: subetha_cxc::shared_holder_table::SharedHolderError) -> i32 {
     use subetha_cxc::shared_holder_table::SharedHolderError;
     match e {
-        SharedHolderError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ SharedHolderError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         SharedHolderError::EmptyCapacity => fail(SUBETHA_E_INVALID_ARGUMENT, "a capacity of zero has no slot to claim"),
-        SharedHolderError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        SharedHolderError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -320,8 +463,8 @@ pub(crate) fn heartbeat_code(e: subetha_cxc::heartbeat::HeartbeatError) -> i32 {
     use subetha_cxc::heartbeat::HeartbeatError;
     match e {
         HeartbeatError::TableFull => fail(SUBETHA_E_RING_FULL, "every slot in the table is held"),
-        HeartbeatError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        HeartbeatError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ HeartbeatError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        HeartbeatError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -329,20 +472,8 @@ pub(crate) fn heartbeat_code(e: subetha_cxc::heartbeat::HeartbeatError) -> i32 {
 pub(crate) fn leader_code(e: subetha_cxc::shared_leader_election::LeaderError) -> i32 {
     use subetha_cxc::shared_leader_election::LeaderError;
     match e {
-        LeaderError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        LeaderError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
-    }
-}
-
-/// The map from an owner lease's error to the code that names it.
-pub(crate) fn lease_code(e: subetha_cxc::owner_lease::LeaseError) -> i32 {
-    use subetha_cxc::owner_lease::LeaseError;
-    match e {
-        LeaseError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        LeaseError::PayloadTooLarge => SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
-        LeaseError::NotOwner => SUBETHA_E_NOT_OWNER,
-        LeaseError::Contention => SUBETHA_E_WOULD_BLOCK,
-        LeaseError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ LeaderError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        LeaderError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -352,32 +483,8 @@ pub(crate) fn condvar_code(e: subetha_cxc::shared_condvar::CondvarError) -> i32 
     match e {
         CondvarError::WakerFull => SUBETHA_E_RING_WAKER_FULL,
         CondvarError::Timeout => SUBETHA_E_TIMEOUT,
-        CondvarError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        CondvarError::Io(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
-    }
-}
-
-/// The map from a semaphore's error to the code that names it.
-pub(crate) fn semaphore_code(e: subetha_cxc::shared_semaphore::SemaphoreError) -> i32 {
-    use subetha_cxc::shared_semaphore::SemaphoreError;
-    match e {
-        SemaphoreError::WouldBlock => SUBETHA_E_WOULD_BLOCK,
-        SemaphoreError::Timeout => SUBETHA_E_TIMEOUT,
-        SemaphoreError::ReleaseOverflow => fail(
-            SUBETHA_E_INVALID_ARGUMENT,
-            "the release pushed the count past max_permits",
-        ),
-        SemaphoreError::Atomic(a) => atomic_code(a),
-    }
-}
-
-/// The map from a shared lock's error to the code that names it.
-pub(crate) fn rwlock_code(e: subetha_cxc::shared_rw_lock::RWLockError) -> i32 {
-    use subetha_cxc::shared_rw_lock::RWLockError;
-    match e {
-        RWLockError::WouldBlock => SUBETHA_E_WOULD_BLOCK,
-        RWLockError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        RWLockError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ CondvarError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        CondvarError::Io(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -386,9 +493,9 @@ pub(crate) fn fence_clock_code(e: subetha_cxc::shared_fence_clock::FenceClockErr
     use subetha_cxc::shared_fence_clock::FenceClockError;
     match e {
         FenceClockError::Full => SUBETHA_E_FENCE_CLOCK_FULL,
-        FenceClockError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ FenceClockError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         FenceClockError::InvalidSlot => fail(SUBETHA_E_INVALID_ARGUMENT, "the slot is not one this clock holds"),
-        FenceClockError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        FenceClockError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -398,8 +505,8 @@ pub(crate) fn epochs_code(e: subetha_cxc::shared_epochs::EpochError) -> i32 {
     match e {
         EpochError::PinsExhausted => SUBETHA_E_EPOCHS_PINS_EXHAUSTED,
         EpochError::TicketsExhausted => SUBETHA_E_EPOCHS_TICKETS_EXHAUSTED,
-        EpochError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        EpochError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ EpochError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        EpochError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -407,10 +514,10 @@ pub(crate) fn epochs_code(e: subetha_cxc::shared_epochs::EpochError) -> i32 {
 pub(crate) fn cell_code(e: subetha_cxc::shared_cell::SharedCellError) -> i32 {
     use subetha_cxc::shared_cell::SharedCellError;
     match e {
-        SharedCellError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ SharedCellError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         SharedCellError::PayloadTooLarge => SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
         SharedCellError::NotInitialized => fail(SUBETHA_E_INVALID_HANDLE, "the cell holds no value yet"),
-        SharedCellError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        SharedCellError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -419,9 +526,9 @@ pub(crate) fn btree_code(e: subetha_cxc::shared_btree_map::BTreeError) -> i32 {
     use subetha_cxc::shared_btree_map::BTreeError;
     match e {
         BTreeError::Full => fail(SUBETHA_E_RING_FULL, "the map has no node for the split this insert needs"),
-        BTreeError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ BTreeError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         BTreeError::InvalidConfig => fail(SUBETHA_E_INVALID_ARGUMENT, "a key or value is not its declared size, or the capacity is zero"),
-        BTreeError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        BTreeError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -431,8 +538,8 @@ pub(crate) fn list_code(e: subetha_cxc::shared_linked_list::LinkedListError) -> 
     match e {
         LinkedListError::Region(r) => region_code(r),
         LinkedListError::InvalidHandle => fail(SUBETHA_E_OUT_OF_BOUNDS, "the index names no node of this list"),
-        LinkedListError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        LinkedListError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ LinkedListError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        LinkedListError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -440,8 +547,8 @@ pub(crate) fn list_code(e: subetha_cxc::shared_linked_list::LinkedListError) -> 
 pub(crate) fn atomic_code(e: subetha_cxc::shared_atomic::SharedAtomicError) -> i32 {
     use subetha_cxc::shared_atomic::SharedAtomicError;
     match e {
-        SharedAtomicError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        SharedAtomicError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ SharedAtomicError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        SharedAtomicError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -449,12 +556,12 @@ pub(crate) fn atomic_code(e: subetha_cxc::shared_atomic::SharedAtomicError) -> i
 pub(crate) fn once_code(e: subetha_cxc::shared_once_cell::SharedOnceError) -> i32 {
     use subetha_cxc::shared_once_cell::SharedOnceError;
     match e {
-        SharedOnceError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ SharedOnceError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         SharedOnceError::PayloadTooLarge => fail(
             SUBETHA_E_INVALID_ARGUMENT,
             "value_bytes is zero or past what a lazy value holds",
         ),
-        SharedOnceError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        SharedOnceError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -463,8 +570,9 @@ pub(crate) fn arc_code(e: subetha_cxc::shared_arc::ArcError) -> i32 {
     use subetha_cxc::shared_arc::ArcError;
     match e {
         ArcError::HoldersExhausted => SUBETHA_E_ARC_HOLDERS_EXHAUSTED,
-        ArcError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        ArcError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ ArcError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        e @ ArcError::OutOfRange { .. } => fail(SUBETHA_E_OUT_OF_BOUNDS, e.to_string()),
+        ArcError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -486,8 +594,9 @@ pub(crate) fn region_code(e: subetha_cxc::shared_region::RegionError) -> i32 {
         RegionError::Full => SUBETHA_E_RING_FULL,
         RegionError::InvalidPtr => SUBETHA_E_OUT_OF_BOUNDS,
         RegionError::PayloadTooLarge => fail(SUBETHA_E_INVALID_ARGUMENT, "the bytes are not the element size"),
-        RegionError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        RegionError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ RegionError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        RegionError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
+        RegionError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -497,10 +606,11 @@ pub(crate) fn vec_code(e: subetha_cxc::shared_vec::VecError) -> i32 {
     match e {
         VecError::Full => SUBETHA_E_RING_FULL,
         VecError::OutOfBounds => SUBETHA_E_OUT_OF_BOUNDS,
-        VecError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ VecError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        VecError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
         VecError::PayloadTooLarge => fail(SUBETHA_E_INVALID_ARGUMENT, "the bytes are not the element size"),
         VecError::ReadOnly => fail(SUBETHA_E_READ_ONLY, "the vec was opened read-only"),
-        VecError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        VecError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -509,10 +619,11 @@ pub(crate) fn slab_code(e: subetha_cxc::shared_slab::SlabError) -> i32 {
     use subetha_cxc::shared_slab::SlabError;
     match e {
         SlabError::OutOfBounds => SUBETHA_E_OUT_OF_BOUNDS,
-        SlabError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
+        e @ SlabError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        SlabError::InvalidArgument(what) => fail(SUBETHA_E_INVALID_ARGUMENT, what),
         SlabError::ReadOnly => fail(SUBETHA_E_READ_ONLY, "the slab was opened read-only"),
         SlabError::PayloadTooLarge => fail(SUBETHA_E_INVALID_ARGUMENT, "the bytes are not the record size"),
-        SlabError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        SlabError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -521,8 +632,9 @@ pub(crate) fn stack_code(e: subetha_cxc::shared_treiber_stack::StackError) -> i3
     use subetha_cxc::shared_treiber_stack::StackError;
     match e {
         StackError::Full => SUBETHA_E_RING_FULL,
-        StackError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        StackError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ StackError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        e @ StackError::PayloadTooLarge => fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, e.to_string()),
+        StackError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -530,17 +642,9 @@ pub(crate) fn stack_code(e: subetha_cxc::shared_treiber_stack::StackError) -> i3
 pub(crate) fn deque_code(e: subetha_cxc::shared_deque::DequeError) -> i32 {
     use subetha_cxc::shared_deque::DequeError;
     match e {
-        DequeError::Io(text) => fail(SUBETHA_E_RING_IO, format!("io error: {text}")),
+        DequeError::Io(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
         DequeError::InvalidCapacity => fail(SUBETHA_E_INVALID_ARGUMENT, "the capacity is not a power of two of at least 1, or the layout is empty or misaligned"),
-        DequeError::InvalidMagic => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, "the file is not a deque with this layout"),
-        DequeError::CapacityMismatch { file_capacity, requested } => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            format!("the deque holds {file_capacity} slots, not {requested}"),
-        ),
-        DequeError::SlotBytesMismatch { file_slot_bytes, type_slot_bytes } => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            format!("the deque's slots are {file_slot_bytes} bytes, not {type_slot_bytes}"),
-        ),
+        e @ DequeError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
         DequeError::Full => SUBETHA_E_RING_FULL,
         DequeError::Marshal(e) => fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{e:?}")),
     }
@@ -552,7 +656,7 @@ pub(crate) fn adaptive_code(e: subetha_cxc::adaptive_ring::AdaptiveError) -> i32
     match e {
         AdaptiveError::TooManyProducers => SUBETHA_E_RING_TOO_MANY_PRODUCERS,
         AdaptiveError::TooManyConsumers => SUBETHA_E_RING_TOO_MANY_CONSUMERS,
-        AdaptiveError::GrowthFailed => SUBETHA_E_RING_GROWTH_FAILED,
+        e @ AdaptiveError::GrowthFailed(_) => fail(SUBETHA_E_RING_GROWTH_FAILED, e.to_string()),
     }
 }
 
@@ -565,8 +669,8 @@ pub(crate) fn broadcast_code(e: subetha_cxc::shared_broadcast_ring::BroadcastErr
         BroadcastError::NoConsumerSlot => SUBETHA_E_BROADCAST_NO_CONSUMER_SLOT,
         BroadcastError::InvalidConsumer => SUBETHA_E_BROADCAST_INVALID_CONSUMER,
         BroadcastError::PayloadTooLarge => SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
-        BroadcastError::LayoutMismatch => SUBETHA_E_RING_LAYOUT_MISMATCH,
-        BroadcastError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ BroadcastError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        BroadcastError::IoError(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
     }
 }
 
@@ -577,7 +681,7 @@ pub(crate) fn io_code(e: std::io::Error) -> i32 {
     if e.kind() == std::io::ErrorKind::InvalidData {
         fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
     } else {
-        fail(SUBETHA_E_RING_IO, format!("io error: {:?}: {e}", e.kind()))
+        fail(SUBETHA_E_RING_IO, e.to_string())
     }
 }
 
@@ -621,8 +725,29 @@ pub(crate) fn blocking_code(e: subetha_cxc::blocking_spsc_ring::BlockingError) -
         BlockingError::Ring(e) => ring_code(e),
         BlockingError::WakerFull => SUBETHA_E_RING_WAKER_FULL,
         BlockingError::Timeout => SUBETHA_E_TIMEOUT,
-        BlockingError::WakerLayout => SUBETHA_E_RING_WAKER_LAYOUT,
-        BlockingError::Io(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind:?}")),
+        e @ BlockingError::WakerLayout(_) => fail(SUBETHA_E_RING_WAKER_LAYOUT, e.to_string()),
+        BlockingError::Io(e) => fail(SUBETHA_E_RING_IO, e.to_string()),
+        BlockingError::Notify(e) => notify_code(e),
+        BlockingError::Closed => fail(SUBETHA_E_DESTROYED, "the object is being destroyed"),
+    }
+}
+
+/// The map from a front-door error to the code that names it.
+pub(crate) fn api_code(e: subetha_cxc::api::ApiError) -> i32 {
+    use subetha_cxc::api::ApiError;
+    use subetha_cxc::message_transport::TransportError;
+    match e {
+        ApiError::Transport(TransportError::Full) => SUBETHA_E_RING_FULL,
+        ApiError::Transport(TransportError::Empty) => SUBETHA_E_RING_EMPTY,
+        e @ (ApiError::Transport(TransportError::PayloadTooLarge) | ApiError::PayloadTooLarge) => {
+            fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, e.to_string())
+        }
+        e @ ApiError::Transport(TransportError::OutBufferTooSmall) => fail(SUBETHA_E_BUFFER_TOO_SMALL, e.to_string()),
+        e @ ApiError::Transport(TransportError::Other) => fail(SUBETHA_E_IO, e.to_string()),
+        e @ (ApiError::Marshal(_) | ApiError::WrongFamily { .. }) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
+        ApiError::Io(e) => io_code(e),
+        ApiError::Map(e) => map_code(e),
+        ApiError::Timeout => SUBETHA_E_TIMEOUT,
     }
 }
 
@@ -632,14 +757,115 @@ pub(crate) fn waker_code(e: subetha_cxc::cross_process_waker::WakerError) -> i32
     match e {
         WakerError::Full => SUBETHA_E_RING_WAKER_FULL,
         WakerError::Timeout => SUBETHA_E_TIMEOUT,
-        WakerError::LayoutMismatch => SUBETHA_E_RING_WAKER_LAYOUT,
-        WakerError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("waker io error: {kind:?}")),
+        e @ WakerError::LayoutMismatch(_) => fail(SUBETHA_E_RING_WAKER_LAYOUT, e.to_string()),
+        WakerError::IoError(e) => fail(SUBETHA_E_RING_IO, format!("waker: {e}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text `subetha_last_error_detail` hands back on this thread now.
+    fn detail() -> String {
+        let mut buf = [0u8; 512];
+        // SAFETY: `buf` has `buf.len()` writable bytes.
+        let needed = unsafe { subetha_last_error_detail(buf.as_mut_ptr().cast(), buf.len()) };
+        String::from_utf8(buf[..needed.min(buf.len()) - 1].to_vec()).expect("the detail is UTF-8")
+    }
+
+    fn name(code: i32) -> &'static str {
+        code_name(code).to_str().expect("every code name is UTF-8")
+    }
+
+    /// Each failing call leaves a detail of its own: a handle used after it
+    /// was destroyed, a map opened at another capacity, a ring with nothing
+    /// in it, a key the map does not hold. None reads as the call before.
+    #[test]
+    fn every_failing_call_leaves_a_detail_of_its_own() {
+        use crate::hashmap::{
+            subetha_hashmap_create, subetha_hashmap_get, subetha_hashmap_insert, subetha_hashmap_open,
+        };
+        use crate::ring::{
+            subetha_ring_create_anon, subetha_ring_options, subetha_ring_register_consumer,
+            subetha_ring_try_pop,
+        };
+        use crate::runtime::{subetha_handle_destroy, subetha_init};
+
+        assert_eq!(subetha_init(crate::runtime::SUBETHA_MODE_STRICT), SUBETHA_OK);
+        let path = std::env::temp_dir().join(format!("subetha-ffi-detail-{}.bin", std::process::id()));
+        let c_path = std::ffi::CString::new(path.to_str().expect("a UTF-8 temp path")).expect("no NUL in the path");
+        let mut map = 0;
+        // SAFETY: a valid path and out pointer.
+        let rc = unsafe { subetha_hashmap_create(c_path.as_ptr(), 1024, 4, 8, 2, &mut map) };
+        assert_eq!(rc, SUBETHA_OK);
+        assert_eq!(subetha_handle_destroy(map), SUBETHA_OK);
+        let (key, value) = (7u32.to_ne_bytes(), 9u64.to_ne_bytes());
+        // SAFETY: the key and value are their declared sizes.
+        let rc = unsafe {
+            subetha_hashmap_insert(map, key.as_ptr(), key.len(), value.as_ptr(), value.len(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, SUBETHA_E_INVALID_HANDLE);
+        let destroyed = detail();
+        assert!(destroyed.contains("destroyed"), "{destroyed}");
+
+        let mut reopened = 0;
+        // SAFETY: a valid path and out pointer.
+        let rc = unsafe { subetha_hashmap_open(c_path.as_ptr(), 512, 4, 8, 2, &mut reopened) };
+        assert_eq!(rc, SUBETHA_E_RING_LAYOUT_MISMATCH);
+        assert_eq!(
+            detail(),
+            format!(
+                "'{}': a map of another shape: the file's capacity is 1024 where 512 was asked for",
+                path.display()
+            ),
+            "the open's own detail, naming the path, what the file holds and what was asked for",
+        );
+
+        let options = subetha_ring_options { max_waiters: 0, scan_interval_us: 0, ..Default::default() };
+        let (mut ring, mut consumer, mut len) = (0, 0u32, 0usize);
+        // SAFETY: valid options and out pointers.
+        assert_eq!(unsafe { subetha_ring_create_anon(1, 1, 8, &options, &mut ring) }, SUBETHA_OK);
+        // SAFETY: a valid out pointer.
+        assert_eq!(unsafe { subetha_ring_register_consumer(ring, &mut consumer) }, SUBETHA_OK);
+        let mut slot = [0u8; 64];
+        // SAFETY: `slot` has `slot.len()` writable bytes.
+        let rc = unsafe { subetha_ring_try_pop(ring, consumer, slot.as_mut_ptr(), slot.len(), &mut len) };
+        assert_eq!(rc, SUBETHA_E_RING_EMPTY);
+        assert_eq!(detail(), name(SUBETHA_E_RING_EMPTY), "the pop's own detail, not the open's");
+
+        let mut live = 0;
+        // SAFETY: a valid path and out pointer.
+        assert_eq!(unsafe { subetha_hashmap_open(c_path.as_ptr(), 1024, 4, 8, 2, &mut live) }, SUBETHA_OK);
+        let mut out = [0u8; 8];
+        // SAFETY: the key is its declared size and `out` has room for a value.
+        let rc = unsafe { subetha_hashmap_get(live, key.as_ptr(), key.len(), out.as_mut_ptr(), out.len(), &mut len) };
+        assert_eq!(rc, SUBETHA_E_MAP_KEY_ABSENT);
+        assert_eq!(detail(), name(SUBETHA_E_MAP_KEY_ABSENT), "the lookup's own detail, not the pop's");
+
+        assert_eq!(subetha_handle_destroy(live), SUBETHA_OK);
+        assert_eq!(subetha_handle_destroy(ring), SUBETHA_OK);
+        std::fs::remove_file(&path).expect("the map file goes");
+    }
+
+    /// An open of a file that is not there names the path ahead of the
+    /// operating system's message.
+    #[test]
+    fn a_failing_open_names_the_path_it_was_given() {
+        use crate::hashmap::subetha_hashmap_open;
+        use crate::runtime::subetha_init;
+
+        assert_eq!(subetha_init(crate::runtime::SUBETHA_MODE_STRICT), SUBETHA_OK);
+        let path = std::env::temp_dir().join(format!("subetha-ffi-absent-{}.bin", std::process::id()));
+        let text = path.to_str().expect("a UTF-8 temp path");
+        let c_path = std::ffi::CString::new(text).expect("no NUL in the path");
+        let mut map = 0;
+        // SAFETY: a valid path and out pointer.
+        let rc = unsafe { subetha_hashmap_open(c_path.as_ptr(), 16, 4, 8, 2, &mut map) };
+        assert_eq!(rc, SUBETHA_E_RING_IO);
+        let said = detail();
+        assert!(said.starts_with(&format!("'{text}': ")), "{said}");
+    }
 
     #[test]
     fn every_code_has_a_name_and_the_unknown_one_says_so() {
@@ -665,7 +891,6 @@ mod tests {
             SUBETHA_E_RING_LAYOUT_MISMATCH,
             SUBETHA_E_RING_PAYLOAD_TOO_LARGE,
             SUBETHA_E_RING_NOT_STAMPED,
-            SUBETHA_E_RING_NOT_DRAINER,
             SUBETHA_E_RING_STALE_BACKLOG,
             SUBETHA_E_RING_IO,
             SUBETHA_E_RING_TOO_MANY_PRODUCERS,
@@ -684,6 +909,7 @@ mod tests {
             SUBETHA_E_ARENA_INVALID_REF,
             SUBETHA_E_READ_ONLY,
             SUBETHA_E_OUT_OF_BOUNDS,
+            SUBETHA_E_NOT_A_FRAME,
         ] {
             let s = unsafe { CStr::from_ptr(subetha_strerror(code)) };
             assert_ne!(s.to_str().unwrap(), "unknown subetha code", "code {code} has no name");

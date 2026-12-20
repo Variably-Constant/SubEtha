@@ -65,8 +65,8 @@ use crate::holder_table::{holder_table_size, HolderTable};
 use crate::shared_epochs::{Epoch, EpochError, PinGuard, SharedEpochs};
 use crate::versioned_btree_map::{VersionedBTreeMap, VersionedError};
 
-/// "LANECLM1": a header followed by one holder table of lane claims.
-pub const LANES_MAGIC: u64 = 0x4C41_4E45_434C_4D31;
+/// "LANECLM2": a header followed by one holder table of lane claims.
+pub const LANES_MAGIC: u64 = 0x4C41_4E45_434C_4D32;
 
 #[repr(C)]
 pub struct LanesHeader {
@@ -91,7 +91,9 @@ pub enum LanedError {
     /// The key is not in the claimed lane; it belongs to the lane named
     /// here and must be removed there.
     KeyInAnotherLane(usize),
-    LayoutMismatch,
+    /// A lane index at or past the map's lane count.
+    LaneOutOfRange { lane: usize, lanes: usize },
+    LayoutMismatch(crate::layout::Mismatch),
     Versioned(VersionedError),
     Epochs(EpochError),
     Io(std::io::Error),
@@ -126,7 +128,10 @@ impl std::fmt::Display for LanedError {
             LanedError::KeyInAnotherLane(i) => {
                 write!(f, "this key belongs to lane {i} and must be removed there")
             }
-            LanedError::LayoutMismatch => write!(f, "the claims file was laid out for a different lane count"),
+            LanedError::LaneOutOfRange { lane, lanes } => {
+                write!(f, "lane {lane} is past the map's {lanes} lanes")
+            }
+            LanedError::LayoutMismatch(m) => write!(f, "a claims file of another shape: {m}"),
             LanedError::Versioned(e) => write!(f, "lane: {e}"),
             LanedError::Epochs(e) => write!(f, "epoch table: {e}"),
             LanedError::Io(e) => write!(f, "claims file: {e}"),
@@ -134,7 +139,16 @@ impl std::fmt::Display for LanedError {
     }
 }
 
-impl std::error::Error for LanedError {}
+impl std::error::Error for LanedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LanedError::Versioned(e) => Some(e),
+            LanedError::Epochs(e) => Some(e),
+            LanedError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 pub struct LanedVersionedMap<K, V>
 where
@@ -142,7 +156,7 @@ where
     V: Copy + Default + 'static,
 {
     lanes: Vec<VersionedBTreeMap<K, V>>,
-    _claims_file: Option<std::fs::File>,
+    _claims_file: Option<crate::region_file::MappedFile>,
     _claims_mmap: MmapMut,
     claims: HolderTable,
 }
@@ -177,7 +191,8 @@ where
             &dir.join("lanes.claims"),
             lanes_file_size(lanes),
             |ptr| unsafe { Self::init_region(ptr, lanes) },
-            |ptr| unsafe { (*(ptr as *const LanesHeader)).magic == LANES_MAGIC },
+            |ptr| unsafe { (*(ptr as *const LanesHeader)).magic },
+            LANES_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, LanedError::LayoutMismatch))?;
         Self::attach(trees, Some(file), mmap, lanes)
@@ -200,8 +215,13 @@ where
         let path = dir.join("lanes.claims");
         let file = crate::region_file::open_existing(&path)?;
         let total = lanes_file_size(lanes);
-        if file.metadata()?.len() < total as u64 {
-            return Err(LanedError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(LanedError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::attach(trees, Some(file), mmap, lanes)
@@ -229,12 +249,14 @@ where
         lanes: usize,
     ) -> Result<Self, LanedError> {
         let header = unsafe { &*(mmap.as_ptr() as *const LanesHeader) };
-        if header.magic != LANES_MAGIC || header.lanes as usize != lanes {
-            return Err(LanedError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", header.magic, LANES_MAGIC),
+            ("lanes", header.lanes, lanes as u64),
+        ])
+        .map_err(LanedError::LayoutMismatch)?;
         let base = unsafe { mmap.as_ptr().add(size_of::<LanesHeader>()) };
         let claims = unsafe { HolderTable::from_ptr(base, lanes) };
-        Ok(Self { lanes: lanes_vec, _claims_file: file, _claims_mmap: mmap, claims })
+        Ok(Self { lanes: lanes_vec, _claims_file: file.map(crate::region_file::MappedFile::kept), _claims_mmap: mmap, claims })
     }
 
     /// Lanes this map holds.

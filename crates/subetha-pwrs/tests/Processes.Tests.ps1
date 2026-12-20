@@ -54,42 +54,27 @@ Describe 'two processes on one file' {
         $ch.Dispose()
     }
 
-    It 'see a write lock the other holds' {
-        $p = Join-Path $script:dir 'lock'
-        $lock = New-SubEthaRWLock -Path $p
-        $hold = $lock.Write()
-        $busy = Invoke-SEChild "`$l = Open-SubEthaRWLock -Path '$p'; `$h = `$l.TryWrite(); Write-Output (`$null -eq `$h); if (`$h) { `$h.Release() }; `$l.Dispose()"
-        $busy[-1] | Should -Be 'True'
-        $hold.Release()
-        $free = Invoke-SEChild "`$l = Open-SubEthaRWLock -Path '$p'; `$h = `$l.WriteFor(2); Write-Output (`$null -ne `$h); if (`$h) { `$h.Release() }; `$l.Dispose()"
-        $free[-1] | Should -Be 'True'
-        $lock.Dispose()
-    }
-
-    It 'see a permit the other holds' {
-        $p = Join-Path $script:dir 'sem'
-        $sem = New-SubEthaSemaphore -Path $p -Initial 1
-        $permit = $sem.Acquire()
-        $none = Invoke-SEChild "`$s = Open-SubEthaSemaphore -Path '$p' -MaxPermits 1; Write-Output (`$null -eq `$s.TryAcquire()); `$s.Dispose()"
-        $none[-1] | Should -Be 'True'
-        $permit.Release()
-        $got = Invoke-SEChild "`$s = Open-SubEthaSemaphore -Path '$p' -MaxPermits 1; `$h = `$s.AcquireFor(2); Write-Output (`$null -ne `$h); `$h.Release(); `$s.Dispose()"
-        $got[-1] | Should -Be 'True'
-        $sem.Available() | Should -Be 1
-        $sem.Dispose()
-    }
-
-    It 'record who holds a lease by process id' {
-        $p = Join-Path $script:dir 'lease'
-        $lease = New-SubEthaOwnerLease -Path $p -Value 'job'
-        $out = Invoke-SEChild "`$l = Open-SubEthaOwnerLease -Path '$p'; if (-not `$l.TryAcquire()) { throw 'refused' }; `$null = `$l.Write('mine'); Write-Output `$PID; `$l.Dispose()"
+    It 'see a role the other claims, by process id' {
+        $p = Join-Path $script:dir 'leader'
+        $election = New-SubEthaLeaderElection -Path $p
+        $out = Invoke-SEChild "`$e = Open-SubEthaLeaderElection -Path '$p'; if (-not `$e.TryClaim()) { throw 'refused' }; Write-Output `$PID; `$e.Dispose()"
         $childPid = [int] $out[-1]
-        $lease.Owner() | Should -Be $childPid
-        $lease.HeldBy() | Should -BeFalse
-        Get-SEText $lease.Read($childPid) | Should -Be 'mine'
-        $lease.Release($childPid) | Should -BeTrue
-        $null -eq $lease.Owner() | Should -BeTrue
-        $lease.Dispose()
+        $election.Leader() | Should -Be $childPid
+        $election.IsLeader() | Should -BeFalse
+        $election.StepDown($childPid) | Should -BeTrue
+        $null -eq $election.Leader() | Should -BeTrue
+        $election.Dispose()
+    }
+
+    It 'add to one set, each value new to exactly one of them' {
+        $p = Join-Path $script:dir 'set'
+        $set = New-SubEthaUniversal -Path $p -Capacity 256
+        $set.InsertMany([uint64[]] (0..49)) | Should -Be 50
+        $out = Invoke-SEChild "`$s = Open-SubEthaUniversal -Path '$p' -Capacity 256; Write-Output `$s.InsertMany([uint64[]] (25..99)); `$s.Dispose()"
+        [int] $out[-1] | Should -Be 50 -Because 'the child added 75 values and 25 of them were already there'
+        $set.Count() | Should -Be 100
+        $set.Insert(99) | Should -BeFalse
+        $set.Dispose()
     }
 
     It 'publish and subscribe across the boundary' {
@@ -100,5 +85,50 @@ Describe 'two processes on one file' {
         ($sub.NextMany(10) | ForEach-Object { Get-SEText $_ }) -join '' | Should -Be 'ab'
         $sub.Dispose()
         $pub.Dispose()
+    }
+
+    It 'take back the epoch of a versioned index writer that died mid-statement' {
+        $p = Join-Path $script:dir 'vindex'
+        $e = Join-Path $script:dir 'vindex-epochs'
+        $index = New-SubEthaVersionedIndex -Path $p -EpochsPath $e -ChunkBits 6
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $index.Write(1, 10, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        # The child ends its own process with its ticket open, which is what
+        # a writer that dies does: nothing is left to publish it. It runs
+        # outside Invoke-SEChild, whose children must exit cleanly.
+        $file = Join-Path $script:dir ('child-' + [guid]::NewGuid().ToString('n') + '.ps1')
+        $body = @(
+            "`$ErrorActionPreference = 'Stop'"
+            "Import-Module '$($script:manifest)'"
+            "`$index = Open-SubEthaVersionedIndex -Path '$p' -EpochsPath '$e'"
+            "`$pin = `$index.Pin()"
+            "`$ticket = `$index.Begin()"
+            "foreach (`$k in 0..19) { `$index.Write([uint64] `$k, [uint64] (5000 + `$k), `$ticket, `$pin) }"
+            "[Console]::Out.WriteLine('written'); [Console]::Out.Flush()"
+            "[System.Diagnostics.Process]::GetCurrentProcess().Kill()"
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($file, $body)
+        $out = @(& $script:exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file 2>&1 | ForEach-Object { "$_" })
+        $out -contains 'written' | Should -BeTrue -Because ($out -join [Environment]::NewLine)
+        $dead = @($index.DeadTickets())
+        $dead.Count | Should -Be 1
+        $pin = $index.Pin()
+        $pin.Epoch() | Should -BeLessThan $dead[0]
+        $null -eq $index.GetAt(2, $pin, $null) | Should -BeTrue
+        $index.GetAt(1, $pin, $null) | Should -Be 10
+        $pin.Release()
+        $index.VoidEpoch($dead[0]) | Should -Be 20
+        $index.FreeDeadTicket($dead[0]) | Should -BeTrue
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $index.Write(50, 500, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        $pin = $index.Pin()
+        $pin.Epoch() | Should -BeGreaterThan $dead[0]
+        $null -eq $index.GetAt(2, $pin, $null) | Should -BeTrue
+        $index.GetAt(1, $pin, $null) | Should -Be 10
+        $pin.Release()
+        $index.LiveCount() | Should -Be 2
+        $index.Dispose()
     }
 }

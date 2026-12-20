@@ -13,7 +13,7 @@ use std::path::Path;
 use subetha_cxc::shared_histogram::{HistogramError, SharedHistogram};
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_HISTOGRAM};
@@ -39,6 +39,13 @@ pub(crate) struct HistogramObject {
 }
 
 impl HistogramObject {
+    /// The histogram as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.histogram
+    }
+}
+
+impl HistogramObject {
     /// A histogram parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 }
@@ -54,11 +61,8 @@ fn code_for(e: HistogramError) -> i32 {
         HistogramError::OutOfBounds => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "that bucket index is past the last bucket")
         }
-        HistogramError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the histogram on disk was built with other boundaries",
-        ),
-        HistogramError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        e @ HistogramError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
+        HistogramError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -103,7 +107,7 @@ unsafe fn read_arguments<'a>(
 /// upper bounds at `boundaries`: an empty one is initialized when the
 /// file does not exist, an existing one is attached with its counts in
 /// place. A histogram built with other boundaries is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `boundaries` points to
@@ -132,7 +136,7 @@ pub unsafe extern "C" fn subetha_histogram_create(
 }
 
 /// Attach to the histogram another process created at `path`; the file
-/// must exist. `SUBETHA_E_RING_IO` names an absent one.
+/// must exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `boundaries` points to

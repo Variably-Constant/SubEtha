@@ -10,6 +10,10 @@
 //! - A waiter spins to S0, then monitor-waits to B, where the host has a
 //!   monitor that held in calibration and an invariant TSC; otherwise it
 //!   spins to B. Then it parks.
+//! - Where `UMWAIT` does not hold but `TPAUSE` does, the monitor phase
+//!   pauses in `TPAUSE` slices, each as long as the phase has run, so its
+//!   wake latency at any moment is at most the time it has already waited.
+//!   Its S0 takes the shortest pause as the monitor's wake.
 //!
 //! [`derive`](fn@derive) is that rule as a pure function, and [`fallback`]
 //! is the plan with no measurements. Neither reads a clock or the
@@ -27,6 +31,11 @@ pub enum MonitorFamily {
     Waitpkg(UserWait),
     /// `LDAXR` / `WFE` on aarch64, which takes no hint.
     ArmWfe,
+    /// `TPAUSE` with this state, in pauses each as long as the phase has
+    /// run, the line checked between them: the phase for a host whose
+    /// `UMWAIT` does not hold, as under IA32_MCU_OPT_CTRL.IGN_UMONITOR,
+    /// while its `TPAUSE` does.
+    Tpause(UserWait),
 }
 
 /// How a waiter parks, which sets the park's wake latency.
@@ -80,7 +89,9 @@ impl LoadBand {
 pub struct MonitorFacts {
     /// The family, with the hint whose measured wake was lower.
     pub family: MonitorFamily,
-    /// Wake latency of a waiter monitor-waiting with that hint.
+    /// Wake latency of a waiter monitor-waiting with that hint. For
+    /// [`MonitorFamily::Tpause`], the shortest pause: the latency its
+    /// phase starts at.
     pub wake: u64,
     /// The longest an arm took, in calibration, to return with the line
     /// unchanged and nothing ending it early. An arm that returns this
@@ -153,6 +164,7 @@ pub fn fallback(family: Option<MonitorFamily>, budget_cycles: u64, overrides: &O
         MonitorFamily::Mwaitx(_) => MonitorFamily::Mwaitx(MwaitxHint::C1),
         MonitorFamily::Waitpkg(_) => MonitorFamily::Waitpkg(UserWait::C01),
         MonitorFamily::ArmWfe => MonitorFamily::ArmWfe,
+        MonitorFamily::Tpause(_) => MonitorFamily::Tpause(UserWait::C01),
     });
     Plan {
         spin_rounds: overrides.spin_rounds.unwrap_or(FALLBACK_SPIN_ROUNDS),
@@ -239,6 +251,27 @@ mod tests {
         assert_eq!(monitor.units_per_cycle, 2.0);
     }
 
+    /// Where only `TPAUSE` holds, the spin runs to the shortest pause less
+    /// the spin wake, and the pauses run from there to B.
+    #[test]
+    fn a_host_pausing_in_slices_spins_to_its_shortest_pause_then_pauses_to_b() {
+        let facts = Facts {
+            monitor: Some(MonitorFacts {
+                family: MonitorFamily::Tpause(UserWait::C01),
+                wake: 600,
+                floor_cycles: 650,
+                units_per_cycle: 1.0,
+            }),
+            ..measured()
+        };
+        let plan = derive(&facts, &Overrides::default());
+        // S0 = 600 - 260 = 340 cycles, 6 pauses of 60 rounded up.
+        assert_eq!(plan.spin_rounds, 6);
+        let phase = plan.monitor.expect("a pausing phase");
+        assert_eq!(phase.family, MonitorFamily::Tpause(UserWait::C01));
+        assert_eq!(phase.budget_cycles, 19_692 - 340);
+    }
+
     #[test]
     fn a_host_without_a_monitor_spins_to_b() {
         let facts = Facts { monitor: None, ..measured() };
@@ -291,6 +324,8 @@ mod tests {
 
         let waitpkg = fallback(Some(MonitorFamily::Waitpkg(UserWait::C02)), 90_000, &none);
         assert_eq!(waitpkg.monitor.expect("a monitor phase").family, MonitorFamily::Waitpkg(UserWait::C01));
+        let tpause = fallback(Some(MonitorFamily::Tpause(UserWait::C02)), 90_000, &none);
+        assert_eq!(tpause.monitor.expect("a monitor phase").family, MonitorFamily::Tpause(UserWait::C01));
 
         assert_eq!(fallback(None, 90_000, &none), Plan { spin_rounds: 32, monitor: None });
         let off = Overrides { no_monitor: true, ..none };

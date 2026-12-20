@@ -1,38 +1,36 @@
 //! The strategy-switching set through the C ABI.
 //!
-//! A set of fixed-size elements backed by either a vector scanned
-//! linearly or a hash map, and movable between them while it holds data.
-//! Nothing here migrates on its own: `subetha_universal_migrate` is
-//! called or it is not, and the operation counts are published so the
+//! A set of fixed-size elements stored in one of two tables at a time,
+//! scanned from the front or probed by hash, and movable between the two
+//! while it holds data. Any number of processes add to it at once and none waits on
+//! another. Nothing here migrates on its own: `subetha_universal_migrate`
+//! is called or it is not, and the operation counts are published so the
 //! caller can decide. A policy that reads those counts belongs above this
 //! layer, where knowledge of the access pattern lives.
 //!
 //! # How a reader knows the ground moved
 //!
-//! One word carries the strategy, a generation and a version, rewritten
-//! as a unit by a migration. A reader that takes the stamp before and
-//! after an operation and sees the same value knows no migration
-//! interleaved. That is what makes a lockless read safe: not that
-//! migrations are prevented, but that they are detectable.
+//! One word carries the strategy, a generation and a version, naming the
+//! live table and the round it serves, and a migration or a clear rewrites
+//! it as a unit. A reader that takes the stamp before and after an
+//! operation and sees the same value knows the set stayed in one round.
 
 use std::ffi::c_char;
 
 use subetha_cxc::raw_universal::{RawUniversal, RawUniversalError};
-use subetha_cxc::shared_hash_map::MapError;
 use subetha_cxc::shared_universal::Strategy;
-use subetha_cxc::shared_vec::VecError;
 
 use crate::error::{
     fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_MAP_FULL, SUBETHA_E_RING_IO,
     SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WOULD_BLOCK, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_UNIVERSAL};
-use crate::ring::{bytes, text};
+use crate::ring::{bytes, finish_unlink, subetha_unlink_report, text};
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
 
-/// Elements in a vector, scanned linearly. Faster for a small set.
+/// Elements in a list, scanned from the front. Faster for a small set.
 pub const SUBETHA_UNIVERSAL_VEC: u32 = 0;
-/// Elements in a hash map. Faster for a large one.
+/// Elements in a map, probed by hash. Faster for a large one.
 pub const SUBETHA_UNIVERSAL_MAP: u32 = 1;
 
 pub(crate) struct UniversalObject {
@@ -54,12 +52,13 @@ pub struct subetha_universal_stats {
     pub mode: u32,
     /// One of `SUBETHA_UNIVERSAL_VEC`, `SUBETHA_UNIVERSAL_MAP`.
     pub strategy: u32,
-    /// Migrations since creation, rolling into `generation` at overflow.
+    /// Moves since creation, a migration or a clear each, rolling into
+    /// `generation` at overflow.
     pub version: u32,
     /// Carries the version's overflow, so the pair is unique.
     pub generation: u32,
     /// The word a reader compares across an operation. Equal before and
-    /// after means no migration interleaved.
+    /// after means the set stayed in one round.
     pub stamp: u64,
     /// Elements held now.
     pub len: u64,
@@ -95,33 +94,19 @@ fn code_for(e: RawUniversalError) -> i32 {
         RawUniversalError::ZeroElement => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "an element of zero bytes carries nothing")
         }
-        RawUniversalError::Full => fail(SUBETHA_E_MAP_FULL, "the set is full"),
+        RawUniversalError::Full => fail(SUBETHA_E_MAP_FULL, "the set holds its capacity"),
         RawUniversalError::VersionExhausted => fail(
             SUBETHA_E_MAP_FULL,
-            "every migration stamp has been used; no further migration can be told apart",
+            "every table stamp has been used; no further move can be told apart",
         ),
-        RawUniversalError::StateMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the set's state file was built for another capacity or element size",
-        ),
+        e @ (RawUniversalError::StateMismatch(_) | RawUniversalError::InvalidStrategy) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
+        }
         RawUniversalError::MigrationRaced { published } => fail(
             SUBETHA_E_WOULD_BLOCK,
             format!("another process migrated the set under this call; the word that stands is {published:#x}"),
         ),
-        RawUniversalError::Vec(VecError::LayoutMismatch)
-        | RawUniversalError::Map(MapError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the set on disk was built with a different element size",
-        ),
-        RawUniversalError::Vec(other) => {
-            fail(SUBETHA_E_RING_IO, format!("the set's vector backing refused: {other:?}"))
-        }
-        RawUniversalError::Map(other) => {
-            fail(SUBETHA_E_RING_IO, format!("the set's map backing refused: {other:?}"))
-        }
-        RawUniversalError::Io(k) => {
-            fail(SUBETHA_E_RING_IO, format!("the set could not be reached: {k:?}"))
-        }
+        RawUniversalError::Io(e) => fail(SUBETHA_E_RING_IO, format!("the set could not be reached: {e}")),
     }
 }
 
@@ -152,12 +137,9 @@ unsafe fn read_arguments(
 }
 
 /// Obtain the set under `base_path` holding up to `capacity` elements of
-/// `element_size` bytes: a new one starts on `strategy`, and one that
-/// already exists keeps the strategy in force, which lives in a state
-/// file beside the two backings and is what every handle reads.
-///
-/// Both backings are created up front, so a later migration creates no
-/// file while callers are attached.
+/// `element_size` bytes: a new one starts on `strategy` with no tables but
+/// its own, and one that already exists keeps the strategy in force, which
+/// lives in a state file beside its tables and is what every handle reads.
 ///
 /// # Safety
 /// `base_path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -202,8 +184,8 @@ pub unsafe extern "C" fn subetha_universal_open(
     out: *mut subetha_handle,
 ) -> i32 {
     entry(|| {
-        // The vector strategy stands in for the argument the open does
-        // not take; the state file decides.
+        // The list strategy stands in for the argument the open does not
+        // take; the state file decides.
         let (path, element_size, _, mode) =
             match unsafe { read_arguments(base_path, element_size, SUBETHA_UNIVERSAL_VEC, mode, out) } {
                 Ok(a) => a,
@@ -221,7 +203,9 @@ pub unsafe extern "C" fn subetha_universal_open(
 /// Add `value` if it is not already present.
 ///
 /// `added` is set to true when it was added and false when the set
-/// already held it. It may be null when the caller does not care.
+/// already held it; of several handles adding one value at once, in any
+/// processes, exactly one is told it was added. It may be null when the
+/// caller does not care.
 ///
 /// # Safety
 /// `value` points to at least `value_len` bytes; `added` is null or valid.
@@ -282,11 +266,15 @@ pub unsafe extern "C" fn subetha_universal_contains(
 
 /// Move the set to `strategy`, carrying every element across.
 ///
-/// Elements reach the target backing before the stamp changes, so a
-/// reader whose stamp is unchanged was reading a complete backing
-/// throughout. A failure part-way leaves the stamp untouched and the set
-/// on its old backing. Migrating to the strategy already in force changes
-/// nothing and does not advance the stamp.
+/// The live round is sealed first; another handle adding meanwhile runs
+/// the move to its end and adds to the round after, and the stamp moves
+/// only once every element published before the seal is copied into the
+/// next round of the other table, so a reader whose stamp is unchanged
+/// read one round throughout. Migrating to the strategy already in force
+/// changes nothing and does not advance the stamp.
+/// `SUBETHA_E_WOULD_BLOCK` when another process's move sealed the set
+/// first; that move is run to its end before this returns, and the set is
+/// on the table it chose.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_universal_migrate(handle: subetha_handle, strategy: u32) -> i32 {
     with_set(handle, |u| {
@@ -301,7 +289,9 @@ pub extern "C" fn subetha_universal_migrate(handle: subetha_handle, strategy: u3
     })
 }
 
-/// Empty the live backing.
+/// Empty the set: it moves to the next round of its own table, which
+/// starts empty, so the stamp moves as for a migration. An element added
+/// while the clear runs is kept or dropped as a whole.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_universal_clear(handle: subetha_handle) -> i32 {
     with_set(handle, |u| match u.set.clear() {
@@ -345,11 +335,34 @@ pub unsafe extern "C" fn subetha_universal_read_stats(
     })
 }
 
-/// Push both backings to disk and wait for them.
+/// Push the live table and the state file to disk and wait for them.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_universal_flush(handle: subetha_handle) -> i32 {
     with_set(handle, |u| match u.set.flush() {
         Ok(()) => SUBETHA_OK,
         Err(e) => code_for(e),
+    })
+}
+
+/// Remove every file of the set under `base_path`: its state file and each
+/// table. The contract is `subetha_ring_unlink`'s.
+///
+/// # Safety
+/// `base_path` is a NUL-terminated UTF-8 string; `report` is null or a
+/// valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn subetha_universal_unlink(
+    base_path: *const c_char,
+    report: *mut subetha_unlink_report,
+) -> i32 {
+    entry(|| {
+        if let Err(code) = require_initialized() {
+            return code;
+        }
+        let path = match unsafe { text(base_path, "base_path") } {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        unsafe { finish_unlink(RawUniversal::unlink(path), report) }
     })
 }

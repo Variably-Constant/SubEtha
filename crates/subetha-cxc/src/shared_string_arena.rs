@@ -145,19 +145,55 @@ pub const fn arena_file_size(capacity_bytes: usize) -> usize {
     size_of::<ArenaHeader>() + capacity_bytes
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ArenaError {
     Full,
     InvalidRef,
     InvalidUtf8,
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The call passed what the arena cannot take; the text says which
+    /// argument and what it must be.
+    InvalidArgument(&'static str),
     /// The arena was opened read-only and something tried to write it.
     ReadOnly,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for ArenaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(
+                f,
+                "the string does not fit in the arena, or is longer than a reference carries"
+            ),
+            Self::InvalidRef => write!(f, "the reference points past the arena's written bytes"),
+            Self::InvalidUtf8 => write!(f, "the referenced bytes are not UTF-8"),
+            Self::LayoutMismatch(m) => write!(f, "an arena of another shape: {m}"),
+            Self::InvalidArgument(what) => write!(f, "{what}"),
+            Self::ReadOnly => write!(f, "the arena was opened read-only"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArenaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full
+            | Self::InvalidRef
+            | Self::InvalidUtf8
+            | Self::LayoutMismatch(_)
+            | Self::InvalidArgument(_)
+            | Self::ReadOnly => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for ArenaError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 /// Position-independent reference to a string in a SharedStringArena.
@@ -190,7 +226,7 @@ impl StringRef {
 }
 
 pub struct SharedStringArena {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: Mapping,
     capacity_bytes: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -224,17 +260,22 @@ impl SharedStringArena {
         // report that the creator never finished - which is not what
         // happened. Name the layout instead, before any of that.
         if Self::region_format_tag(path.as_ref()) == Some(ARENA_MAGIC_V1) {
-            return Err(ArenaError::LayoutMismatch);
+            return Err(ArenaError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                ARENA_MAGIC_V1,
+                ARENA_MAGIC,
+            )));
         }
         let (file, mmap) = crate::mmf_attach::create_or_attach(
             path.as_ref(),
             arena_file_size(capacity_bytes),
             |ptr| unsafe { Self::init_region(ptr, capacity_bytes) },
-            |ptr| unsafe { (*(ptr as *const ArenaHeader)).magic == ARENA_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ArenaHeader)).magic },
+            ARENA_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ArenaError::LayoutMismatch))?;
         let this = Self {
-            _file: file, mmap: Mapping::Writable(mmap), capacity_bytes,
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap), capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         };
@@ -255,7 +296,7 @@ impl SharedStringArena {
             |ptr| unsafe { Self::init_region(ptr, capacity_bytes) },
         )?;
         Ok(Self {
-            _file: file, mmap: Mapping::Writable(mmap), capacity_bytes,
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap), capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -279,7 +320,9 @@ impl SharedStringArena {
     /// arena dies with it.
     fn check_capacity(capacity_bytes: usize) -> Result<(), ArenaError> {
         if capacity_bytes < 1 || capacity_bytes as u64 > MAX_OFFSET {
-            return Err(ArenaError::LayoutMismatch);
+            return Err(ArenaError::InvalidArgument(
+                "the capacity must be at least 1 byte and no more than a reference can address",
+            ));
         }
         Ok(())
     }
@@ -305,16 +348,23 @@ impl SharedStringArena {
         // A capacity a StringRef offset cannot address is not a layout
         // this crate ever creates, and interning into it would truncate.
         if expected_capacity_bytes as u64 > MAX_OFFSET {
-            return Err(ArenaError::LayoutMismatch);
+            return Err(ArenaError::InvalidArgument(
+                "the capacity must be at least 1 byte and no more than a reference can address",
+            ));
         }
         let total = arena_file_size(expected_capacity_bytes);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(ArenaError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(ArenaError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         let this = Self {
-            _file: file, mmap: Mapping::Writable(mmap),
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::Writable(mmap),
             capacity_bytes: expected_capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -334,12 +384,17 @@ impl SharedStringArena {
     ) -> Result<Self, ArenaError> {
         let total = arena_file_size(expected_capacity_bytes);
         let file = crate::region_file::open_read_only(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(ArenaError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(ArenaError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map(&file)? };
         let this = Self {
-            _file: file, mmap: Mapping::ReadOnly(mmap),
+            _file: crate::region_file::MappedFile::kept(file), mmap: Mapping::ReadOnly(mmap),
             capacity_bytes: expected_capacity_bytes,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -351,9 +406,11 @@ impl SharedStringArena {
     /// Whether the header on disk is the one this mapping expects.
     fn validate(&self, expected_capacity_bytes: usize) -> Result<(), ArenaError> {
         let hdr = self.header();
-        if hdr.magic != ARENA_MAGIC || hdr.capacity_bytes != expected_capacity_bytes as u64 {
-            return Err(ArenaError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, ARENA_MAGIC),
+            ("capacity", hdr.capacity_bytes, expected_capacity_bytes as u64),
+        ])
+        .map_err(ArenaError::LayoutMismatch)?;
         Ok(())
     }
 
@@ -530,7 +587,7 @@ mod tests {
         assert_eq!(a2.get(r).unwrap(), "held", "attach lost an interned string");
         assert!(matches!(
             SharedStringArena::create(&p, 2048),
-            Err(ArenaError::LayoutMismatch),
+            Err(ArenaError::LayoutMismatch(_)),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -553,11 +610,11 @@ mod tests {
         };
         let ro = SharedStringArena::open_read_only(&p, 4096).unwrap();
         assert!(!ro.is_writable());
-        assert_eq!(ro.get(r), Ok("notepad.exe"));
-        assert_eq!(ro.get_bytes(r), Ok(&b"notepad.exe"[..]));
+        assert_eq!(ro.get(r).unwrap(), "notepad.exe");
+        assert_eq!(ro.get_bytes(r).unwrap(), &b"notepad.exe"[..]);
         assert_eq!(ro.used_bytes(), 11);
-        assert_eq!(ro.intern("more"), Err(ArenaError::ReadOnly));
-        assert_eq!(ro.intern_bytes(b"more"), Err(ArenaError::ReadOnly));
+        assert!(matches!(ro.intern("more"), Err(ArenaError::ReadOnly)));
+        assert!(matches!(ro.intern_bytes(b"more"), Err(ArenaError::ReadOnly)));
         ro.clear();
         assert_eq!(ro.used_bytes(), 11, "clear on a read-only arena is inert");
         ro.flush().unwrap();
@@ -571,10 +628,10 @@ mod tests {
             w.intern("x").unwrap();
             w.flush().unwrap();
         }
-        assert_eq!(
+        assert!(matches!(
             SharedStringArena::open_read_only(&p, 2048).err(),
-            Some(ArenaError::LayoutMismatch)
-        );
+            Some(ArenaError::LayoutMismatch(_))
+        ));
     }
 
     #[test]
@@ -613,7 +670,7 @@ mod tests {
         let a = SharedStringArena::create(&p, 10).unwrap();
         a.intern("hello").unwrap();
         a.intern("world").unwrap();
-        assert_eq!(a.intern("more").err(), Some(ArenaError::Full));
+        assert!(matches!(a.intern("more").err(), Some(ArenaError::Full)));
         // Used bytes rolled back, not 14.
         assert_eq!(a.used_bytes(), 10);
     }
@@ -623,7 +680,7 @@ mod tests {
         let p = tmp("too-large");
         let a = SharedStringArena::create(&p, 8).unwrap();
         let big = "x".repeat(100);
-        assert_eq!(a.intern(&big).err(), Some(ArenaError::Full));
+        assert!(matches!(a.intern(&big).err(), Some(ArenaError::Full)));
         assert_eq!(a.used_bytes(), 0);
     }
 
@@ -650,7 +707,7 @@ mod tests {
         let a = SharedStringArena::create(&p, 1024).unwrap();
         a.intern("hi").unwrap();  // used = 2
         let bad = StringRef { offset: 100, len: 5 };
-        assert_eq!(a.get(bad).err(), Some(ArenaError::InvalidRef));
+        assert!(matches!(a.get(bad).err(), Some(ArenaError::InvalidRef)));
     }
 
     #[test]
@@ -712,7 +769,7 @@ mod tests {
         // non-UTF-8 with InvalidUtf8 while get_bytes returns the raw
         // bytes without validation.
         let r2 = a.intern_bytes(&[0xFF, 0xFE, 0xFD]).unwrap();
-        assert_eq!(a.get(r2).err(), Some(ArenaError::InvalidUtf8));
+        assert!(matches!(a.get(r2).err(), Some(ArenaError::InvalidUtf8)));
         assert_eq!(a.get_bytes(r2).unwrap(), &[0xFF, 0xFE, 0xFD]);
     }
 
@@ -756,15 +813,15 @@ mod tests {
         let past = MAX_OFFSET as usize + 1;
         assert!(matches!(
             SharedStringArena::create(tmp("too-big"), past),
-            Err(ArenaError::LayoutMismatch),
+            Err(ArenaError::InvalidArgument(_)),
         ));
         assert!(matches!(
             SharedStringArena::reset(tmp("too-big-reset"), past),
-            Err(ArenaError::LayoutMismatch),
+            Err(ArenaError::InvalidArgument(_)),
         ));
         assert!(matches!(
             SharedStringArena::create(tmp("zero-cap"), 0),
-            Err(ArenaError::LayoutMismatch),
+            Err(ArenaError::InvalidArgument(_)),
         ));
     }
 
@@ -774,7 +831,7 @@ mod tests {
     fn open_refuses_a_capacity_a_ref_cannot_address() {
         assert!(matches!(
             SharedStringArena::open(tmp("open-too-big"), MAX_OFFSET as usize + 1),
-            Err(ArenaError::LayoutMismatch),
+            Err(ArenaError::InvalidArgument(_)),
         ));
     }
 
@@ -828,7 +885,7 @@ mod tests {
         assert!(
             matches!(
                 SharedStringArena::open(&p, 1024),
-                Err(ArenaError::LayoutMismatch)
+                Err(ArenaError::LayoutMismatch(_))
             ),
             "an arena tagged with the previous layout must be refused"
         );
@@ -838,7 +895,7 @@ mod tests {
         assert!(
             matches!(
                 SharedStringArena::create(&p, 1024),
-                Err(ArenaError::LayoutMismatch)
+                Err(ArenaError::LayoutMismatch(_))
             ),
             "create must refuse the previous layout, not attach to it"
         );

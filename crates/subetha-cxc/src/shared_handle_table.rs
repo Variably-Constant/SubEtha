@@ -1,11 +1,9 @@
 //! `SharedHandleTable<T>` - cross-process ECS-style slotmap.
 //!
-//! Same architectural shape as the in-process `AdaptiveHandle` /
-//! `Slotmap`, but the slot table lives in a memory-mapped file so
-//! handles are valid across processes. Handle = `(generation: u32,
-//! slot: u32)` packed into a `u64`; generation bumps on every
-//! insert and every remove so stale handles fail visibility check
-//! across the process boundary.
+//! The slot table lives in a memory-mapped file so handles are valid
+//! across processes. Handle = `(generation: u32, slot: u32)` packed
+//! into a `u64`; generation bumps on every insert and every remove so
+//! stale handles fail visibility check across the process boundary.
 //!
 //! # Layout
 //!
@@ -109,20 +107,44 @@ pub const fn handle_table_file_size(capacity: usize) -> usize {
     slot_offset() + capacity * size_of::<SharedSlot>()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum HandleTableError {
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     PayloadTooLarge,
     Full,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for HandleTableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LayoutMismatch(m) => write!(f, "a table of another shape: {m}"),
+            Self::PayloadTooLarge => {
+                write!(f, "the value type is larger than a slot or aligned past 8")
+            }
+            Self::Full => write!(f, "every handle slot is taken"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for HandleTableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::LayoutMismatch(_) | Self::PayloadTooLarge | Self::Full => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for HandleTableError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub struct SharedHandleTable<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -165,7 +187,8 @@ impl<T: Copy + 'static> SharedHandleTable<T> {
             path.as_ref(),
             total,
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const HandleHeader)).magic == HANDLE_TABLE_MAGIC },
+            |ptr| unsafe { (*(ptr as *const HandleHeader)).magic },
+            HANDLE_TABLE_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, HandleTableError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -220,14 +243,14 @@ impl<T: Copy + 'static> SharedHandleTable<T> {
         capacity: usize,
     ) -> Result<Self, HandleTableError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const HandleHeader) };
-        if hdr.magic != HANDLE_TABLE_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size as usize != size_of::<T>()
-        {
-            return Err(HandleTableError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, HANDLE_TABLE_MAGIC),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("value size", u64::from(hdr.slot_size), size_of::<T>() as u64),
+        ])
+        .map_err(HandleTableError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -237,8 +260,13 @@ impl<T: Copy + 'static> SharedHandleTable<T> {
         Self::check_layout()?;
         let file = crate::region_file::open_existing(path.as_ref())?;
         let total = handle_table_file_size(expected_capacity);
-        if file.metadata()?.len() < total as u64 {
-            return Err(HandleTableError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(HandleTableError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -466,7 +494,7 @@ mod tests {
         assert_eq!(t2.get(h), Some(777), "attach lost a live handle");
         assert!(matches!(
             SharedHandleTable::<u64>::create(&p, 8),
-            Err(HandleTableError::LayoutMismatch),
+            Err(HandleTableError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 16, wanted: 8 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -514,7 +542,7 @@ mod tests {
         let t: SharedHandleTable<u64> = SharedHandleTable::create(&p, 2).unwrap();
         let _val = t.insert(1).unwrap();
         let _val = t.insert(2).unwrap();
-        assert_eq!(t.insert(3), Err(HandleTableError::Full));
+        assert!(matches!(t.insert(3), Err(HandleTableError::Full)));
     }
 
     #[test]

@@ -31,9 +31,11 @@ Repository = "https://github.com/Variably-Constant/SubEtha"
 manifest-path = "Cargo.toml"
 features = ["extension-module"]
 # The stable ABI rides the crate's own default feature, so one wheel
-# serves every interpreter from 3.11 upward. A free-threaded
-# interpreter has no stable ABI to target until 3.15 and takes a wheel
-# of its own, built by passing --no-default-features; the wheels
-# workflow does both.
+# serves every interpreter with the lock from 3.11 upward. Passing
+# --no-default-features --features abi3t builds one wheel for every
+# interpreter from 3.15 upward, free-threaded or not. A free-threaded
+# interpreter before 3.15 has no stable ABI and takes a wheel of its
+# own, built by passing --no-default-features alone; the wheels
+# workflow builds all three.
 python-source = "python"
 module-name = "subetha._subetha"

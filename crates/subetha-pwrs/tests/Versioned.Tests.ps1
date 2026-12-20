@@ -218,6 +218,124 @@ Describe 'SubEtha.LanedMap' {
     }
 }
 
+Describe 'SubEtha.VersionedIndex' {
+    It 'keeps every version a pin can still see' {
+        $index = New-SubEthaVersionedIndex -Path (Join-Path $script:dir 'vindex') -EpochsPath (Join-Path $script:dir 'vindex-epochs') -ChunkBits 6
+        $index.GetType().FullName | Should -Be 'SubEtha.VersionedIndex'
+        $pin = $index.Pin()
+        $pin.GetType().FullName | Should -Be 'SubEtha.IndexPin'
+        $ticket = $index.Begin()
+        $ticket.GetType().FullName | Should -Be 'SubEtha.IndexTicket'
+        foreach ($k in 0..9) { $index.Write([uint64] $k, [uint64] (10 * $k), $ticket, $pin) }
+        $ticket.Publish(); $pin.Release()
+        $before = $index.Pin()
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $index.Write(1, 11, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        $index.GetAt(1, $before, $null) | Should -Be 10
+        $before.Release()
+        $after = $index.Pin()
+        $index.GetAt(1, $after, $null) | Should -Be 11
+        $null -eq $index.GetAt(99, $after, $null) | Should -BeTrue
+        $after.Held() | Should -BeTrue
+        $after.Release()
+        $after.Held() | Should -BeFalse
+        { New-SubEthaVersionedIndex -Path (Join-Path $script:dir 'vindex-bad') -EpochsPath (Join-Path $script:dir 'vindex-bad-epochs') -ChunkBits 3 -ErrorAction Stop } |
+            Should -Throw
+        $index.Dispose()
+    }
+
+    It 'refuses a write a later version beat, naming its epoch, and takes back what the statement wrote' {
+        $index = New-SubEthaVersionedIndex -Path (Join-Path $script:dir 'vindex-c') -EpochsPath (Join-Path $script:dir 'vindex-c-epochs') -ChunkBits 6
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $index.Write(1, 10, $ticket, $pin)
+        $index.Write(2, 20, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        $stale = $index.Pin()
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $won = $ticket.Epoch()
+        $index.Write(1, 11, $ticket, $pin)
+        $ticket.Publish(); $pin.Release()
+        $late = $index.Begin()
+        { $index.Write(1, 12, $late, $stale) } | Should -Throw -ExpectedMessage "*epoch $won, after the pin*"
+        $index.Write(2, 22, $late, $stale)
+        $index.GetAt(2, $stale, $late) | Should -Be 22
+        $index.GetAt(2, $stale, $null) | Should -Be 20
+        $index.Void(2, $late.Epoch()) | Should -BeTrue
+        $index.Void(2, $late.Epoch()) | Should -BeFalse
+        $index.Write(3, 30, $late, $stale)
+        $index.Delete(2, $late, $stale)
+        $null -eq $index.GetAt(2, $stale, $late) | Should -BeTrue
+        $index.VoidEpoch($late.Epoch()) | Should -Be 2
+        $late.Publish(); $stale.Release()
+        $late.Held() | Should -BeFalse
+        { $late.Epoch() } | Should -Throw
+        $now = $index.Pin()
+        $index.GetAt(1, $now, $null) | Should -Be 11
+        $index.GetAt(2, $now, $null) | Should -Be 20
+        $null -eq $index.GetAt(3, $now, $null) | Should -BeTrue
+        $now.Release()
+        $index.Dispose()
+    }
+
+    It 'walks a range a page at a time and reports what changed since an epoch' {
+        $index = New-SubEthaVersionedIndex -Path (Join-Path $script:dir 'vindex-r') -EpochsPath (Join-Path $script:dir 'vindex-r-epochs') -ChunkBits 6
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        foreach ($k in 0..9) { $index.Write([uint64] $k, [uint64] (100 + $k), $ticket, $pin) }
+        $ticket.Held() | Should -BeTrue
+        $ticket.Publish(); $pin.Release()
+        $pin = $index.Pin()
+        $keys = @(); $low = $null; $pages = 0
+        do {
+            $page = $index.RangeAt($pin, $low, $null, 3, $null)
+            $page.GetType().FullName | Should -Be 'SubEtha.Scan'
+            $keys += @($page.Entries | ForEach-Object { $_.Key })
+            $pages++
+            if ($null -ne $page.ResumeFrom) { $low = [uint64] ($page.ResumeFrom + 1) }
+        } while ($null -ne $page.ResumeFrom -and $pages -lt 16)
+        $keys | Should -Be (0..9)
+        $pages | Should -Be 4
+        $index.RangeAt($pin, 2, 4, $null, $null).Entries.Count | Should -Be 3
+        $index.RangeAt($pin, 7, 3, $null, $null).Entries.Count | Should -Be 0
+        $pin.Release()
+        $since = $index.Now()
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        $mid = $index.Now()
+        $index.Write(7, 70, $ticket, $pin)
+        $index.ChangedSince($pin, $mid, 7, 7, $ticket) | Should -BeFalse
+        $ticket.Publish(); $pin.Release()
+        $pin = $index.Pin()
+        $index.ChangedSince($pin, $since, 0, 9, $null) | Should -BeTrue
+        $index.ChangedSince($pin, $since, 8, 9, $null) | Should -BeFalse
+        $pin.Release()
+        $index.VersionCount() | Should -Be 11
+        $index.Sweep() | Should -Be 1
+        $index.VersionCount() | Should -Be 10
+        $index.LiveCount() | Should -Be 10
+        $index.Dispose()
+    }
+
+    It 'removes its files and leaves the epochs' {
+        $p = Join-Path $script:dir 'vindex-remove'
+        $e = Join-Path $script:dir 'vindex-remove-epochs'
+        $index = New-SubEthaVersionedIndex -Path $p -EpochsPath $e -ChunkBits 6
+        $pin = $index.Pin(); $ticket = $index.Begin()
+        foreach ($k in 0..99) { $index.Write([uint64] $k, [uint64] ($k * 10), $ticket, $pin) }
+        $ticket.Publish(); $pin.Release()
+        $index.Dispose()
+        $named = @(Get-ChildItem -LiteralPath $script:dir | Where-Object { $_.Name -eq 'vindex-remove' -or $_.Name.StartsWith('vindex-remove.') })
+        $named.Count | Should -BeGreaterOrEqual 2 -Because 'an index is its main file and the chunk files beside it'
+        Remove-SubEthaVersionedIndex -Path $p -WhatIf | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $p | Should -BeTrue -Because '-WhatIf removes nothing'
+        $report = Remove-SubEthaVersionedIndex -Path $p
+        $report.Removed | Should -Be $named.Count
+        $report.Missing | Should -Be 0
+        @(Get-ChildItem -LiteralPath $script:dir | Where-Object { $_.Name -eq 'vindex-remove' -or $_.Name.StartsWith('vindex-remove.') }).Count | Should -Be 0
+        Test-Path -LiteralPath $e | Should -BeTrue -Because 'the epochs file stays for whoever else stamps through it'
+        (Remove-SubEthaVersionedIndex -Path $p).Missing | Should -Be 1
+    }
+}
+
 Describe 'SubEtha.TopologyMap' {
     It 'reads the shape off the traffic' {
         $t = New-SubEthaTopologyMap -Path (Join-Path $script:dir 'topology') -Participants 4
@@ -272,24 +390,49 @@ Describe 'SubEtha.Universal' {
     It 'stores itself as a list and moves to a map' {
         $u = New-SubEthaUniversal -Path (Join-Path $script:dir 'universal') -Capacity 64
         $u.Strategy() | Should -Be ([SubEtha.SetStrategy]::List)
-        $u.Insert(1)
+        $u.Insert(1) | Should -BeTrue
+        $u.Insert(1) | Should -BeFalse -Because 'a set holds a value once'
         $u.InsertMany(@([uint64] 2, [uint64] 3)) | Should -Be 2
         $u.Contains(2) | Should -BeTrue
         $u.ContainsMany(@([uint64] 3, [uint64] 9)) | Should -Be @($true, $false)
         $u.Count() | Should -Be 3
         ($u.Snapshot() | Sort-Object) | Should -Be @(1, 2, 3)
-        $m = $u.Migrations()
+        $v = $u.Version()
         $u.MigrateTo([SubEtha.SetStrategy]::Map)
         $u.Strategy() | Should -Be ([SubEtha.SetStrategy]::Map)
-        $u.Migrations() | Should -BeGreaterThan $m
+        $u.Version() | Should -BeGreaterThan $v
         $u.Contains(1) | Should -BeTrue
+        $u.Insert(1) | Should -BeFalse -Because 'a value carried across is not new on the map'
         $counts = $u.OpCounts()
         $counts.GetType().FullName | Should -Be 'SubEtha.OpCounts'
         $counts.Inserts | Should -BeGreaterOrEqual 3
         $u.Generation() | Should -BeGreaterOrEqual 0
+        $v = $u.Version()
         $u.Clear()
         $u.Count() | Should -Be 0
+        $u.Version() | Should -BeGreaterThan $v -Because 'a clear steps the version as a migration does'
+        $u.Strategy() | Should -Be ([SubEtha.SetStrategy]::Map)
+        $u.Insert(1) | Should -BeTrue -Because 'a value cleared away is new again'
         $u.Dispose()
+    }
+
+    It 'counts only the values that were new, and removes its files' {
+        $p = Join-Path $script:dir 'universal-remove'
+        $u = New-SubEthaUniversal -Path $p -Capacity 64
+        $u.InsertMany(@([uint64] 1, [uint64] 2)) | Should -Be 2
+        $u.InsertMany(@([uint64] 2, [uint64] 3, [uint64] 3)) | Should -Be 1
+        $u.MigrateTo([SubEtha.SetStrategy]::Map)
+        $u.Dispose()
+        Remove-SubEthaUniversal -Path $p -WhatIf | Should -BeNullOrEmpty
+        Test-Path -LiteralPath "$p.state.bin" | Should -BeTrue -Because '-WhatIf removes nothing'
+        $report = Remove-SubEthaUniversal -Path $p
+        $report.GetType().FullName | Should -Be 'SubEtha.UnlinkReport'
+        $report.Removed | Should -Be 3 -Because 'a set is its state file and one table for each way of storing it'
+        $report.Missing | Should -Be 0
+        Test-Path -LiteralPath "$p.state.bin" | Should -BeFalse
+        $again = Remove-SubEthaUniversal -Path $p
+        $again.Removed | Should -Be 0
+        $again.Missing | Should -Be 1
     }
 }
 
@@ -313,5 +456,27 @@ Describe 'SubEtha.Tower' {
         { $t.Get($wrong) } | Should -Throw
         $t.Flush()
         $t.Dispose()
+    }
+}
+
+Describe 'Argument checks' {
+    It 'refuses an argument out of range while binding, before any file is made' {
+        $p = Join-Path $script:dir 'refused'
+        $e = Join-Path $script:dir 'refused-epochs'
+        $id = 'ParameterArgumentValidationError*'
+        { New-SubEthaReservoir -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaHandleTable -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaVersionChain -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaVersionedSlab -Path $p -Capacity 8 -EpochsPath $e -MaxPins 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaVersionedMap -Path $p -Capacity 0 -EpochsPath $e -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaLanedMap -Directory $p -Lanes 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaLanedMap -Directory $p -NodesPerLane 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaLanedMap -Directory $p -MaxPins 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaVersionedIndex -Path $p -EpochsPath $e -MaxPins 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaTopologyMap -Path $p -Participants 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaGraph -Path $p -MaxNodes 0 -MaxEdges 8 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { Open-SubEthaGraph -Path $p -MaxNodes 8 -MaxEdges 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        { New-SubEthaUniversal -Path $p -Capacity 0 -ErrorAction Stop } | Should -Throw -ErrorId $id
+        Get-ChildItem $script:dir -Filter 'refused*' | Should -BeNullOrEmpty
     }
 }

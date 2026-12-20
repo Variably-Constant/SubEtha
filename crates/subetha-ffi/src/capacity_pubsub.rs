@@ -16,7 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::UnlinkReport;
 use subetha_cxc::capacity_pubsub_ring::{CapacityPubSubRing, CapacityPubSubSubscriber};
 use subetha_cxc::cross_process_waker::CrossProcessWaker;
@@ -65,7 +65,7 @@ pub(crate) struct CapacityPubSubObject {
 }
 
 pub(crate) struct CapacitySubscriberObject {
-    subscriber: Mutex<CapacityPubSubSubscriber>,
+    subscriber: Claim<CapacityPubSubSubscriber>,
     waker: Arc<CrossProcessWaker>,
     mode: u32,
     waiting: Waiting,
@@ -129,7 +129,7 @@ impl CapacitySubscriberObject {
     }
 
     fn try_next(&self, out: &mut [u8]) -> Result<(), i32> {
-        match self.subscriber.lock().try_next(out) {
+        match self.subscriber.claim().try_next(out) {
             Ok(()) => Ok(()),
             Err(PubSubReadError::Pending) => Err(SUBETHA_E_PUBSUB_PENDING),
             Err(PubSubReadError::Lost) => Err(fail(SUBETHA_E_PUBSUB_LOST, "the position was overwritten before it was read")),
@@ -341,7 +341,7 @@ fn issue_subscriber(p: &CapacityPubSubObject, subscriber: CapacityPubSubSubscrib
         return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
     }
     let object = CapacitySubscriberObject {
-        subscriber: Mutex::new(subscriber),
+        subscriber: Claim::new(subscriber),
         waker: Arc::clone(&p.waker),
         mode,
         waiting: Waiting::new(),
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn subetha_capacity_subscriber_next_wait(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn subetha_capacity_subscriber_position(handle: subetha_handle, out_backing: *mut u64, out_position: *mut u64) -> i32 {
     with_subscriber(handle, |s| {
-        let subscriber = s.subscriber.lock();
+        let subscriber = s.subscriber.claim();
         if !out_backing.is_null() {
             // SAFETY: checked non-null; the caller guarantees it is writable.
             unsafe { *out_backing = subscriber.backing_idx() };
@@ -587,7 +587,7 @@ mod tests {
         let ring = CapacityPubSubRing::create_anon(4).unwrap();
         let object = CapacityPubSubObject::build(ring, &Locale::Anon, &options, SUBETHA_MODE_STRICT).unwrap();
         let subscriber = CapacitySubscriberObject {
-            subscriber: Mutex::new(object.ring.subscribe_from_now()),
+            subscriber: Claim::new(object.ring.subscribe_from_now()),
             waker: Arc::clone(&object.waker),
             mode: SUBETHA_MODE_STRICT,
             waiting: Waiting::new(),
@@ -607,7 +607,7 @@ mod tests {
         }
         assert_eq!(subscriber.try_next(&mut out).unwrap_err(), SUBETHA_E_PUBSUB_PENDING);
         let (backing, position) = {
-            let s = subscriber.subscriber.lock();
+            let s = subscriber.subscriber.claim();
             (s.backing_idx(), s.position())
         };
         assert_eq!((backing, position), (1, 3));

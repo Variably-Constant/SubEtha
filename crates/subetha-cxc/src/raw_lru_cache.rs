@@ -1,33 +1,26 @@
-//! `RawLruCache` - the shared LRU cache at key and value sizes chosen at
-//! run time.
+//! `RawLruCache` - the shared cache at key and value sizes chosen at run
+//! time.
 //!
 //! [`SharedLRUCache`](crate::shared_lru_cache::SharedLRUCache) is generic
 //! over its key and value types, which a caller binding through C cannot
-//! name. This holds the same two structures, a map from key to list slot
-//! and a doubly-linked list in recency order, and takes those sizes as
-//! arguments instead.
+//! name. This is the same cache, the CLOCK cache both are faces of, taking
+//! those sizes as arguments instead.
 //!
 //! Keys and values cross as byte slices of exactly the declared size. A
 //! slice of any other length is refused rather than padded or truncated,
 //! because a key silently changed is a key that names a different entry.
+//! Two keys are the same key when their bytes are.
 //!
-//! # What the two structures promise together
-//!
-//! The map and the list are separate shared regions and are written one
-//! after the other. A reader between the two writes can see a key the
-//! map names and the list has already moved. Every read here therefore
-//! checks that the list slot it reached still holds the key it asked
-//! for, and reports a miss rather than another entry's value when it
-//! does not. That check is what makes a torn update read as absent
-//! instead of as wrong.
+//! Any number of processes put, touch, remove and evict at once, and none
+//! waits on another, live or dead. A put and a touch mark an entry
+//! referenced, and eviction's hand passes a referenced entry once, clearing
+//! the mark, so the entry evicted is close to the least recently used one
+//! rather than exactly it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::raw_hash_map::RawHashMap;
-use crate::raw_linked_list::RawLinkedList;
-use crate::raw_treiber_stack::ElementLayout;
-use crate::shared_hash_map::MapError;
-use crate::shared_linked_list::LinkedListError;
+use crate::clock_cache::{CacheCore, CacheError};
+use crate::layout::Mismatch;
 
 /// Why an operation on the cache could not be carried out.
 #[derive(Debug)]
@@ -36,136 +29,95 @@ pub enum RawLruError {
     WrongSize { expected: usize, found: usize },
     /// The capacity asked for cannot hold anything.
     ZeroCapacity,
-    Map(MapError),
-    List(LinkedListError),
+    /// The file holds a cache of another shape.
+    LayoutMismatch(Mismatch),
+    /// The operating system refused to open, size or map the file, or the
+    /// processor has no lock-free 16-byte compare-and-swap
+    /// (`ErrorKind::Unsupported`); the error carries the code and message.
+    IoError(std::io::Error),
+    /// No frame could be freed for a new entry: every frame is being filled
+    /// by a writer still alive.
+    Full,
 }
 
-impl From<MapError> for RawLruError {
-    fn from(e: MapError) -> Self {
-        Self::Map(e)
+impl std::fmt::Display for RawLruError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize { expected, found } => {
+                write!(f, "the slice is {found} bytes where the cache holds {expected}")
+            }
+            Self::ZeroCapacity => write!(f, "a capacity of zero cannot hold anything"),
+            Self::LayoutMismatch(m) => write!(f, "a cache of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+            Self::Full => write!(f, "every frame is being filled by a live writer"),
+        }
     }
 }
-impl From<LinkedListError> for RawLruError {
-    fn from(e: LinkedListError) -> Self {
-        Self::List(e)
+
+impl std::error::Error for RawLruError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::WrongSize { .. } | Self::ZeroCapacity | Self::LayoutMismatch(_) | Self::Full => None,
+        }
     }
 }
 
-/// The list slot index a map value holds. Four bytes, little-endian, so
-/// the same bytes mean the same slot on every host that shares the file.
-const SLOT_BYTES: usize = 4;
-
-fn map_path(base: &Path) -> PathBuf {
-    let mut p = base.as_os_str().to_owned();
-    p.push(".lrumap.bin");
-    PathBuf::from(p)
-}
-
-fn list_path(base: &Path) -> PathBuf {
-    let mut p = base.as_os_str().to_owned();
-    p.push(".lrulist.bin");
-    PathBuf::from(p)
-}
-
-/// The bytes one list node carries: the key followed by the value, so a
-/// node can name its own key when the list is walked without the map.
-fn node_layout(key_size: usize, value_size: usize) -> ElementLayout {
-    ElementLayout {
-        slot_size: key_size + value_size,
-        alignment: 8,
-        tag: 0x4C52_5543_4143_4845,
+impl From<CacheError> for RawLruError {
+    fn from(e: CacheError) -> Self {
+        match e {
+            CacheError::Mismatch(m) => Self::LayoutMismatch(m),
+            CacheError::Io(e) => Self::IoError(e),
+            CacheError::Full => Self::Full,
+        }
     }
 }
 
 pub struct RawLruCache {
-    map: RawHashMap,
-    list: RawLinkedList,
-    capacity: u32,
-    key_size: usize,
-    value_size: usize,
+    core: CacheCore,
 }
 
 impl RawLruCache {
     /// Create the cache under `base_path`, or attach to one already there
     /// with the same shape.
-    ///
-    /// The map is sized well above `capacity` because an open-addressed
-    /// map slows sharply as it fills, and the list holds two slots more
-    /// than the capacity so a promotion can allocate before it frees.
-    pub fn create(
-        base_path: impl AsRef<Path>,
-        capacity: u32,
-        key_size: usize,
-        value_size: usize,
-    ) -> Result<Self, RawLruError> {
-        let base = base_path.as_ref();
+    pub fn create(base_path: impl AsRef<Path>, capacity: u32, key_size: usize, value_size: usize) -> Result<Self, RawLruError> {
         Self::check_shape(capacity, key_size, value_size)?;
-        let map = RawHashMap::create(
-            map_path(base),
-            (capacity as usize * 8).max(32),
-            key_size,
-            SLOT_BYTES,
-        )?;
-        let list = RawLinkedList::create(
-            list_path(base),
-            capacity as usize + 2,
-            node_layout(key_size, value_size),
-        )?;
-        Ok(Self { map, list, capacity, key_size, value_size })
+        let core = CacheCore::create(base_path.as_ref(), capacity as usize, key_size, value_size)?;
+        Ok(Self { core })
     }
 
     /// Attach to a cache another process created under `base_path`.
-    pub fn open(
-        base_path: impl AsRef<Path>,
-        capacity: u32,
-        key_size: usize,
-        value_size: usize,
-    ) -> Result<Self, RawLruError> {
-        let base = base_path.as_ref();
+    pub fn open(base_path: impl AsRef<Path>, capacity: u32, key_size: usize, value_size: usize) -> Result<Self, RawLruError> {
         Self::check_shape(capacity, key_size, value_size)?;
-        let map = RawHashMap::open(
-            map_path(base),
-            (capacity as usize * 8).max(32),
-            key_size,
-            SLOT_BYTES,
-        )?;
-        let list = RawLinkedList::open(
-            list_path(base),
-            capacity as usize + 2,
-            node_layout(key_size, value_size),
-        )?;
-        Ok(Self { map, list, capacity, key_size, value_size })
+        let core = CacheCore::open(base_path.as_ref(), capacity as usize, key_size, value_size)?;
+        Ok(Self { core })
     }
 
     fn check_shape(capacity: u32, key_size: usize, value_size: usize) -> Result<(), RawLruError> {
         if capacity == 0 {
             return Err(RawLruError::ZeroCapacity);
         }
-        if key_size == 0 {
-            return Err(RawLruError::WrongSize { expected: 1, found: 0 });
-        }
-        if value_size == 0 {
+        if key_size == 0 || value_size == 0 {
             return Err(RawLruError::WrongSize { expected: 1, found: 0 });
         }
         Ok(())
     }
 
     pub fn capacity(&self) -> u32 {
-        self.capacity
+        self.core.capacity() as u32
     }
 
     pub fn key_size(&self) -> usize {
-        self.key_size
+        self.core.key_size()
     }
 
     pub fn value_size(&self) -> usize {
-        self.value_size
+        self.core.value_size()
     }
 
-    /// Entries the list holds. The map can name a slot the list has
-    /// already freed, so the list is what is counted.
+    /// Entries the cache holds.
     pub fn len(&self) -> usize {
-        self.list.len()
+        self.core.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -180,186 +132,70 @@ impl RawLruCache {
         }
     }
 
-    /// The slot the map names for `key`, or `None`.
-    fn slot_of(&self, key: &[u8]) -> Result<Option<u32>, RawLruError> {
-        let mut slot = [0u8; SLOT_BYTES];
-        if self.map.get(key, &mut slot)? {
-            Ok(Some(u32::from_le_bytes(slot)))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Read the node at `index` into `node`. `false` where the list has
-    /// already freed that slot, which is a miss rather than a failure:
-    /// the map and list are written separately and a reader can land
-    /// between them.
-    fn read_node(&self, index: u32, node: &mut [u8]) -> Result<bool, RawLruError> {
-        match self.list.get(index, node) {
-            Ok(()) => Ok(true),
-            Err(LinkedListError::InvalidHandle) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// The value for `key` into `value_out`, without changing its
-    /// recency. `false` when the cache does not hold it.
+    /// The value for `key` into `value_out`, leaving it unreferenced as it
+    /// was. `false` when the cache does not hold it.
     pub fn get(&self, key: &[u8], value_out: &mut [u8]) -> Result<bool, RawLruError> {
-        self.sized(key, self.key_size)?;
-        self.sized(value_out, self.value_size)?;
-        let Some(index) = self.slot_of(key)? else {
-            return Ok(false);
-        };
-        let mut node = vec![0u8; self.key_size + self.value_size];
-        if !self.read_node(index, &mut node)? {
-            return Ok(false);
-        }
-        // The slot the map named must still hold this key. Where it does
-        // not, the map and list disagree and the honest answer is a miss
-        // rather than whatever key now lives there.
-        if &node[..self.key_size] != key {
-            return Ok(false);
-        }
-        value_out.copy_from_slice(&node[self.key_size..]);
-        Ok(true)
+        self.sized(key, self.key_size())?;
+        self.sized(value_out, self.value_size())?;
+        Ok(self.core.get(key, value_out))
     }
 
-    /// Whether `key` is in the cache, without changing its recency.
+    /// Whether `key` is in the cache, without referencing it.
     pub fn contains_key(&self, key: &[u8]) -> Result<bool, RawLruError> {
-        self.sized(key, self.key_size)?;
-        let mut scratch = vec![0u8; self.value_size];
-        self.get(key, &mut scratch)
+        self.sized(key, self.key_size())?;
+        Ok(self.core.contains(key))
     }
 
-    /// Move `key` to the most recent end. `false` when it is absent.
+    /// Mark `key` referenced, so eviction passes it once. `false` when it is
+    /// absent.
     pub fn touch(&self, key: &[u8]) -> Result<bool, RawLruError> {
-        self.sized(key, self.key_size)?;
-        let Some(index) = self.slot_of(key)? else {
-            return Ok(false);
-        };
-        let mut node = vec![0u8; self.key_size + self.value_size];
-        match self.list.remove(index, &mut node) {
-            Ok(()) => {}
-            Err(LinkedListError::InvalidHandle) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-        if &node[..self.key_size] != key {
-            // Another key's node, taken out on a stale slot number. It
-            // goes back at the least recent end rather than being
-            // dropped, and a refusal to put it back is reported: the
-            // entry would otherwise be gone from the list while the map
-            // still names it.
-            self.list.push_back(&node)?;
-            return Ok(false);
-        }
-        let moved = self.list.push_front(&node)?;
-        self.map.insert(key, &moved.to_le_bytes())?;
-        Ok(true)
+        self.sized(key, self.key_size())?;
+        Ok(self.core.touch(key, None))
     }
 
-    /// The value for `key`, moving it to the most recent end.
+    /// The value for `key`, marking it referenced.
     pub fn get_and_touch(&self, key: &[u8], value_out: &mut [u8]) -> Result<bool, RawLruError> {
-        if !self.get(key, value_out)? {
-            return Ok(false);
-        }
-        self.touch(key)?;
-        Ok(true)
+        self.sized(key, self.key_size())?;
+        self.sized(value_out, self.value_size())?;
+        Ok(self.core.touch(key, Some(value_out)))
     }
 
-    /// Store `value` under `key` at the most recent end, evicting the
-    /// least recent entry first where the cache is full.
+    /// Store `value` under `key`, referenced, evicting first where the cache
+    /// is full and the key is new.
     ///
     /// `true` when the key was already present and its value replaced.
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<bool, RawLruError> {
-        self.sized(key, self.key_size)?;
-        self.sized(value, self.value_size)?;
-        let mut node = vec![0u8; self.key_size + self.value_size];
-        node[..self.key_size].copy_from_slice(key);
-        node[self.key_size..].copy_from_slice(value);
-
-        if let Some(index) = self.slot_of(key)? {
-            let mut old = vec![0u8; self.key_size + self.value_size];
-            let removed = match self.list.remove(index, &mut old) {
-                Ok(()) => true,
-                Err(LinkedListError::InvalidHandle) => false,
-                Err(e) => return Err(e.into()),
-            };
-            let moved = self.list.push_front(&node)?;
-            self.map.insert(key, &moved.to_le_bytes())?;
-            return Ok(removed && &old[..self.key_size] == key);
-        }
-
-        if self.len() >= self.capacity as usize {
-            let mut evicted_key = vec![0u8; self.key_size];
-            let mut evicted_value = vec![0u8; self.value_size];
-            self.evict_oldest(&mut evicted_key, &mut evicted_value)?;
-        }
-        let placed = self.list.push_front(&node)?;
-        self.map.insert(key, &placed.to_le_bytes())?;
-        Ok(false)
+        self.sized(key, self.key_size())?;
+        self.sized(value, self.value_size())?;
+        Ok(self.core.put(key, value, None)?)
     }
 
     /// Drop `key`, writing its value into `value_out`. `false` when the
     /// cache did not hold it.
     pub fn remove(&self, key: &[u8], value_out: &mut [u8]) -> Result<bool, RawLruError> {
-        self.sized(key, self.key_size)?;
-        self.sized(value_out, self.value_size)?;
-        let mut slot = [0u8; SLOT_BYTES];
-        if !self.map.remove(key, &mut slot)? {
-            return Ok(false);
-        }
-        let index = u32::from_le_bytes(slot);
-        let mut node = vec![0u8; self.key_size + self.value_size];
-        match self.list.remove(index, &mut node) {
-            Ok(()) => {}
-            Err(LinkedListError::InvalidHandle) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-        if &node[..self.key_size] != key {
-            // A stale slot number reached another key's node. Put it
-            // back, and report a refusal to do so for the same reason as
-            // in `touch`.
-            self.list.push_back(&node)?;
-            return Ok(false);
-        }
-        value_out.copy_from_slice(&node[self.key_size..]);
-        Ok(true)
+        self.sized(key, self.key_size())?;
+        self.sized(value_out, self.value_size())?;
+        Ok(self.core.remove(key, value_out))
     }
 
-    /// Drop the least recently used entry, writing its key and value out.
-    /// `false` when the cache is empty.
-    pub fn evict_oldest(
-        &self,
-        key_out: &mut [u8],
-        value_out: &mut [u8],
-    ) -> Result<bool, RawLruError> {
-        self.sized(key_out, self.key_size)?;
-        self.sized(value_out, self.value_size)?;
-        let mut node = vec![0u8; self.key_size + self.value_size];
-        if !self.list.pop_back(&mut node)? {
-            return Ok(false);
-        }
-        key_out.copy_from_slice(&node[..self.key_size]);
-        value_out.copy_from_slice(&node[self.key_size..]);
-        // The map may already have lost the key to a concurrent remove,
-        // so whether it was there is not interesting and is dropped. A
-        // failure to reach the map is another matter and propagates.
-        let mut discard = [0u8; SLOT_BYTES];
-        self.map.remove(key_out, &mut discard)?;
-        Ok(true)
+    /// Evict the entry eviction's hand reaches first unreferenced, writing
+    /// its key and value out. `false` when the cache is empty.
+    pub fn evict_oldest(&self, key_out: &mut [u8], value_out: &mut [u8]) -> Result<bool, RawLruError> {
+        self.sized(key_out, self.key_size())?;
+        self.sized(value_out, self.value_size())?;
+        Ok(self.core.evict(key_out, value_out))
     }
 
-    /// Push both regions to disk and wait for them.
+    /// Push the cache's file to disk and wait for it.
     pub fn flush(&self) -> Result<(), RawLruError> {
-        self.map.flush()?;
-        self.list.flush()?;
-        Ok(())
+        self.core.flush().map_err(RawLruError::IoError)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
@@ -367,17 +203,16 @@ mod tests {
         p
     }
 
-    /// Clear both backing files. An absent file is the expected case on
-    /// the first run; anything else is reported rather than swallowed,
-    /// since a file that cannot be cleared makes the next assertion read
-    /// a previous run's entries.
+    /// Clear the cache file. An absent file is the expected case on the first
+    /// run; anything else is reported rather than swallowed, since a file
+    /// that cannot be cleared makes the next assertion read a previous run's
+    /// entries.
     fn cleanup(base: &Path) {
-        for p in [map_path(base), list_path(base)] {
-            match std::fs::remove_file(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => panic!("could not clear {}: {e}", p.display()),
-            }
+        let p = CacheCore::path(base);
+        match std::fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("could not clear {}: {e}", p.display()),
         }
     }
 
@@ -405,6 +240,7 @@ mod tests {
         assert!(c.get(&key, &mut out).expect("get"));
         assert_eq!(out, replacement);
 
+        drop(c);
         cleanup(&base);
     }
 
@@ -415,41 +251,38 @@ mod tests {
         let c = RawLruCache::create(&base, 4, 8, 16).expect("created");
         let short = [1u8; 4];
         let value = [0u8; 16];
-        assert!(matches!(
-            c.put(&short, &value),
-            Err(RawLruError::WrongSize { expected: 8, found: 4 })
-        ));
+        assert!(matches!(c.put(&short, &value), Err(RawLruError::WrongSize { expected: 8, found: 4 })));
         let mut small_out = [0u8; 8];
-        assert!(matches!(
-            c.get(&[1u8; 8], &mut small_out),
-            Err(RawLruError::WrongSize { expected: 16, found: 8 })
-        ));
+        assert!(matches!(c.get(&[1u8; 8], &mut small_out), Err(RawLruError::WrongSize { expected: 16, found: 8 })));
+        drop(c);
         cleanup(&base);
     }
 
     #[test]
-    fn the_least_recently_used_entry_is_the_one_evicted() {
+    fn eviction_passes_a_touched_entry_and_takes_an_untouched_one() {
         let base = scratch("evict");
         cleanup(&base);
         let c = RawLruCache::create(&base, 3, 8, 8).expect("created");
         for i in 0u64..3 {
             c.put(&i.to_le_bytes(), &(i * 10).to_le_bytes()).expect("put");
         }
-        assert_eq!(c.len(), 3);
-
-        // Touch the oldest so it is no longer the oldest.
-        assert!(c.touch(&0u64.to_le_bytes()).expect("touch"));
-
-        // The fourth entry evicts key 1, which is now the least recent.
+        // Every entry is referenced as it lands, so the hand clears each mark
+        // once around and then takes the first it reaches again.
         c.put(&3u64.to_le_bytes(), &30u64.to_le_bytes()).expect("put");
         assert_eq!(c.len(), 3);
-
         let mut out = [0u8; 8];
-        assert!(c.get(&0u64.to_le_bytes(), &mut out).expect("get"), "touched, so kept");
-        assert!(!c.get(&1u64.to_le_bytes(), &mut out).expect("get"), "evicted");
-        assert!(c.get(&2u64.to_le_bytes(), &mut out).expect("get"));
-        assert!(c.get(&3u64.to_le_bytes(), &mut out).expect("get"));
+        assert!(!c.get(&0u64.to_le_bytes(), &mut out).expect("get"), "taken first in the hand's order");
 
+        // Touch 1 so the hand passes it; 2, untouched since its mark was
+        // cleared, goes instead.
+        assert!(c.touch(&1u64.to_le_bytes()).expect("touch"));
+        c.put(&4u64.to_le_bytes(), &40u64.to_le_bytes()).expect("put");
+        assert!(c.get(&1u64.to_le_bytes(), &mut out).expect("get"), "touched, so kept");
+        assert!(!c.get(&2u64.to_le_bytes(), &mut out).expect("get"), "evicted");
+        assert!(c.get(&3u64.to_le_bytes(), &mut out).expect("get"));
+        assert!(c.get(&4u64.to_le_bytes(), &mut out).expect("get"));
+
+        drop(c);
         cleanup(&base);
     }
 
@@ -464,6 +297,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out), 42);
         assert!(!c.remove(&1u64.to_le_bytes(), &mut out).expect("remove"), "already gone");
         assert_eq!(c.len(), 0);
+        drop(c);
         cleanup(&base);
     }
 
@@ -475,6 +309,7 @@ mod tests {
         let mut k = [0u8; 8];
         let mut v = [0u8; 8];
         assert!(!c.evict_oldest(&mut k, &mut v).expect("evict"));
+        drop(c);
         cleanup(&base);
     }
 
@@ -482,15 +317,24 @@ mod tests {
     fn a_capacity_of_zero_is_refused() {
         let base = scratch("zerocap");
         cleanup(&base);
-        assert!(matches!(
-            RawLruCache::create(&base, 0, 8, 8),
-            Err(RawLruError::ZeroCapacity)
-        ));
+        assert!(matches!(RawLruCache::create(&base, 0, 8, 8), Err(RawLruError::ZeroCapacity)));
         cleanup(&base);
     }
 
     #[test]
-    fn a_second_handle_on_the_same_files_sees_the_same_entries() {
+    fn a_cache_of_another_shape_is_refused_by_its_field() {
+        let base = scratch("shape");
+        cleanup(&base);
+        drop(RawLruCache::create(&base, 4, 8, 8).expect("created"));
+        match RawLruCache::open(&base, 4, 8, 16) {
+            Err(RawLruError::LayoutMismatch(m)) => assert_eq!(m.field, "value size"),
+            other => panic!("a cache of another value size was attached: {:?}", other.err()),
+        }
+        cleanup(&base);
+    }
+
+    #[test]
+    fn a_second_handle_on_the_same_file_sees_the_same_entries() {
         let base = scratch("shared");
         cleanup(&base);
         let a = RawLruCache::create(&base, 4, 8, 8).expect("created");
@@ -506,6 +350,7 @@ mod tests {
         assert!(a.get(&6u64.to_le_bytes(), &mut out).expect("get"));
         assert_eq!(u64::from_le_bytes(out), 66);
 
+        drop((a, b));
         cleanup(&base);
     }
 }

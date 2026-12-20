@@ -60,9 +60,11 @@ impl<T: Copy + 'static> SharedTreiberStack<T> {
 }
 ```
 
-`StackError` has three variants: `Full` (capacity exhausted on `push`),
-`LayoutMismatch` (an `open` whose file is too small or whose header
-magic / capacity / slot-size disagree), and `IoError(std::io::ErrorKind)`.
+`StackError` has four variants: `Full` (capacity exhausted on `push`),
+`LayoutMismatch(Mismatch)` (an `open` whose file is too small or whose
+header magic / capacity / slot-size disagree, naming the field, what the
+file holds and what was asked for), `PayloadTooLarge` (a raw stack's
+`push` longer than a slot), and `IoError(std::io::Error)`.
 Slot management is internal: `push` pulls a slot from a Treiber free-list
 (falling back to a bump allocator), and `pop` returns the slot to that
 free-list, so a fully-drained stack can be refilled to capacity. The free-list

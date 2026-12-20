@@ -29,6 +29,10 @@
 //!   - `= remote_log + 1` when only remote equals new_phys
 //!   - `= 0` when wall strictly dominates
 //!
+//! A step from a logical counter already at `u64::MAX` is refused:
+//! `checked_tick` and `checked_merge` answer `None` and leave the slot as
+//! it was, and `tick` and `merge` panic.
+//!
 //! # Layout
 //!
 //! A single MMF file: `<base>.bin` with `HlcHeader` (64B) +
@@ -45,9 +49,8 @@
 //! - the only invariant is total order, which lexicographic
 //!   `(physical, logical)` preserves even with one-field skew
 //!
-//! For strict torn-write protection, wrap with SeqLock; we omit it
-//! here because HLC's coarse-granularity guarantees absorb the
-//! single-cycle window.
+//! A slot needs no further protection, since HLC's coarse granularity
+//! absorbs the single-cycle window.
 
 use std::fs::File;
 use std::path::Path;
@@ -78,16 +81,38 @@ impl Ord for Hlc {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum FenceClockError {
     Full,
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
     InvalidSlot,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for FenceClockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "every clock slot is taken"),
+            Self::LayoutMismatch(m) => write!(f, "a clock of another shape: {m}"),
+            Self::InvalidSlot => write!(f, "the slot index names no registered participant"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for FenceClockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full | Self::LayoutMismatch(_) | Self::InvalidSlot => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for FenceClockError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 pub const EMPTY_PID: u32 = 0;
@@ -130,7 +155,7 @@ pub const fn fence_clock_file_size(capacity: usize) -> usize {
 }
 
 pub struct SharedFenceClock {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     header_sidecar: subetha_core::HandshakeHeader,
@@ -165,7 +190,8 @@ impl SharedFenceClock {
             path.as_ref(),
             total,
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const HlcHeader)).magic == FENCE_CLOCK_MAGIC },
+            |ptr| unsafe { (*(ptr as *const HlcHeader)).magic },
+            FENCE_CLOCK_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, FenceClockError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -208,11 +234,13 @@ impl SharedFenceClock {
         capacity: usize,
     ) -> Result<Self, FenceClockError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const HlcHeader) };
-        if hdr.magic != FENCE_CLOCK_MAGIC || hdr.capacity != capacity as u64 {
-            return Err(FenceClockError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, FENCE_CLOCK_MAGIC),
+            ("capacity", hdr.capacity, capacity as u64),
+        ])
+        .map_err(FenceClockError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -222,8 +250,13 @@ impl SharedFenceClock {
         crate::cached_clock::start();
         let file = crate::region_file::open_existing(path.as_ref())?;
         let total = fence_clock_file_size(expected_capacity);
-        if file.metadata()?.len() < total as u64 {
-            return Err(FenceClockError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(FenceClockError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -266,7 +299,7 @@ impl SharedFenceClock {
     }
 
     fn slot(&self, idx: usize) -> &HlcSlot {
-        assert!(idx < self.capacity, "slot index {idx} out of range {}", self.capacity);
+        assert!(idx < self.capacity, "slot {idx} is past the {} the clock holds", self.capacity);
         let base = unsafe {
             self.mmap.as_ptr().add(std::mem::size_of::<HlcHeader>())
         };
@@ -294,8 +327,11 @@ impl SharedFenceClock {
     }
 
     /// Release a slot so another process can claim it.
+    ///
+    /// # Panics
+    /// If `idx` is not below the capacity, as every call that takes a
+    /// slot does.
     pub fn unregister(&self, idx: usize) {
-        if idx >= self.capacity { return; }
         let slot = self.slot(idx);
         slot.physical_us.store(0, Ordering::Release);
         slot.logical.store(0, Ordering::Release);
@@ -304,35 +340,66 @@ impl SharedFenceClock {
 
     /// Local internal-event HLC tick. Advances this slot's HLC per
     /// the standard rules.
+    ///
+    /// # Panics
+    ///
+    /// When the slot's logical counter is already `u64::MAX` and the
+    /// shared clock has not moved past its physical part, since no
+    /// reading orders after it. [`checked_tick`](Self::checked_tick)
+    /// returns `None` instead. Also when `idx` is not below the capacity.
     pub fn tick(&self, idx: usize) -> Hlc {
+        self.checked_tick(idx)
+            .expect("the slot's logical counter is at u64::MAX, so no reading orders after it")
+    }
+
+    /// [`tick`](Self::tick), or `None` with the slot left as it was when
+    /// the slot's logical counter is already `u64::MAX` and the shared
+    /// clock has not moved past its physical part. Panics, as `tick`
+    /// does, when `idx` is not below the capacity.
+    pub fn checked_tick(&self, idx: usize) -> Option<Hlc> {
         let slot = self.slot(idx);
         let wall = self.shared_now_us();
         let prev_phys = slot.physical_us.load(Ordering::Acquire);
         let prev_log = slot.logical.load(Ordering::Acquire);
         let new_phys = prev_phys.max(wall);
-        let new_log = if new_phys == prev_phys { prev_log + 1 } else { 0 };
+        let new_log = if new_phys == prev_phys { prev_log.checked_add(1)? } else { 0 };
         slot.physical_us.store(new_phys, Ordering::Release);
         slot.logical.store(new_log, Ordering::Release);
         slot.last_updated_us.store(wall, Ordering::Release);
         self.ring_sidecar
             .push_op(crate::sidecar_ops::fence_clock::OP_TICK, 0);
-        Hlc { physical_us: new_phys, logical: new_log }
+        Some(Hlc { physical_us: new_phys, logical: new_log })
     }
 
     /// Merge a remote HLC (e.g., received in a message) into this
     /// slot. Returns the new local HLC.
+    ///
+    /// # Panics
+    ///
+    /// When the logical counter the merge steps is already `u64::MAX`,
+    /// which a remote clock can carry, since no reading orders after it.
+    /// [`checked_merge`](Self::checked_merge) returns `None` instead. Also
+    /// when `idx` is not below the capacity.
     pub fn merge(&self, idx: usize, remote: Hlc) -> Hlc {
+        self.checked_merge(idx, remote)
+            .expect("the logical counter is at u64::MAX, so no reading orders after the merged one")
+    }
+
+    /// [`merge`](Self::merge), or `None` with the slot left as it was when
+    /// the logical counter it steps is already `u64::MAX`. Panics, as
+    /// `merge` does, when `idx` is not below the capacity.
+    pub fn checked_merge(&self, idx: usize, remote: Hlc) -> Option<Hlc> {
         let slot = self.slot(idx);
         let wall = self.shared_now_us();
         let prev_phys = slot.physical_us.load(Ordering::Acquire);
         let prev_log = slot.logical.load(Ordering::Acquire);
         let new_phys = prev_phys.max(remote.physical_us).max(wall);
         let new_log = if new_phys == prev_phys && new_phys == remote.physical_us {
-            prev_log.max(remote.logical) + 1
+            prev_log.max(remote.logical).checked_add(1)?
         } else if new_phys == prev_phys {
-            prev_log + 1
+            prev_log.checked_add(1)?
         } else if new_phys == remote.physical_us {
-            remote.logical + 1
+            remote.logical.checked_add(1)?
         } else {
             0
         };
@@ -341,10 +408,13 @@ impl SharedFenceClock {
         slot.last_updated_us.store(wall, Ordering::Release);
         self.ring_sidecar
             .push_op(crate::sidecar_ops::fence_clock::OP_MERGE, 0);
-        Hlc { physical_us: new_phys, logical: new_log }
+        Some(Hlc { physical_us: new_phys, logical: new_log })
     }
 
     /// Read this slot's current HLC.
+    ///
+    /// # Panics
+    /// If `idx` is not below the capacity.
     pub fn get_local(&self, idx: usize) -> Hlc {
         let slot = self.slot(idx);
         let h = Hlc {
@@ -396,9 +466,12 @@ impl SharedFenceClock {
         }
     }
 
-    /// Snapshot a specific slot (returns None when vacant).
+    /// Snapshot a specific slot, `None` when it is vacant.
+    ///
+    /// # Panics
+    /// If `idx` is not below the capacity: `None` means a vacant slot, not
+    /// one that does not exist.
     pub fn slot_snapshot(&self, idx: usize) -> Option<HlcSlotSnapshot> {
-        if idx >= self.capacity { return None; }
         let slot = self.slot(idx);
         let pid = slot.pid.load(Ordering::Acquire);
         if pid == EMPTY_PID { return None; }
@@ -450,6 +523,16 @@ mod tests {
         crate::test_paths::TmpFile::new(format!("subetha-fenceclock-{name}-{}.bin", std::process::id()))
     }
 
+    /// A slot past the capacity is refused by unregister as by every other
+    /// call, rather than ignored.
+    #[test]
+    #[should_panic(expected = "slot 4 is past the 4 the clock holds")]
+    fn unregister_refuses_a_slot_past_the_capacity() {
+        let p = tmp("unregister-past");
+        let c = SharedFenceClock::create(&p, 4).unwrap();
+        c.unregister(4);
+    }
+
     #[test]
     fn create_initial_state_is_empty() {
         let p = tmp("init");
@@ -475,7 +558,7 @@ mod tests {
         );
         assert!(matches!(
             SharedFenceClock::create(&p, 2),
-            Err(FenceClockError::LayoutMismatch),
+            Err(FenceClockError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 4, wanted: 2 })),
         ));
 
         // Windows refuses to truncate a mapped file, so every handle goes
@@ -502,7 +585,7 @@ mod tests {
         let c = SharedFenceClock::create(&p, 2).unwrap();
         c.register(1).unwrap();
         c.register(2).unwrap();
-        assert_eq!(c.register(3).err(), Some(FenceClockError::Full));
+        assert!(matches!(c.register(3).err(), Some(FenceClockError::Full)));
     }
 
     #[test]
@@ -554,6 +637,35 @@ mod tests {
         // (the older merge is not observable here; the local
         // dropped <- u64::MAX/2 / 8 was the test signal.)
         let _remote = remote;
+    }
+
+    #[test]
+    fn steps_from_the_logical_ceiling_answer_none_and_leave_the_slot() {
+        let p = tmp("ceiling");
+        let c = SharedFenceClock::create(&p, 2).unwrap();
+        let idx = c.register(1).unwrap();
+        // A physical part past the shared clock keeps every step on the
+        // logical counter.
+        let future = u64::MAX / 2;
+        assert_eq!(c.checked_merge(idx, Hlc { physical_us: future, logical: u64::MAX }), None);
+        assert_eq!(c.get_local(idx), Hlc { physical_us: 0, logical: 0 });
+
+        let top = c.merge(idx, Hlc { physical_us: future, logical: u64::MAX - 1 });
+        assert_eq!(top, Hlc { physical_us: future, logical: u64::MAX });
+        assert_eq!(c.checked_tick(idx), None);
+        assert_eq!(c.checked_merge(idx, Hlc { physical_us: future, logical: 0 }), None);
+        assert_eq!(c.get_local(idx), top);
+    }
+
+    #[test]
+    #[should_panic(expected = "u64::MAX")]
+    fn tick_panics_from_the_logical_ceiling() {
+        let p = tmp("ceiling-panic");
+        let c = SharedFenceClock::create(&p, 2).unwrap();
+        let idx = c.register(1).unwrap();
+        c.slot(idx).physical_us.store(u64::MAX / 2, Ordering::Release);
+        c.slot(idx).logical.store(u64::MAX, Ordering::Release);
+        c.tick(idx);
     }
 
     #[test]

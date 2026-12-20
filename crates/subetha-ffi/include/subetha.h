@@ -72,6 +72,105 @@
 #define SUBETHA_ATOMIC_BOOL 2
 
 /**
+ * The most an item may be, in bytes. A receive buffer must be at least
+ * this large.
+ */
+#define SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX 52
+
+/**
+ * Shape: the adaptive ring, which streaming traffic starts on.
+ */
+#define SUBETHA_ADAPTIVE_SHAPE_RING 0
+
+/**
+ * Shape: the work-stealing deque, which batched traffic moves to.
+ */
+#define SUBETHA_ADAPTIVE_SHAPE_WORK_STEALING 1
+
+/**
+ * `auto_order`: the queue never turns global ordering on by itself.
+ */
+#define SUBETHA_AUTO_ORDER_NEVER -1.0
+
+/**
+ * Keys a TinyBloom holds before its rate of wrong yeses climbs past a few
+ * percent.
+ */
+#define SUBETHA_TINY_BLOOM_SUGGESTED_CAPACITY 8
+
+/**
+ * Keys a FineBloom holds before its rate of wrong yeses climbs past a few
+ * percent.
+ */
+#define SUBETHA_FINE_BLOOM_SUGGESTED_CAPACITY 32
+
+/**
+ * The most an item may be, in bytes. A receive buffer must be at least
+ * this large.
+ */
+#define SUBETHA_CHANNEL_ITEM_MAX 52
+
+/**
+ * Participants a causal clock counts for, numbered from zero.
+ */
+#define SUBETHA_CAUSAL_CLOCK_NODES 16
+
+/**
+ * From `subetha_causal_clock_compare`: the first clock happened before
+ * the second.
+ */
+#define SUBETHA_CAUSAL_BEFORE -1
+
+/**
+ * From `subetha_causal_clock_compare`: every count matches.
+ */
+#define SUBETHA_CAUSAL_EQUAL 0
+
+/**
+ * From `subetha_causal_clock_compare`: the first clock happened after the
+ * second.
+ */
+#define SUBETHA_CAUSAL_AFTER 1
+
+/**
+ * From `subetha_causal_clock_compare`: neither clock happened before the
+ * other, so the two events are concurrent.
+ */
+#define SUBETHA_CAUSAL_CONCURRENT 2
+
+/**
+ * Op kinds an instance's statistics count by; index 0 is unspecified.
+ */
+#define SUBETHA_N_OP_KINDS 8
+
+/**
+ * Distinct producer threads an instance's statistics track per op kind.
+ */
+#define SUBETHA_MAX_TRACKED_THREADS_PER_KIND 4
+
+/**
+ * The most an item may be, in bytes. A take or flush buffer must be at
+ * least this large.
+ */
+#define SUBETHA_REORDER_ITEM_MAX 56
+
+/**
+ * The window a caller with no measurement of its own starts at.
+ */
+#define SUBETHA_REORDER_DEFAULT_FLOOR 8
+
+/**
+ * The widest the window grows to unless the caller names another cap.
+ */
+#define SUBETHA_REORDER_DEFAULT_CAP 1024
+
+/**
+ * The most an item may be, in bytes. A pop or steal buffer must be at
+ * least this large.
+ */
+#define SUBETHA_WORK_QUEUE_ITEM_MAX 52
+
+/**
  * Bytes one broadcast slot carries; a push zero-fills past its payload
  * and a receive yields the whole slot.
  */
@@ -97,7 +196,7 @@
 /**
  * The most bytes one cell holds.
  */
-#define SUBETHA_CELL_PAYLOAD_BYTES 52
+#define SUBETHA_CELL_PAYLOAD_BYTES 56
 
 /**
  * The epoch a version carries while it is still current: no pin can be
@@ -251,19 +350,29 @@
 #define SUBETHA_E_RING_NOT_STAMPED 104
 
 /**
- * Another consumer holds the drainer lease; back off and retry.
- */
-#define SUBETHA_E_RING_NOT_DRAINER 105
-
-/**
  * A morph was asked for while the previous shape still holds a backlog.
  */
 #define SUBETHA_E_RING_STALE_BACKLOG 106
 
 /**
- * The OS refused an open, map, or remove; the detail names the kind.
+ * The OS refused an open, map, or remove; the detail carries the
+ * operating system's message.
  */
 #define SUBETHA_E_RING_IO 107
+
+/**
+ * A backing of any family exists with a layout other than the one asked
+ * for: the code `SUBETHA_E_RING_LAYOUT_MISMATCH` names, under a name for
+ * the structures that are not rings.
+ */
+#define SUBETHA_E_LAYOUT_MISMATCH 102
+
+/**
+ * The OS refused an open, map, or remove for a structure of any family:
+ * the code `SUBETHA_E_RING_IO` names, under a name for the structures
+ * that are not rings.
+ */
+#define SUBETHA_E_IO 107
 
 /**
  * Producer registration refused by a declared contract or the slot ceiling.
@@ -357,14 +466,10 @@
 #define SUBETHA_E_EPOCHS_TICKETS_EXHAUSTED 125
 
 /**
- * Someone else holds the lock, or a writer is waiting for it.
+ * The call would have to wait to succeed: something it needs is held by
+ * another participant or not free yet, and the same call can land later.
  */
 #define SUBETHA_E_WOULD_BLOCK 126
-
-/**
- * The call needs the lease and this process does not hold it.
- */
-#define SUBETHA_E_NOT_OWNER 127
 
 /**
  * Every slot in the fence clock is registered.
@@ -389,16 +494,24 @@
 #define SUBETHA_E_ARC_HOLDERS_EXHAUSTED 131
 
 /**
- * The claim on a lazy value belongs to a process that is gone, so no
- * one will publish it. `subetha_lazy_reclaim` frees it for the next
- * caller to claim.
- */
-#define SUBETHA_E_LAZY_CLAIMANT_GONE 132
-
-/**
  * The lazy value is claimed by a live process and not yet published.
  */
 #define SUBETHA_E_LAZY_NOT_CLAIMED 133
+
+/**
+ * A newer version than the one the write was made against landed first,
+ * so the write did not. On a versioned index the key's newest version was
+ * born after the statement's pin by another epoch: the statement takes
+ * back what it wrote, publishes, and runs again under a fresh pin. On a
+ * cell another write moved the generation the write named.
+ */
+#define SUBETHA_E_WRITE_CONFLICT 134
+
+/**
+ * The next item on the ring is a plain item where a frame was asked for;
+ * it stays on the ring for a receive that takes it.
+ */
+#define SUBETHA_E_NOT_A_FRAME 135
 
 /**
  * The handle names an adaptive ring.
@@ -561,53 +674,22 @@
 #define SUBETHA_KIND_EPOCHS 32
 
 /**
- * The handle names a pin held against an epoch table.
- * Retired: a pin is a token now, not a handle. The number is not
- * reused, so an old pin handle is refused rather than resolved.
+ * Names no object: a pin held against an epoch table is a token, not a
+ * handle. The number stays out of use, so a handle carrying it is
+ * refused rather than resolved to another kind.
  */
 #define SUBETHA_KIND_PIN 33
 
 /**
- * The handle names an open ticket on an epoch table.
- * Retired, like `SUBETHA_KIND_PIN`: a ticket is a token now. The number
- * is not reused.
+ * Names no object: an open ticket on an epoch table is a token, like a
+ * pin. The number stays out of use.
  */
 #define SUBETHA_KIND_TICKET 34
-
-/**
- * The handle names a reader-writer lock.
- */
-#define SUBETHA_KIND_RWLOCK 35
-
-/**
- * Retired. A hold on a reader-writer lock is a token now, not a handle,
- * so no object has this kind. The number is not reused: a caller that
- * still passes an old hold handle should be refused rather than
- * resolved to whatever took the number.
- */
-#define SUBETHA_KIND_LOCK_HOLD 36
-
-/**
- * The handle names a counting semaphore.
- */
-#define SUBETHA_KIND_SEMAPHORE 37
-
-/**
- * Retired, like `SUBETHA_KIND_LOCK_HOLD`: a permit is a token now, not
- * a handle. The number is not reused, so an old permit handle is
- * refused rather than resolved to whatever took the number.
- */
-#define SUBETHA_KIND_PERMIT 38
 
 /**
  * The handle names a condition variable.
  */
 #define SUBETHA_KIND_CONDVAR 39
-
-/**
- * The handle names an owner lease.
- */
-#define SUBETHA_KIND_OWNER_LEASE 40
 
 /**
  * The handle names a leader election.
@@ -771,6 +853,137 @@
 #define SUBETHA_KIND_BLOCKING_TCP_BRIDGE 72
 
 /**
+ * The handle names a front-door channel: a queue between processes of
+ * items up to `SUBETHA_CHANNEL_ITEM_MAX` bytes.
+ */
+#define SUBETHA_KIND_CHANNEL 73
+
+/**
+ * The handle names a front-door key-value map: 64-bit keys mapped to
+ * 64-bit values.
+ */
+#define SUBETHA_KIND_KV_MAP 74
+
+/**
+ * The handle names a front-door work queue, as its owner or as a thief.
+ */
+#define SUBETHA_KIND_WORK_QUEUE 75
+
+/**
+ * The handle names a reorder window in this process's memory.
+ */
+#define SUBETHA_KIND_REORDER_WINDOW 76
+
+/**
+ * The handle names a front-door adaptive queue.
+ */
+#define SUBETHA_KIND_ADAPTIVE_QUEUE 77
+
+/**
+ * The handle names a handle table: values reached by a generation-checked
+ * table handle rather than by a place.
+ */
+#define SUBETHA_KIND_HANDLE_TABLE 78
+
+/**
+ * The handle names a link sensor telling wireless loss from congestion.
+ */
+#define SUBETHA_KIND_LINK_LOSS_KIND 79
+
+/**
+ * The handle names a link sensor fitting runs of loss.
+ */
+#define SUBETHA_KIND_LINK_LOSS_BURSTS 80
+
+/**
+ * The handle names a link sensor reading jitter, spacing and delay trend.
+ */
+#define SUBETHA_KIND_LINK_TIMING 81
+
+/**
+ * The handle names a link sensor looking for two groups of round trips.
+ */
+#define SUBETHA_KIND_LINK_ROUND_TRIP_SHAPE 82
+
+/**
+ * The handle names a link sensor looking for a beat in the delays.
+ */
+#define SUBETHA_KIND_LINK_PERIODICITY 83
+
+/**
+ * The handle names a link sensor estimating capacity from probes.
+ */
+#define SUBETHA_KIND_LINK_CAPACITY 84
+
+/**
+ * The handle names a link sensor forecasting the next interval's rate.
+ */
+#define SUBETHA_KIND_LINK_FORECAST 85
+
+/**
+ * The handle names a link sensor watching the route for changes.
+ */
+#define SUBETHA_KIND_LINK_PATH_CHANGES 86
+
+/**
+ * The handle names an adaptive object of the caller's own: a strategy tag
+ * and a ring the caller records its operations into.
+ */
+#define SUBETHA_KIND_ADAPTIVE 87
+
+/**
+ * The handle names a shared versioned index.
+ */
+#define SUBETHA_KIND_VERSIONED_INDEX 88
+
+/**
+ * The handle names a forkable arena.
+ */
+#define SUBETHA_KIND_FORK_ARENA 89
+
+/**
+ * The handle names a fork handle of a forkable arena.
+ */
+#define SUBETHA_KIND_FORK_HANDLE 90
+
+/**
+ * The handle names a fork snapshot of a forkable arena.
+ */
+#define SUBETHA_KIND_FORK_SNAPSHOT 91
+
+/**
+ * The handle names a shared fork handle of a forkable arena.
+ */
+#define SUBETHA_KIND_SHARED_FORK_HANDLE 92
+
+/**
+ * The most bytes a handle table value holds.
+ */
+#define SUBETHA_HANDLE_TABLE_VALUE_MAX 44
+
+/**
+ * From `subetha_link_loss_kind_classify`: the air was noisy, so recover
+ * the loss locally and do not slow down.
+ */
+#define SUBETHA_LINK_LOSS_WIRELESS 0
+
+/**
+ * From `subetha_link_loss_kind_classify`: a queue overflowed, so raise
+ * redundancy and slow the sender.
+ */
+#define SUBETHA_LINK_LOSS_CONGESTION 1
+
+/**
+ * From a policy's `decide`: keep the current tag.
+ */
+#define SUBETHA_POLICY_STAY 0
+
+/**
+ * From a policy's `decide`: move to the tag written into `out_tag`.
+ */
+#define SUBETHA_POLICY_MOVE 1
+
+/**
  * The process id that leads nothing; every real process id differs.
  */
 #define SUBETHA_LEADER_NONE 0
@@ -781,15 +994,15 @@
 #define SUBETHA_LEADER_DEFAULT_GRACE 3
 
 /**
- * The sentinel head's index. A walk that reaches it has run out of
+ * The sentinel head's handle. A walk that reaches it has run out of
  * nodes, and no node of the caller's ever carries it.
  */
 #define SUBETHA_LIST_HEAD_INDEX 0
 
 /**
- * The index that names no node.
+ * The handle that names no node.
  */
-#define SUBETHA_LIST_NIL_INDEX 4294967295
+#define SUBETHA_LIST_NIL_INDEX 18446744073709551615ull
 
 /**
  * Locale: anonymous memory, this process only.
@@ -896,12 +1109,12 @@
 #define SUBETHA_UMBRA_NIL UINT32_MAX
 
 /**
- * Elements in a vector, scanned linearly. Faster for a small set.
+ * Elements in a list, scanned from the front. Faster for a small set.
  */
 #define SUBETHA_UNIVERSAL_VEC 0
 
 /**
- * Elements in a hash map. Faster for a large one.
+ * Elements in a map, probed by hash. Faster for a large one.
  */
 #define SUBETHA_UNIVERSAL_MAP 1
 
@@ -1164,16 +1377,6 @@
 #define SUBETHA_ORDERED_DIRECT 2
 
 /**
- * The largest payload a lease carries.
- */
-#define SUBETHA_LEASE_PAYLOAD_MAX 48
-
-/**
- * The process id that holds no lease; every real process id differs.
- */
-#define SUBETHA_LEASE_NO_OWNER 0
-
-/**
  * Bytes one pub/sub slot carries; a publish zero-fills past its payload
  * and a read yields the whole slot.
  */
@@ -1197,11 +1400,17 @@
 
 /**
  * The largest payload every shape accepts. A push between this and
- * `SUBETHA_RING_SLOT_BYTES` succeeds only while the ring is in its
- * single-producer single-consumer shape, and is otherwise refused with
- * `SUBETHA_E_RING_PAYLOAD_TOO_LARGE`.
+ * `SUBETHA_RING_PLAIN_ITEM_BYTES` succeeds while the ring is in a shape
+ * built of single-producer cores (SPSC, MPSC, MPMC), and is refused in the
+ * Vyukov shape with `SUBETHA_E_RING_PAYLOAD_TOO_LARGE`.
  */
 #define SUBETHA_RING_PAYLOAD_MAX 56
+
+/**
+ * The largest plain item a shape built of single-producer cores accepts:
+ * every byte of the slot but its last, which holds the item's kind.
+ */
+#define SUBETHA_RING_PLAIN_ITEM_BYTES 63
 
 /**
  * Ring shape: one producer, one consumer.
@@ -1287,6 +1496,23 @@
 #define SUBETHA_FRAME_OFFSET 1
 
 /**
+ * `subetha_ring_recv_any` took a plain item, pushed with
+ * `subetha_ring_try_push` or a form of it.
+ */
+#define SUBETHA_RING_ITEM_PLAIN 0
+
+/**
+ * `subetha_ring_recv_any` took a frame that rode inside the slot.
+ */
+#define SUBETHA_RING_ITEM_FRAME_INLINE 1
+
+/**
+ * `subetha_ring_recv_any` took a frame whose bytes lived in the payload
+ * region.
+ */
+#define SUBETHA_RING_ITEM_FRAME_OFFSET 2
+
+/**
  * Inline when the frame fits the budget, else the region.
  */
 #define SUBETHA_LAYOUT_AUTO 0
@@ -1338,7 +1564,7 @@
 
 /**
  * Ordering mode: a k-way merge by stamp over the ring heads, global FIFO
- * within the stamp source's skew window, under a single drainer.
+ * within the stamp source's skew window; any consumer may pop.
  */
 #define SUBETHA_ORDERING_MERGE_BY_STAMP 1
 
@@ -1434,19 +1660,18 @@
 #define SUBETHA_MODE_DEFAULT 2
 
 /**
- * A hold taken for reading: others may read beside it, none may write.
- */
-#define SUBETHA_LOCK_READ 0
-
-/**
- * A hold taken for writing: nobody else may read or write.
- */
-#define SUBETHA_LOCK_WRITE 1
-
-/**
  * The bytes one version's value takes.
  */
 #define SUBETHA_VERSIONED_CHAIN_ITEM_BYTES 48
+
+/**
+ * The log2 of the slots one chunk file holds when the caller passes zero.
+ *
+ * Spelled as a literal because cbindgen copies the right-hand side into
+ * the header verbatim, and a name from another crate does not exist
+ * there; the assertion below holds it to the value it mirrors.
+ */
+#define SUBETHA_VERSIONED_INDEX_CHUNK_BITS_DEFAULT 16
 
 /**
  * A key size for identifiers and small integers.
@@ -1606,6 +1831,209 @@ typedef struct subetha_blocking_tcp_bridge_stats {
      */
     int32_t last_code;
 } subetha_blocking_tcp_bridge_stats;
+
+/**
+ * A snapshot of an adaptive queue handle.
+ */
+typedef struct subetha_adaptive_queue_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * `SUBETHA_ADAPTIVE_SHAPE_RING` or
+     * `SUBETHA_ADAPTIVE_SHAPE_WORK_STEALING`, what the queue is now.
+     */
+    uint32_t shape;
+    /**
+     * Steps every time the shape changes, so a holder can tell that what
+     * it looked at has been superseded.
+     */
+    uint64_t shape_generation;
+    /**
+     * `SUBETHA_QOS_PER_PRODUCER` or `SUBETHA_QOS_GLOBAL_FIFO`, whose order
+     * a reader gets now.
+     */
+    uint32_t ordering;
+    /**
+     * Cross-sender inversions seen so far, which say whether the ordering
+     * asked for is being met.
+     */
+    uint64_t inversions;
+    /**
+     * Items a send carried on average, this handle's sends counted.
+     */
+    uint64_t average_batch;
+    /**
+     * The share of this handle's sends that were batches, from zero to
+     * one.
+     */
+    double batch_share;
+    /**
+     * Changes of shape the managed scanner made; zero in strict mode.
+     */
+    uint64_t scanner_changes;
+} subetha_adaptive_queue_stats;
+
+/**
+ * A FineBloom: 256 bits in four words, bit `i` being bit `i % 64` of
+ * `words[i / 64]`. All zero is the empty filter.
+ */
+typedef struct subetha_fine_bloom {
+    /**
+     * The filter's bits.
+     */
+    uint64_t words[4];
+} subetha_fine_bloom;
+
+/**
+ * A hybrid logical clock: a microsecond reading and a counter that
+ * breaks ties within it. Two of them compare lexicographically, the
+ * physical part first, which is the order every participant agrees on.
+ */
+typedef struct subetha_hlc {
+    /**
+     * Microseconds, from the clock the participants share.
+     */
+    uint64_t physical_us;
+    /**
+     * Ticks within one microsecond, so two events in the same
+     * microsecond still order.
+     */
+    uint64_t logical;
+} subetha_hlc;
+
+/**
+ * One count per participant, which answers whether one event caused
+ * another or whether the two happened independently. All zero is the
+ * clock before anything has happened.
+ */
+typedef struct subetha_causal_clock {
+    /**
+     * Every count, in participant order.
+     */
+    uint64_t counts[SUBETHA_CAUSAL_CLOCK_NODES];
+} subetha_causal_clock;
+
+/**
+ * A snapshot of a key-value map.
+ */
+typedef struct subetha_kv_map_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Slots in the table: the capacity asked for, rounded up to a power of
+     * two of at least 2.
+     */
+    uint64_t capacity;
+    /**
+     * Keys the map holds.
+     */
+    uint64_t len;
+} subetha_kv_map_stats;
+
+/**
+ * What the sidecar has folded from an observed object's observations,
+ * field for field the Rust `InstanceStats`.
+ */
+typedef struct subetha_instance_stats {
+    /**
+     * Observations drained.
+     */
+    uint64_t ops_observed;
+    /**
+     * The latency the observations carried, summed, in raw ticks.
+     */
+    uint64_t total_latency_ticks;
+    /**
+     * Observations that reported contention.
+     */
+    uint64_t contention_ops;
+    /**
+     * Observations by op kind.
+     */
+    uint64_t op_kind_counts[SUBETHA_N_OP_KINDS];
+    /**
+     * Microseconds from registration to the last scan that drained one.
+     */
+    uint64_t last_drain_us;
+    /**
+     * Scans whose policy chose another strategy tag.
+     */
+    uint64_t migrations_triggered;
+    /**
+     * The distinct producer thread ids seen per op kind, as many of each
+     * row as `per_op_kind_distinct_count` says.
+     */
+    uint32_t per_op_kind_distinct_threads[SUBETHA_N_OP_KINDS][SUBETHA_MAX_TRACKED_THREADS_PER_KIND];
+    /**
+     * Distinct producer threads per op kind, saturating one past the
+     * number tracked.
+     */
+    uint8_t per_op_kind_distinct_count[SUBETHA_N_OP_KINDS];
+} subetha_instance_stats;
+
+/**
+ * A policy's decision: given the observed object's statistics and its
+ * current tag, answer `SUBETHA_POLICY_STAY`, or `SUBETHA_POLICY_MOVE` with
+ * the tag to move to written into `out_tag`, which holds the current tag
+ * when the call begins. Any other answer is counted as a policy error and
+ * leaves the tag where it is. Called on the sidecar's scan thread; it must
+ * not unwind, and it must not unobserve or destroy the handle it decides
+ * for, which is refused.
+ */
+typedef int32_t (*subetha_policy_decide)(void *context,
+                                         const struct subetha_instance_stats *stats,
+                                         uint32_t current_tag,
+                                         uint32_t *out_tag);
+
+/**
+ * Called once with the policy's context after its last `decide`, by
+ * whichever thread ended the registration; it must not unwind.
+ */
+typedef void (*subetha_policy_release)(void *context);
+
+/**
+ * A snapshot of a reorder window.
+ */
+typedef struct subetha_reorder_window_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * The window right now, which growth changes.
+     */
+    uint64_t window;
+    /**
+     * Times an item arrived further out of order than the window covered,
+     * each of which widened it.
+     */
+    uint64_t corrections;
+    /**
+     * Items held waiting for a gap to fill, which is not how many have
+     * passed through.
+     */
+    uint64_t held;
+} subetha_reorder_window_stats;
+
+/**
+ * A snapshot of a work queue handle.
+ */
+typedef struct subetha_work_queue_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * `SUBETHA_DEQUE_OWNER` for the handle that made the queue,
+     * `SUBETHA_DEQUE_THIEF` for one that attached with
+     * `subetha_work_queue_steal_from`.
+     */
+    uint32_t role;
+} subetha_work_queue_stats;
 
 /**
  * A declared contract for a ring: peer ceilings, an ordering envelope,
@@ -1851,8 +2279,7 @@ typedef struct subetha_cell_stats {
      */
     uint64_t value_size;
     /**
-     * Twice the writes the cell has taken, and odd while one is in
-     * flight.
+     * The generation: how many writes have landed.
      */
     uint64_t version;
 } subetha_cell_stats;
@@ -2102,6 +2529,24 @@ typedef struct subetha_capacity_pubsub_stats {
 } subetha_capacity_pubsub_stats;
 
 /**
+ * A snapshot of a handle table.
+ */
+typedef struct subetha_handle_table_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Values the table holds at most.
+     */
+    uint64_t capacity;
+    /**
+     * Values live now.
+     */
+    uint64_t len;
+} subetha_handle_table_stats;
+
+/**
  * A snapshot of a Lamport pair's producer side.
  */
 typedef struct subetha_lamport_producer_stats {
@@ -2136,6 +2581,274 @@ typedef struct subetha_lamport_consumer_stats {
      */
     uint64_t tail;
 } subetha_lamport_consumer_stats;
+
+/**
+ * A loss-kind sensor's reading.
+ */
+typedef struct subetha_link_loss_kind_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * The share of recent losses classified congestion, from zero to one;
+     * zero before any loss has been classified.
+     */
+    double congestion_share;
+    /**
+     * The spread of recent one-way delays, in microseconds; zero before
+     * two delays have been fed.
+     */
+    double delay_spread;
+} subetha_link_loss_kind_reading;
+
+/**
+ * A loss-bursts sensor's reading.
+ */
+typedef struct subetha_link_loss_bursts_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Items fed.
+     */
+    uint64_t samples;
+    /**
+     * Whether the two-state fit stands: false until enough items, losses
+     * among them, have been fed, and while every item or none was lost.
+     * The four values after it read 0.0 while it is false.
+     */
+    bool has_fit;
+    /**
+     * How many items a run of losses lasts on average, from 1 to 64.
+     */
+    double mean_run_length;
+    /**
+     * The share lost once the runs are accounted for, from zero to one.
+     */
+    double steady_loss;
+    /**
+     * The chance per item of entering a run of losses.
+     */
+    double entering;
+    /**
+     * The chance per item of leaving one.
+     */
+    double leaving;
+} subetha_link_loss_bursts_reading;
+
+/**
+ * A timing sensor's reading.
+ */
+typedef struct subetha_link_timing_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * The items the trend is taken over.
+     */
+    uint32_t window;
+    /**
+     * Items in the window now, at most `window`.
+     */
+    uint64_t samples;
+    /**
+     * The variation between arrivals, in microseconds.
+     */
+    double jitter;
+    /**
+     * The average spacing between arrivals, in microseconds.
+     */
+    double spacing;
+    /**
+     * The slope of one-way delay over the window, in microseconds of delay
+     * per microsecond: above zero is a queue filling. Zero before two
+     * items.
+     */
+    double trend;
+    /**
+     * `trend` with `clock_skew` taken out, the one to read when the two
+     * clocks are not synchronized.
+     */
+    double trend_debiased;
+    /**
+     * How fast the receiving clock runs against the sending one, in
+     * microseconds gained per microsecond, the units `trend` is in. Zero
+     * before three items.
+     */
+    double clock_skew;
+} subetha_link_timing_reading;
+
+/**
+ * A round-trip-shape sensor's reading.
+ */
+typedef struct subetha_link_round_trip_shape_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Round trips fed.
+     */
+    uint64_t samples;
+    /**
+     * Whether the two-groups coefficient stands: false until enough round
+     * trips with some spread between them have been fed. `two_groups`
+     * reads 0.0 while it is false.
+     */
+    bool has_two_groups;
+    /**
+     * How strongly the round trips fall into two groups, from zero to
+     * one: above 5/9 they do.
+     */
+    double two_groups;
+    /**
+     * How much this looks like a wireless link, from zero to one; zero
+     * while the round trips form one group or `has_two_groups` is false.
+     */
+    double wireless_confidence;
+} subetha_link_round_trip_shape_reading;
+
+/**
+ * A periodicity sensor's reading.
+ */
+typedef struct subetha_link_periodicity_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Whether a beat was found: false until the delays span two cycles and
+     * a beat stands out strongly enough. The two values after it read 0.0
+     * while it is false.
+     */
+    bool has_period;
+    /**
+     * The beat's length, in seconds.
+     */
+    double period_seconds;
+    /**
+     * How strong the beat is, from zero to one.
+     */
+    double strength;
+    /**
+     * Whether the next spike can be placed; `seconds_to_next` reads 0.0
+     * while it is false.
+     */
+    bool has_seconds_to_next;
+    /**
+     * Seconds until the next spike is due.
+     */
+    double seconds_to_next;
+} subetha_link_periodicity_reading;
+
+/**
+ * A capacity sensor's reading.
+ */
+typedef struct subetha_link_capacity_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * The probe size the sensor was made with, in bytes.
+     */
+    uint32_t probe_bytes;
+    /**
+     * Pairs that completed with a spread wide enough to measure.
+     */
+    uint64_t pairs;
+    /**
+     * Train probes fed.
+     */
+    uint64_t train_probes;
+    /**
+     * Whether a pair has completed; `link_capacity` reads 0.0 while it is
+     * false.
+     */
+    bool has_link_capacity;
+    /**
+     * The narrowest link's capacity, in bits a second.
+     */
+    double link_capacity;
+    /**
+     * Whether two train probes have arrived with time between them;
+     * `train_rate` reads 0.0 while it is false.
+     */
+    bool has_train_rate;
+    /**
+     * The rate the train arrived at, in bits a second.
+     */
+    double train_rate;
+    /**
+     * Whether both of the above stand; `available` reads 0.0 while it is
+     * false.
+     */
+    bool has_available;
+    /**
+     * What is left after the traffic already on the path, in bits a
+     * second, at most `link_capacity`.
+     */
+    double available;
+} subetha_link_capacity_reading;
+
+/**
+ * A forecast sensor's reading.
+ */
+typedef struct subetha_link_forecast_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * The smoothed rate so far, in bytes a second.
+     */
+    double mean_rate;
+    /**
+     * What the next interval is likely to carry, in bytes a second: a
+     * conservative lower bound, the rate it falls below one interval in
+     * twenty. Zero before the first interval.
+     */
+    double next_rate;
+} subetha_link_forecast_reading;
+
+/**
+ * A path-changes sensor's reading.
+ */
+typedef struct subetha_link_path_changes_reading {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * How much the route has been moving, from zero to one: one on a
+     * change in hop count, fading while the route holds.
+     */
+    double route_movement;
+    /**
+     * The share of items marked congestion experienced, from zero to one.
+     */
+    double marked_share;
+    /**
+     * Whether an item has been fed; the three values after it read zero
+     * while it is false.
+     */
+    bool has_last;
+    /**
+     * The last item's remaining time to live.
+     */
+    uint8_t last_ttl;
+    /**
+     * The last item's congestion marking.
+     */
+    uint8_t last_congestion_mark;
+    /**
+     * How many hops the last item took.
+     */
+    uint8_t last_hops;
+} subetha_link_path_changes_reading;
 
 /**
  * A snapshot of a shared laned versioned map.
@@ -2204,7 +2917,7 @@ typedef struct subetha_leader_stats {
  * states. `element_size` bytes are stored per element; `alignment` is
  * the element's alignment, a power of two; `tag` is a value the caller
  * chooses to name the element's type, and an attach whose tag differs
- * from the creator's is refused with `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * from the creator's is refused with `SUBETHA_E_LAYOUT_MISMATCH`.
  */
 typedef struct subetha_element_layout {
     /**
@@ -2250,7 +2963,7 @@ typedef struct subetha_list_stats {
      */
     uint64_t tag;
     /**
-     * Bytes one node takes, its two link words included.
+     * Bytes one node takes, its two links included.
      */
     uint64_t node_size;
 } subetha_list_stats;
@@ -2487,7 +3200,8 @@ typedef struct subetha_universal_stats {
      */
     uint32_t strategy;
     /**
-     * Migrations since creation, rolling into `generation` at overflow.
+     * Moves since creation, a migration or a clear each, rolling into
+     * `generation` at overflow.
      */
     uint32_t version;
     /**
@@ -2496,7 +3210,7 @@ typedef struct subetha_universal_stats {
     uint32_t generation;
     /**
      * The word a reader compares across an operation. Equal before and
-     * after means no migration interleaved.
+     * after means the set stayed in one round.
      */
     uint64_t stamp;
     /**
@@ -2708,6 +3422,8 @@ typedef struct subetha_hashmap_stats {
     uint64_t value_size;
     /**
      * Slots holding a removed entry, reclaimed by an insert or a compact.
+     * Always 0 for a map whose key and value take 8 bytes or fewer
+     * together, whose removes free their slots at once.
      */
     uint64_t tombstones;
     /**
@@ -2717,7 +3433,7 @@ typedef struct subetha_hashmap_stats {
 } subetha_hashmap_stats;
 
 /**
- * One slot's state, read under its version.
+ * One slot's state, every field from one registration.
  */
 typedef struct subetha_heartbeat_slot {
     /**
@@ -2832,23 +3548,6 @@ typedef struct subetha_epoch_barrier_stats {
 } subetha_epoch_barrier_stats;
 
 /**
- * A hybrid logical clock: a microsecond reading and a counter that
- * breaks ties within it. Two of them compare lexicographically, the
- * physical part first, which is the order every participant agrees on.
- */
-typedef struct subetha_hlc {
-    /**
-     * Microseconds, from the clock the participants share.
-     */
-    uint64_t physical_us;
-    /**
-     * Ticks within one microsecond, so two events in the same
-     * microsecond still order.
-     */
-    uint64_t logical;
-} subetha_hlc;
-
-/**
  * What one participant's slot holds.
  */
 typedef struct subetha_fence_clock_slot {
@@ -2892,6 +3591,115 @@ typedef struct subetha_fence_clock_stats {
      */
     uint64_t fence_epoch;
 } subetha_fence_clock_stats;
+
+/**
+ * What a forkable arena is created with or must match when opened.
+ */
+typedef struct subetha_fork_arena_config {
+    /**
+     * Bytes per element.
+     */
+    uint64_t element_size;
+    /**
+     * Alignment of an element, a power of two up to 4096.
+     */
+    uint64_t element_align;
+    /**
+     * Bytes a chunk's elements may take, a power of two from 256 to 65,536.
+     */
+    uint64_t chunk_bytes;
+    /**
+     * Children per table node, a power of two from 16 to 256.
+     */
+    uint64_t fanout;
+    /**
+     * Named root slots snapshots and shared handles are published in.
+     */
+    uint64_t root_slots;
+    /**
+     * Token records the arena can ever hold at once.
+     */
+    uint64_t max_records;
+    /**
+     * Table nodes the arena can ever hold at once.
+     */
+    uint64_t max_nodes;
+    /**
+     * Chunks the arena can ever hold at once.
+     */
+    uint64_t max_chunks;
+    /**
+     * The copies a handle has made of what its ancestors own, as a
+     * percentage of the chunks it reaches, at which its next write compacts
+     * it. This process's own setting, not recorded in the files.
+     */
+    uint32_t compact_percent;
+    /**
+     * Whether chunks carry what shared fork handles need, so several
+     * processes can write one set of elements at once.
+     */
+    bool shared;
+} subetha_fork_arena_config;
+
+/**
+ * What one `subetha_fork_arena_sweep` did.
+ */
+typedef struct subetha_fork_arena_sweep_report {
+    /**
+     * Records whose holder process was gone, released.
+     */
+    uint64_t dead_holders;
+    /**
+     * Free walks a dead process left, finished.
+     */
+    uint64_t walks_finished;
+    /**
+     * Records no live holder or root slot reached, freed.
+     */
+    uint64_t unreachable;
+    /**
+     * Nodes and chunks whose owner record was gone, freed.
+     */
+    uint64_t orphans;
+} subetha_fork_arena_sweep_report;
+
+/**
+ * A snapshot of a forkable arena.
+ */
+typedef struct subetha_fork_arena_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Whether the arena was made for shared fork handles.
+     */
+    bool shared;
+    /**
+     * Bytes per element.
+     */
+    uint64_t element_size;
+    /**
+     * The root slots snapshots and shared handles are published in.
+     */
+    uint64_t root_slots;
+    /**
+     * Token records in use right now.
+     */
+    uint64_t records_in_use;
+    /**
+     * Table nodes in use right now.
+     */
+    uint64_t nodes_in_use;
+    /**
+     * Chunks in use right now.
+     */
+    uint64_t chunks_in_use;
+    /**
+     * Releases that failed inside a destroy in this process.
+     */
+    uint64_t drop_failures;
+} subetha_fork_arena_stats;
 
 /**
  * A snapshot of a lazy value.
@@ -2986,6 +3794,13 @@ typedef struct subetha_sens_stats {
      */
     uint32_t code;
     /**
+     * Whether `loss` holds an estimate. A unified sender has one once its
+     * receiver's reports, from a second into the link, have covered 30
+     * datagrams it sent. Before that, and on every other half, this is
+     * false and `loss` reads 0.0.
+     */
+    bool has_loss;
+    /**
      * Times the code has changed since the link came up.
      */
     uint64_t switches;
@@ -2994,8 +3809,9 @@ typedef struct subetha_sens_stats {
      */
     uint64_t items;
     /**
-     * The sender's forward-loss estimate, from zero to one. Zero on a
-     * receiver, which measures loss for the sender rather than itself.
+     * The sender's forward-loss estimate, from zero to one, when
+     * `has_loss` is true, and 0.0 when it is false. A receiver measures
+     * loss for the sender rather than itself, so it never has one.
      */
     double loss;
     /**
@@ -3200,40 +4016,6 @@ typedef struct subetha_ordered_stats {
 } subetha_ordered_stats;
 
 /**
- * A snapshot of an owner lease.
- */
-typedef struct subetha_owner_lease_stats {
-    /**
-     * The mode this handle was created in.
-     */
-    uint32_t mode;
-    /**
-     * Bytes the payload holds, as the region records it.
-     */
-    uint32_t payload_size;
-    /**
-     * The process id holding the lease, or `SUBETHA_LEASE_NO_OWNER`.
-     */
-    uint32_t owner_pid;
-    /**
-     * How many times the lease has changed hands.
-     */
-    uint32_t lease_term;
-    /**
-     * The payload's version, odd while a write is in flight.
-     */
-    uint32_t seq_version;
-    /**
-     * The epoch the owner last beat at.
-     */
-    uint64_t heartbeat_epoch;
-    /**
-     * The epoch the grace window is measured against.
-     */
-    uint64_t global_epoch;
-} subetha_owner_lease_stats;
-
-/**
  * A snapshot of a shared stack.
  */
 typedef struct subetha_stack_stats {
@@ -3418,70 +4200,6 @@ typedef struct subetha_ring_stats {
 } subetha_ring_stats;
 
 /**
- * A snapshot of a lock.
- */
-typedef struct subetha_rwlock_stats {
-    /**
-     * The mode this handle was created in.
-     */
-    uint32_t mode;
-    /**
-     * Holds taken for reading right now, across every process.
-     */
-    uint32_t readers;
-    /**
-     * Writers waiting, across every process. A new reader is refused
-     * while this is above zero.
-     */
-    uint32_t waiting_writers;
-    /**
-     * Whether a hold is taken for writing right now.
-     */
-    bool has_writer;
-    /**
-     * Acquires through this handle that gave up when their timeout
-     * elapsed.
-     */
-    uint64_t timeouts;
-} subetha_rwlock_stats;
-
-/**
- * A snapshot of a semaphore.
- */
-typedef struct subetha_semaphore_stats {
-    /**
-     * The mode this handle was created in.
-     */
-    uint32_t mode;
-    /**
-     * The ceiling the semaphore was created with.
-     */
-    uint32_t max_permits;
-    /**
-     * Permits free to take right now, across every process.
-     */
-    uint32_t available;
-    /**
-     * Callers waiting for a permit, across every process.
-     */
-    uint32_t waiters;
-    /**
-     * The generation a release advances, which waiters watch.
-     */
-    uint64_t wakeup_generation;
-    /**
-     * Releases refused because the count was already at `max_permits`:
-     * permits given back by some path that never took them.
-     */
-    uint64_t release_overflows;
-    /**
-     * Acquires through this handle that gave up when their timeout
-     * elapsed.
-     */
-    uint64_t timeouts;
-} subetha_semaphore_stats;
-
-/**
  * A snapshot of a shared slab.
  */
 typedef struct subetha_slab_stats {
@@ -3571,7 +4289,7 @@ typedef struct subetha_vec_stats {
      */
     uint64_t capacity;
     /**
-     * Elements pushed and published.
+     * Slots holding an element or a hole: the vec's length.
      */
     uint64_t len;
     /**
@@ -3590,6 +4308,11 @@ typedef struct subetha_vec_stats {
      * Bytes from one slot to the next in the region.
      */
     uint64_t slot_stride;
+    /**
+     * Entries in the writer table, as the vec was created with them: the
+     * `writers` an open must be given.
+     */
+    uint64_t writer_slots;
 } subetha_vec_stats;
 
 /**
@@ -3613,6 +4336,28 @@ typedef struct subetha_versioned_chain_stats {
      */
     uint64_t current_version;
 } subetha_versioned_chain_stats;
+
+/**
+ * A snapshot of a shared versioned index.
+ */
+typedef struct subetha_versioned_index_stats {
+    /**
+     * The mode this handle was created in.
+     */
+    uint32_t mode;
+    /**
+     * Bytes a key takes.
+     */
+    uint64_t key_size;
+    /**
+     * Bytes a value takes.
+     */
+    uint64_t value_size;
+    /**
+     * The epoch the shared table stands at now.
+     */
+    uint64_t epoch;
+} subetha_versioned_index_stats;
 
 /**
  * A snapshot of a shared versioned map.
@@ -3710,11 +4455,51 @@ extern "C" {
 #endif // __cplusplus
 
 /**
+ * Make an adaptive object at tag 0. Its ring takes nothing until the
+ * object is observed.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_adaptive_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Record one operation of kind `op_kind` that took `latency_ticks`, in
+ * whatever unit the policy reads. Kinds 1 to 6 are counted apart, 7 and
+ * above share one count, and 0 is unspecified. `contended` marks an
+ * operation that took a slow path and `empty` one that found nothing.
+ * `out_taken`, when not null, receives false when the ring did not take
+ * it: before the object is observed, or while the ring is full.
+ *
+ * # Safety
+ * `out_taken` is null or a valid pointer.
+ */
+int32_t subetha_adaptive_record(subetha_handle handle,
+                                uint16_t op_kind,
+                                uint64_t latency_ticks,
+                                bool contended,
+                                bool empty,
+                                bool *out_taken);
+
+/**
+ * The strategy tag into `out`; a policy's answer moves it.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_adaptive_tag(subetha_handle handle, uint32_t *out);
+
+/**
+ * Move the tag from the caller's own code.
+ */
+int32_t subetha_adaptive_set_tag(subetha_handle handle, uint32_t tag);
+
+/**
  * Obtain the arena at `path` with `capacity_bytes` of room: an empty one
  * is initialized when the file does not exist, an existing one is
  * attached with its bytes in place, so references other processes hold
  * keep resolving. A file built with another capacity is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`. `capacity_bytes` is at most
+ * `SUBETHA_E_LAYOUT_MISMATCH`. `capacity_bytes` is at most
  * `SUBETHA_ARENA_CAPACITY_MAX`.
  *
  * # Safety
@@ -3727,7 +4512,7 @@ int32_t subetha_arena_create(const char *path,
 
 /**
  * Attach to the arena another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -3905,7 +4690,7 @@ int32_t subetha_test_atomic_borrow_only(subetha_handle handle);
  * Obtain the 32-bit atomic at `path`, initialized to `init` when the file
  * does not exist and attached with its live value when it does, so a
  * racing peer never resets a counter another process is already using. A
- * file built for another width is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * file built for another width is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -4476,6 +5261,927 @@ int32_t subetha_blocking_tcp_bridge_read_stats(subetha_handle handle,
                                                struct subetha_blocking_tcp_bridge_stats *out);
 
 /**
+ * Make the queue at `path` for `senders` senders and `readers` readers,
+ * with `capacity` items in flight rounded up to a power of two of at least
+ * 2, as the Python and PowerShell queues round it. It starts as a ring and
+ * changes shape as its traffic says. `ordering` is
+ * `SUBETHA_QOS_PER_PRODUCER`, each sender's own order, or
+ * `SUBETHA_QOS_GLOBAL_FIFO`, one order across them all; it is the caller's
+ * setting, never inferred from the traffic. `auto_order` is
+ * `SUBETHA_AUTO_ORDER_NEVER`, or the cross-sender inversions per second
+ * past which the queue may turn global ordering on by itself; any other
+ * negative or non-finite value is refused. Zero senders, readers or
+ * capacity are refused.
+ *
+ * The queue's deque is made afresh and its other files are attached when
+ * they are there; they are removed when this handle is destroyed.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_create(const char *path,
+                                      uint32_t capacity,
+                                      uint32_t senders,
+                                      uint32_t readers,
+                                      uint32_t ordering,
+                                      double auto_order,
+                                      uint32_t mode,
+                                      subetha_handle *out);
+
+/**
+ * Send the `len` bytes at `data` without waiting. `SUBETHA_E_RING_FULL`
+ * when the queue is full; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` for more than
+ * `SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX` bytes.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_adaptive_queue_try_send(subetha_handle handle, const uint8_t *data, size_t len);
+
+/**
+ * Send, waiting for room until `timeout_ms` has passed
+ * (`SUBETHA_E_TIMEOUT`); the waiting contract is
+ * `subetha_channel_send_wait`'s.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_adaptive_queue_send_wait(subetha_handle handle,
+                                         const uint8_t *data,
+                                         size_t len,
+                                         int64_t timeout_ms);
+
+/**
+ * Receive the next item into `out` and its length into `out_len`, without
+ * waiting. `cap` must be at least `SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX`.
+ * `SUBETHA_E_RING_EMPTY` when nothing is there.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_try_recv(subetha_handle handle,
+                                        uint8_t *out,
+                                        size_t cap,
+                                        size_t *out_len);
+
+/**
+ * Receive, waiting for an item until `timeout_ms` has passed; the buffer
+ * contract is `subetha_adaptive_queue_try_recv`'s and the waiting contract
+ * `subetha_channel_send_wait`'s.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_recv_wait(subetha_handle handle,
+                                         uint8_t *out,
+                                         size_t cap,
+                                         size_t *out_len,
+                                         int64_t timeout_ms);
+
+/**
+ * Send `count` items as one batch without waiting, the first at `items`
+ * and each next one `stride` bytes on, item `i` being `lens[i]` bytes. The
+ * run is also what tells the queue its traffic comes in batches. It stops
+ * at the first item a full queue refuses: `SUBETHA_E_RING_FULL` when that
+ * was the first, otherwise `SUBETHA_OK` with `out_done` counting what went.
+ * A length past `stride` or past `SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX` is
+ * refused before anything is sent.
+ *
+ * # Safety
+ * `items` addresses `count * stride` readable bytes, `lens` `count`
+ * readable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_try_send_many(subetha_handle handle,
+                                             const uint8_t *items,
+                                             size_t stride,
+                                             const size_t *lens,
+                                             size_t count,
+                                             size_t *out_done);
+
+/**
+ * Receive up to `count` items without waiting, the first written at `out`
+ * and each next one `stride` bytes on, and each one's length into
+ * `out_lens`; `stride` is at least `SUBETHA_ADAPTIVE_QUEUE_ITEM_MAX`. The
+ * batch contract is `subetha_channel_try_recv_many`'s.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes, `out_lens` `count`
+ * writable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_try_recv_many(subetha_handle handle,
+                                             uint8_t *out,
+                                             size_t stride,
+                                             size_t *out_lens,
+                                             size_t count,
+                                             size_t *out_done);
+
+/**
+ * Weigh this handle's traffic so far and move the queue to the shape that
+ * fits it, which is also when an `auto_order` rate is checked.
+ * `out_changed`, when not null, receives whether it moved, and
+ * `out_shape`, when not null, the shape it is in afterward.
+ *
+ * # Safety
+ * `out_changed` and `out_shape` are null or valid pointers.
+ */
+int32_t subetha_adaptive_queue_maybe_change_shape(subetha_handle handle,
+                                                  bool *out_changed,
+                                                  uint32_t *out_shape);
+
+/**
+ * Move the queue to `shape`, whatever its traffic says; a move to the
+ * shape it is already in changes nothing.
+ */
+int32_t subetha_adaptive_queue_change_shape_to(subetha_handle handle, uint32_t shape);
+
+/**
+ * Set whose order a reader gets: `SUBETHA_QOS_PER_PRODUCER` or
+ * `SUBETHA_QOS_GLOBAL_FIFO`.
+ */
+int32_t subetha_adaptive_queue_set_ordering(subetha_handle handle, uint32_t ordering);
+
+/**
+ * A snapshot of this handle into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_adaptive_queue_read_stats(subetha_handle handle,
+                                          struct subetha_adaptive_queue_stats *out);
+
+/**
+ * Remove every file a queue at `path` lays out, for a process that ended
+ * without destroying its handle; the ring's per-producer files are counted
+ * from its peer directory. The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_adaptive_queue_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
+ * Add the `len` bytes at `key` to the TinyBloom `*bits`.
+ *
+ * # Safety
+ * `bits` is a valid pointer; `key` is null or points to `len` readable
+ * bytes.
+ */
+int32_t subetha_tiny_bloom_insert(uint64_t *bits, const uint8_t *key, size_t len);
+
+/**
+ * Whether the TinyBloom `bits` probably holds the `len` bytes at `key`,
+ * into `out`: false means it was never added.
+ *
+ * # Safety
+ * `key` is null or points to `len` readable bytes; `out` is a valid
+ * pointer.
+ */
+int32_t subetha_tiny_bloom_contains(uint64_t bits, const uint8_t *key, size_t len, bool *out);
+
+/**
+ * Add `count` keys to the TinyBloom `*bits`, the first at `keys` and each
+ * next one `stride` bytes on, key `i` being `lens[i]` bytes. A length past
+ * `stride` stops the batch; `out_done` counts the keys added.
+ *
+ * # Safety
+ * `bits` is a valid pointer; `keys` addresses `count * stride` readable
+ * bytes, `lens` `count` readable lengths, and `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_tiny_bloom_insert_many(uint64_t *bits,
+                                       const uint8_t *keys,
+                                       size_t stride,
+                                       const size_t *lens,
+                                       size_t count,
+                                       size_t *out_done);
+
+/**
+ * Ask the TinyBloom `bits` about `count` keys laid out as
+ * `subetha_tiny_bloom_insert_many` takes them, writing one flag per key
+ * into `out`.
+ *
+ * # Safety
+ * `keys` addresses `count * stride` readable bytes, `lens` `count` readable
+ * lengths and `out` `count` writable flags.
+ */
+int32_t subetha_tiny_bloom_contains_many(uint64_t bits,
+                                         const uint8_t *keys,
+                                         size_t stride,
+                                         const size_t *lens,
+                                         size_t count,
+                                         bool *out);
+
+/**
+ * How many of the TinyBloom's 64 bits are set, which is how full it is.
+ */
+uint32_t subetha_tiny_bloom_set_bits(uint64_t bits);
+
+/**
+ * The share of wrong yeses to expect once `keys` keys are in a TinyBloom,
+ * between zero and one.
+ */
+double subetha_tiny_bloom_false_positive_rate(size_t keys);
+
+/**
+ * Add the `len` bytes at `key` to the FineBloom `*filter`.
+ *
+ * # Safety
+ * `filter` is a valid pointer; `key` is null or points to `len` readable
+ * bytes.
+ */
+int32_t subetha_fine_bloom_insert(struct subetha_fine_bloom *filter,
+                                  const uint8_t *key,
+                                  size_t len);
+
+/**
+ * Whether the FineBloom `*filter` probably holds the `len` bytes at `key`,
+ * into `out`.
+ *
+ * # Safety
+ * `filter` is a valid pointer; `key` is null or points to `len` readable
+ * bytes; `out` is a valid pointer.
+ */
+int32_t subetha_fine_bloom_contains(const struct subetha_fine_bloom *filter,
+                                    const uint8_t *key,
+                                    size_t len,
+                                    bool *out);
+
+/**
+ * Add `count` keys to the FineBloom `*filter`, laid out as
+ * `subetha_tiny_bloom_insert_many` takes them.
+ *
+ * # Safety
+ * `filter` is a valid pointer; `keys` addresses `count * stride` readable
+ * bytes, `lens` `count` readable lengths, and `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_fine_bloom_insert_many(struct subetha_fine_bloom *filter,
+                                       const uint8_t *keys,
+                                       size_t stride,
+                                       const size_t *lens,
+                                       size_t count,
+                                       size_t *out_done);
+
+/**
+ * Ask the FineBloom `*filter` about `count` keys laid out as
+ * `subetha_tiny_bloom_insert_many` takes them, writing one flag per key
+ * into `out`.
+ *
+ * # Safety
+ * `filter` is a valid pointer; `keys` addresses `count * stride` readable
+ * bytes, `lens` `count` readable lengths and `out` `count` writable flags.
+ */
+int32_t subetha_fine_bloom_contains_many(const struct subetha_fine_bloom *filter,
+                                         const uint8_t *keys,
+                                         size_t stride,
+                                         const size_t *lens,
+                                         size_t count,
+                                         bool *out);
+
+/**
+ * Make the channel at `path` for `senders` senders and `readers` readers,
+ * with `capacity` items in flight rounded up to a power of two. The file
+ * is made afresh, so the items of a channel already there are lost; a
+ * process joining a channel another made calls `subetha_channel_open`.
+ * The shape underneath is picked from `senders` and `readers`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_channel_create(const char *path,
+                               uint32_t capacity,
+                               uint32_t senders,
+                               uint32_t readers,
+                               uint32_t mode,
+                               subetha_handle *out);
+
+/**
+ * Attach to the channel another process made at `path`, which must exist,
+ * asking for the `capacity` it was made with; the rounding is
+ * `subetha_channel_create`'s, so the same number reaches the same file.
+ * `SUBETHA_E_IO` names an absent file and `SUBETHA_E_LAYOUT_MISMATCH` one
+ * of another capacity.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_channel_open(const char *path,
+                             uint32_t capacity,
+                             uint32_t mode,
+                             subetha_handle *out);
+
+/**
+ * Send the `len` bytes at `data` without waiting. `SUBETHA_E_RING_FULL`
+ * when the channel is full; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` for more
+ * than `SUBETHA_CHANNEL_ITEM_MAX` bytes.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_channel_try_send(subetha_handle handle, const uint8_t *data, size_t len);
+
+/**
+ * Send, waiting for room until `timeout_ms` has passed
+ * (`SUBETHA_E_TIMEOUT`); `SUBETHA_WAIT_FOREVER` waits without a deadline,
+ * and a timeout of zero tries once. `SUBETHA_E_DESTROYED` means the handle
+ * was destroyed while this call waited.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_channel_send_wait(subetha_handle handle,
+                                  const uint8_t *data,
+                                  size_t len,
+                                  int64_t timeout_ms);
+
+/**
+ * Receive the next item into `out` and its length into `out_len`, without
+ * waiting. `cap` must be at least `SUBETHA_CHANNEL_ITEM_MAX`, whatever the
+ * item's length. `SUBETHA_E_RING_EMPTY` when nothing is there.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_channel_try_recv(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Receive, waiting for an item until `timeout_ms` has passed
+ * (`SUBETHA_E_TIMEOUT`); the buffer contract is
+ * `subetha_channel_try_recv`'s and the waiting contract
+ * `subetha_channel_send_wait`'s.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_channel_recv_wait(subetha_handle handle,
+                                  uint8_t *out,
+                                  size_t cap,
+                                  size_t *out_len,
+                                  int64_t timeout_ms);
+
+/**
+ * Send `count` items without waiting, the first at `items` and each next
+ * one `stride` bytes on, item `i` being `lens[i]` bytes, under one handle
+ * lookup and one panic guard. A length past `stride` or past
+ * `SUBETHA_CHANNEL_ITEM_MAX` is refused. The batch contract is
+ * `subetha_ring_try_push_many`'s: it stops at the first item refused,
+ * returns `SUBETHA_OK` when any went, and `out_done` counts them.
+ *
+ * # Safety
+ * `items` addresses `count * stride` readable bytes, `lens` `count`
+ * readable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_channel_try_send_many(subetha_handle handle,
+                                      const uint8_t *items,
+                                      size_t stride,
+                                      const size_t *lens,
+                                      size_t count,
+                                      size_t *out_done);
+
+/**
+ * Receive up to `count` items without waiting, the first written at `out`
+ * and each next one `stride` bytes on, and each one's length into
+ * `out_lens`; `stride` is at least `SUBETHA_CHANNEL_ITEM_MAX`. The batch
+ * contract is `subetha_ring_try_pop_many`'s: `SUBETHA_E_RING_EMPTY` when
+ * nothing was there, and otherwise `out_done` counts what came.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes, `out_lens` `count`
+ * writable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_channel_try_recv_many(subetha_handle handle,
+                                      uint8_t *out,
+                                      size_t stride,
+                                      size_t *out_lens,
+                                      size_t count,
+                                      size_t *out_done);
+
+/**
+ * Remove the channel file at `path` and its two waker files. The contract
+ * is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_channel_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
+ * The wall clock now, in microseconds since the epoch, with the logical
+ * part at zero, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_hlc_now(struct subetha_hlc *out);
+
+/**
+ * The reading after `clock` at the physical time `physical_us`, into
+ * `out`: `physical_us` with the logical part at zero when it is later
+ * than `clock`'s, otherwise `clock` with its logical part stepped, so the
+ * new reading orders after the old one either way. This is how an event
+ * is recorded. `SUBETHA_E_INVALID_ARGUMENT` when the logical part would
+ * step from `UINT64_MAX`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_hlc_advance(struct subetha_hlc clock,
+                            uint64_t physical_us,
+                            struct subetha_hlc *out);
+
+/**
+ * The reading a receiver takes, into `out`, from its own clock `local`,
+ * the `received` one that traveled beside a message, and its physical
+ * time `physical_us`: the latest physical part of the three, with the
+ * logical part stepped past every clock that shares it, so the received
+ * event orders before anything the receiver does next.
+ * `SUBETHA_E_INVALID_ARGUMENT` when the logical part the merge steps is
+ * already `UINT64_MAX`, which a received clock can carry.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_hlc_merge(struct subetha_hlc local,
+                          struct subetha_hlc received,
+                          uint64_t physical_us,
+                          struct subetha_hlc *out);
+
+/**
+ * How `a` stands to `b`, into `out`: -1 when `a` reads before `b`, 0
+ * when the two are the same, 1 when after. Physical parts compare first,
+ * and the logical part orders two readings that share one.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_hlc_compare(struct subetha_hlc a, struct subetha_hlc b, int32_t *out);
+
+/**
+ * Step participant `node`'s count in `*clock`, which is what a
+ * participant does when something happens to it.
+ * `SUBETHA_E_INVALID_ARGUMENT`, with the clock left as it was, when
+ * `node` is not below `SUBETHA_CAUSAL_CLOCK_NODES` or its count is
+ * already `UINT64_MAX`.
+ *
+ * # Safety
+ * `clock` is a valid pointer.
+ */
+int32_t subetha_causal_clock_tick(struct subetha_causal_clock *clock, uint32_t node);
+
+/**
+ * Take `*other` into `*clock`: each count becomes the higher of the two,
+ * which is the clock a receiver holds after taking a sender's in.
+ * `clock` and `other` may be the same clock.
+ *
+ * # Safety
+ * `clock` and `other` are valid pointers.
+ */
+int32_t subetha_causal_clock_merge(struct subetha_causal_clock *clock,
+                                   const struct subetha_causal_clock *other);
+
+/**
+ * How `*a` stands to `*b`, into `out`: `SUBETHA_CAUSAL_BEFORE` when `a`
+ * happened before `b` (no count higher and at least one lower),
+ * `SUBETHA_CAUSAL_AFTER` the other way round, `SUBETHA_CAUSAL_EQUAL` when
+ * every count matches, and `SUBETHA_CAUSAL_CONCURRENT` when neither
+ * caused the other.
+ *
+ * # Safety
+ * `a`, `b` and `out` are valid pointers.
+ */
+int32_t subetha_causal_clock_compare(const struct subetha_causal_clock *a,
+                                     const struct subetha_causal_clock *b,
+                                     int32_t *out);
+
+/**
+ * Obtain the map at `path` with `capacity` slots, rounded up to a power of
+ * two of at least 2 as the Python and PowerShell maps round it, so the same
+ * request reaches the same file. An empty map is initialized when the file
+ * does not exist and an existing one is attached with its keys in place;
+ * a file of another capacity is `SUBETHA_E_LAYOUT_MISMATCH`. `readers` and
+ * `writers` are how many of each take part, and the shape underneath is
+ * picked from them; zero of either is refused. Size the map at twice the
+ * keys it will hold: the probe chain saturates past a load factor of 0.7.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_kv_map_create(const char *path,
+                              uint32_t capacity,
+                              uint32_t readers,
+                              uint32_t writers,
+                              uint32_t mode,
+                              subetha_handle *out);
+
+/**
+ * Insert `value` under `key`, or write it over what the key held;
+ * `out_inserted`, when not null, receives true when the key was not there
+ * before. `SUBETHA_E_MAP_FULL` when no slot is free.
+ *
+ * # Safety
+ * `out_inserted` is null or a valid pointer.
+ */
+int32_t subetha_kv_map_insert(subetha_handle handle,
+                              uint64_t key,
+                              uint64_t value,
+                              bool *out_inserted);
+
+/**
+ * The value `key` holds, into `out`. `SUBETHA_E_MAP_KEY_ABSENT` when the
+ * key holds nothing, leaving `out` as it was.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_kv_map_get(subetha_handle handle, uint64_t key, uint64_t *out);
+
+/**
+ * Insert `count` entries, `values[i]` under `keys[i]`, under one handle
+ * lookup and one panic guard; `out_inserted`, when not null, receives true
+ * at `i` when `keys[i]` was not there before. The batch stops at the first
+ * entry refused, `SUBETHA_E_MAP_FULL` being the one to expect, returns
+ * `SUBETHA_OK` when any went in, and `out_done` counts them.
+ *
+ * # Safety
+ * `keys` and `values` address `count` readable words, `out_inserted` is
+ * null or addresses `count` writable flags, and `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_kv_map_insert_many(subetha_handle handle,
+                                   const uint64_t *keys,
+                                   const uint64_t *values,
+                                   size_t count,
+                                   bool *out_inserted,
+                                   size_t *out_done);
+
+/**
+ * Look up `count` keys under one handle lookup and one panic guard:
+ * `out_present[i]` receives whether `keys[i]` holds a value and, when it
+ * does, `out_values[i]` receives it; the value slot of an absent key is
+ * left as it was. Every key is looked up, present or not.
+ *
+ * # Safety
+ * `keys` addresses `count` readable words, `out_values` `count` writable
+ * words and `out_present` `count` writable flags.
+ */
+int32_t subetha_kv_map_get_many(subetha_handle handle,
+                                const uint64_t *keys,
+                                size_t count,
+                                uint64_t *out_values,
+                                bool *out_present);
+
+/**
+ * A snapshot of the map into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_kv_map_read_stats(subetha_handle handle, struct subetha_kv_map_stats *out);
+
+/**
+ * Remove the map file at `path`. The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_kv_map_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
+ * Register the object `handle` names with the process's sidecar.
+ *
+ * The kinds that record observations: the hash map, both Bloom filters,
+ * the bit vector, the broadcast ring, the epoch barrier, the heartbeat
+ * table, the HyperLogLog, the count-min sketch, the histogram, the rate
+ * limiter, the topology map, the string arena, the leader election, the
+ * fence clock, the three atomics, the
+ * reservoir sampler, the versioned chain, the handle table, the adaptive
+ * object, the Vyukov ring and the adaptive ring. An adaptive ring records one observation for each
+ * pop whose stamp undercuts the same consumer's previous pop, so only a
+ * stamped ring has any; an ordered receiver's pops are among them, so a
+ * receiver is observed through its ring's handle.
+ *
+ * `SUBETHA_E_NOT_SUPPORTED` for any other kind,
+ * `SUBETHA_E_INVALID_ARGUMENT` for an object already observed, and
+ * `SUBETHA_E_RING_FULL` when the sidecar holds its instance cap.
+ */
+int32_t subetha_observe(subetha_handle handle);
+
+/**
+ * Register the object `handle` names with the process's sidecar under a
+ * policy of the caller's own, as `subetha_observe` does under the one its
+ * type makes. `decide` is called on the sidecar's scan thread, one call at
+ * a time, with `context`; `release`, when not null, is called once with
+ * `context` after the last `decide`, by whichever thread ends the
+ * registration. The refusals are `subetha_observe`'s, plus a null
+ * `decide`, and a refused call never calls `release`.
+ *
+ * # Safety
+ * `decide` and `release` may be called with `context` from the sidecar's
+ * scan thread and from whichever thread ends the registration, until
+ * `release` has been called or, without one, until `subetha_unobserve`
+ * or `subetha_handle_destroy` returns.
+ */
+int32_t subetha_observe_with_policy(subetha_handle handle,
+                                    subetha_policy_decide decide,
+                                    subetha_policy_release release,
+                                    void *context);
+
+/**
+ * End the registration `subetha_observe` made. Destroying the handle ends
+ * it too. Either returns only once no scan is inside the registration, so
+ * a policy's `decide` is never called after it; a policy's own `decide`
+ * cannot end its registration, which is refused.
+ */
+int32_t subetha_unobserve(subetha_handle handle);
+
+/**
+ * How often the observed object's policy answered something other than
+ * `SUBETHA_POLICY_STAY` or `SUBETHA_POLICY_MOVE`, into `out`; each such
+ * scan left the tag where it was. Zero under the policy the object's type
+ * makes.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_observation_policy_errors(subetha_handle handle, uint64_t *out);
+
+/**
+ * The observed object's statistics into `out`, as the last scan that
+ * drained it left them; `subetha_sidecar_scan_now` drains it first.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_observation_stats(subetha_handle handle, struct subetha_instance_stats *out);
+
+/**
+ * Drain every observed object, from every surface in this process, and
+ * fold what each held into its statistics, returning once that is done.
+ */
+int32_t subetha_sidecar_scan_now(void);
+
+/**
+ * How many objects the process's sidecar observes, from every surface,
+ * into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_sidecar_instance_count(uint64_t *out);
+
+/**
+ * The most objects the sidecar observes before refusing another, into
+ * `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_sidecar_max_instances(uint64_t *out);
+
+/**
+ * Set the most objects the sidecar observes before refusing another.
+ */
+int32_t subetha_sidecar_set_max_instances(uint64_t cap);
+
+/**
+ * How many scan threads the sidecar runs, one per NUMA node, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_sidecar_node_count(uint64_t *out);
+
+/**
+ * Make a window that starts at `floor` items and grows to at most `cap`;
+ * a `cap` below `floor` is raised to it. A window at least as wide as the
+ * number of senders puts every item back in order.
+ * `SUBETHA_REORDER_DEFAULT_FLOOR` and `SUBETHA_REORDER_DEFAULT_CAP` are
+ * the window the ordered receiver starts from.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_reorder_window_create(uint32_t floor,
+                                      uint32_t cap,
+                                      uint32_t mode,
+                                      subetha_handle *out);
+
+/**
+ * Hold the `len` bytes at `data` with the stamp `stamp` their sender gave
+ * them. `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` for more than
+ * `SUBETHA_REORDER_ITEM_MAX` bytes.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_reorder_window_push(subetha_handle handle,
+                                    uint64_t stamp,
+                                    const uint8_t *data,
+                                    size_t len);
+
+/**
+ * The next item in stamp order into `out`, its length into `out_len` and
+ * its stamp into `out_stamp`. `cap` must be at least
+ * `SUBETHA_REORDER_ITEM_MAX`. `SUBETHA_E_RING_EMPTY` while the window holds
+ * `window` items or fewer.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
+ * valid pointers.
+ */
+int32_t subetha_reorder_window_take(subetha_handle handle,
+                                    uint8_t *out,
+                                    size_t cap,
+                                    size_t *out_len,
+                                    uint64_t *out_stamp);
+
+/**
+ * The next item in stamp order however full the window is, as
+ * `subetha_reorder_window_take` writes it; call in a loop at the end of a
+ * stream until `SUBETHA_E_RING_EMPTY`, which means nothing is held.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
+ * valid pointers.
+ */
+int32_t subetha_reorder_window_flush(subetha_handle handle,
+                                     uint8_t *out,
+                                     size_t cap,
+                                     size_t *out_len,
+                                     uint64_t *out_stamp);
+
+/**
+ * Hold `count` items under one handle lookup, one panic guard and one
+ * lock: item `i` is the `lens[i]` bytes `i * stride` past `items`, with
+ * the stamp `stamps[i]`. A length past `stride` or past
+ * `SUBETHA_REORDER_ITEM_MAX` stops the batch, which returns `SUBETHA_OK`
+ * when any went in; `out_done` counts them.
+ *
+ * # Safety
+ * `stamps` addresses `count` readable words, `items` `count * stride`
+ * readable bytes and `lens` `count` readable lengths; `out_done` is a
+ * valid pointer.
+ */
+int32_t subetha_reorder_window_push_many(subetha_handle handle,
+                                         const uint64_t *stamps,
+                                         const uint8_t *items,
+                                         size_t stride,
+                                         const size_t *lens,
+                                         size_t count,
+                                         size_t *out_done);
+
+/**
+ * Flush up to `count` items in stamp order under one claim, the first
+ * written at `out` and each next one `stride` bytes on, each one's length
+ * into `out_lens` and stamp into `out_stamps`; `stride` is at least
+ * `SUBETHA_REORDER_ITEM_MAX`. `SUBETHA_E_RING_EMPTY` when nothing was
+ * held, and otherwise `out_done` counts what came.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes, `out_lens` `count`
+ * writable lengths and `out_stamps` `count` writable words; `out_done` is
+ * a valid pointer.
+ */
+int32_t subetha_reorder_window_flush_many(subetha_handle handle,
+                                          uint8_t *out,
+                                          size_t stride,
+                                          size_t *out_lens,
+                                          uint64_t *out_stamps,
+                                          size_t count,
+                                          size_t *out_done);
+
+/**
+ * Widen the window to at least `window`, which is what a caller does when
+ * the number of senders grows; a narrower `window` changes nothing.
+ */
+int32_t subetha_reorder_window_widen_to(subetha_handle handle, uint32_t window);
+
+/**
+ * A snapshot of the window into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_reorder_window_read_stats(subetha_handle handle,
+                                          struct subetha_reorder_window_stats *out);
+
+/**
+ * Make the queue at `path` and own it, with `capacity` items in flight
+ * rounded up to a power of two of at least 2 as the Python and PowerShell
+ * queues round it. The file is made afresh, so the work in a queue already
+ * there is lost: one process makes the queue and the rest attach with
+ * `subetha_work_queue_steal_from`. `thieves` is how many are expected to
+ * take from it, which the shape underneath is picked from; zero is
+ * refused, and so is a capacity of zero.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_work_queue_create(const char *path,
+                                  uint32_t capacity,
+                                  uint32_t thieves,
+                                  uint32_t mode,
+                                  subetha_handle *out);
+
+/**
+ * Attach to the queue another process made at `path`, which must exist,
+ * to steal from it. `SUBETHA_E_IO` names an absent file and
+ * `SUBETHA_E_LAYOUT_MISMATCH` one another kind of queue laid out.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_work_queue_steal_from(const char *path, uint32_t mode, subetha_handle *out);
+
+/**
+ * Add the `len` bytes at `data` at the owner's end. `SUBETHA_E_RING_FULL`
+ * when the queue is full, `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` for more than
+ * `SUBETHA_WORK_QUEUE_ITEM_MAX` bytes, and `SUBETHA_E_DEQUE_NOT_OWNER` from
+ * a thief.
+ *
+ * # Safety
+ * `data` is null or points to `len` readable bytes.
+ */
+int32_t subetha_work_queue_push(subetha_handle handle, const uint8_t *data, size_t len);
+
+/**
+ * Take the owner's own next piece of work, the most recent one it added,
+ * into `out` and its length into `out_len`. `cap` must be at least
+ * `SUBETHA_WORK_QUEUE_ITEM_MAX`. `SUBETHA_E_RING_EMPTY` when there is none,
+ * and `SUBETHA_E_DEQUE_NOT_OWNER` from a thief.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_work_queue_pop(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Take a piece of work from the far end, the oldest one there, into `out`
+ * and its length into `out_len`; any handle may steal, the owner's
+ * included. The buffer contract is `subetha_work_queue_pop`'s, and
+ * `SUBETHA_E_RING_EMPTY` means there is none to take.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_work_queue_steal(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Add `count` items at the owner's end, the first at `items` and each next
+ * one `stride` bytes on, item `i` being `lens[i]` bytes, under one handle
+ * lookup and one panic guard. The batch contract is
+ * `subetha_channel_try_send_many`'s; a thief is refused with
+ * `SUBETHA_E_DEQUE_NOT_OWNER` before anything is pushed.
+ *
+ * # Safety
+ * `items` addresses `count * stride` readable bytes, `lens` `count`
+ * readable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_work_queue_push_many(subetha_handle handle,
+                                     const uint8_t *items,
+                                     size_t stride,
+                                     const size_t *lens,
+                                     size_t count,
+                                     size_t *out_done);
+
+/**
+ * Steal up to `count` items, the first written at `out` and each next one
+ * `stride` bytes on, and each one's length into `out_lens`; `stride` is at
+ * least `SUBETHA_WORK_QUEUE_ITEM_MAX`. The batch contract is
+ * `subetha_channel_try_recv_many`'s.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes, `out_lens` `count`
+ * writable lengths, and `out_done` is a valid pointer.
+ */
+int32_t subetha_work_queue_steal_many(subetha_handle handle,
+                                      uint8_t *out,
+                                      size_t stride,
+                                      size_t *out_lens,
+                                      size_t count,
+                                      size_t *out_done);
+
+/**
+ * A snapshot of this handle into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_work_queue_read_stats(subetha_handle handle, struct subetha_work_queue_stats *out);
+
+/**
+ * Remove the queue file at `path`. The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_work_queue_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
  * Create a broadcast ring in anonymous memory. `capacity` is at least 2;
  * `scan_interval_us` in the options is ignored, the ring has no sidecar.
  *
@@ -4530,7 +6236,8 @@ int32_t subetha_broadcast_create_shm(const char *name,
 
 /**
  * Attach to a broadcast ring another process created in named shared
- * memory; the namespace must match the creator's.
+ * memory; the namespace must match the creator's. A ring created with
+ * another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -4753,7 +6460,7 @@ int32_t subetha_blocked_bloom_reset(const char *path,
 
 /**
  * Attach to the filter another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -4817,7 +6524,7 @@ int32_t subetha_bloom_suggest(uint64_t n_items, double p, uint64_t *out_bits, ui
  * Obtain the filter at `path` with `n_bits` bits and `n_hashes` hash
  * functions: an empty one is initialized when its files do not exist, an
  * existing one is attached with its members in place. A filter built
- * with other dimensions is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * with other dimensions is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -4844,7 +6551,7 @@ int32_t subetha_bloom_reset(const char *path,
 
 /**
  * Attach to the filter another process created at `path`; its files must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -4903,7 +6610,7 @@ int32_t subetha_bloom_read_stats(subetha_handle handle, struct subetha_bloom_sta
  * and `value_size`-byte values: an empty one is initialized when the file
  * does not exist, an existing one is attached with its tree in place. A
  * file built with another capacity, sizes or `tag` is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`, and so is one written by the Rust
+ * `SUBETHA_E_LAYOUT_MISMATCH`, and so is one written by the Rust
  * `SharedBTreeMap`, which orders its keys by their type rather than as
  * bytes.
  *
@@ -4920,7 +6627,7 @@ int32_t subetha_btree_create(const char *path,
 
 /**
  * Attach to the map another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5080,7 +6787,7 @@ int32_t subetha_btree_unlink(const char *path, struct subetha_unlink_report *rep
  * attached with its value and version in place, so a peer that is already
  * using it is never reset out from under. The size is recorded in the
  * region, so a handle that declares another is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`, and a cell of four bytes is the same
+ * `SUBETHA_E_LAYOUT_MISMATCH`, and a cell of four bytes is the same
  * region as a Rust `SharedCell<u32>`.
  *
  * # Safety
@@ -5093,7 +6800,7 @@ int32_t subetha_cell_create(const char *path,
 
 /**
  * Attach to the cell another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5117,9 +6824,8 @@ int32_t subetha_cell_reset(const char *path,
                            subetha_handle *out);
 
 /**
- * Replace the value with `data`, exactly `value_size` bytes. One writer:
- * two processes writing at once race, and serializing them is the
- * caller's contract.
+ * Make `data`, exactly `value_size` bytes, the value, after any write that
+ * lands first. Any number of processes write at once.
  *
  * # Safety
  * `data` points to `len` readable bytes.
@@ -5127,9 +6833,43 @@ int32_t subetha_cell_reset(const char *path,
 int32_t subetha_cell_set(subetha_handle handle, const uint8_t *data, size_t len);
 
 /**
+ * Make `data`, exactly `value_size` bytes, the value only if the cell's
+ * generation is still `seen`, the generation `subetha_cell_load` gave. On
+ * success `out_generation` holds the generation this write made;
+ * `SUBETHA_E_WRITE_CONFLICT` means a write that landed first moved the
+ * generation, `out_generation` holds the one it left, and `data` was
+ * never visible.
+ *
+ * # Safety
+ * `data` points to `len` readable bytes; `out_generation` is a valid
+ * pointer.
+ */
+int32_t subetha_cell_compare_and_set(subetha_handle handle,
+                                     uint64_t seen,
+                                     const uint8_t *data,
+                                     size_t len,
+                                     uint64_t *out_generation);
+
+/**
+ * Copy the value into `out`, at least `value_size` bytes, its length into
+ * `out_len`, and the generation that made it current into
+ * `out_generation`. Never yields half of one value and half of another,
+ * and never waits on a writer.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` and `out_generation`
+ * are valid pointers.
+ */
+int32_t subetha_cell_load(subetha_handle handle,
+                          uint8_t *out,
+                          size_t cap,
+                          size_t *out_len,
+                          uint64_t *out_generation);
+
+/**
  * Copy the value into `out`, at least `value_size` bytes, and its length
- * into `out_len`. Retries while a write is in flight, so it never yields
- * half of one value and half of another.
+ * into `out_len`. Never yields half of one value and half of another, and
+ * never waits on a writer.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -5137,14 +6877,14 @@ int32_t subetha_cell_set(subetha_handle handle, const uint8_t *data, size_t len)
 int32_t subetha_cell_get(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
 
 /**
- * The cell's version into `out`: twice the writes it has taken, and odd
- * while one is in flight. A reader that only wants to know whether the
- * value changed watches this rather than comparing bytes.
+ * The cell's generation into `out`: how many writes have landed. A reader
+ * that only wants to know whether the value changed watches this rather
+ * than comparing bytes.
  *
  * # Safety
  * `out` is a valid pointer.
  */
-int32_t subetha_cell_version(subetha_handle handle, uint32_t *out);
+int32_t subetha_cell_version(subetha_handle handle, uint64_t *out);
 
 /**
  * A snapshot of the cell into `out`.
@@ -5184,7 +6924,7 @@ int32_t subetha_cms_suggest(double epsilon, double delta, uint32_t *out_d, uint3
  * Obtain the sketch at `path` with `d` rows of `w` counters: an empty one
  * is initialized when the file does not exist, an existing one is
  * attached with its counts in place. A sketch built with other
- * dimensions is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * dimensions is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5197,7 +6937,7 @@ int32_t subetha_cms_create(const char *path,
 
 /**
  * Attach to the sketch another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5263,9 +7003,10 @@ int32_t subetha_cms_flush_async(subetha_handle handle);
 int32_t subetha_cms_read_stats(subetha_handle handle, struct subetha_cms_stats *out);
 
 /**
- * Create the condition variable at `path` with room for `max_waiters`
- * parked callers at once. Both backing files are initialized, so the
- * generation starts at zero.
+ * Obtain the condition variable at `path` with room for `max_waiters`
+ * parked callers at once: initialized with a generation of zero when its
+ * backing files do not yet exist, attached with its live generation when
+ * they do, so a peer already waiting on it is never reset.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5278,7 +7019,7 @@ int32_t subetha_condvar_create(const char *path,
 /**
  * Attach to the condition variable another process created at `path`,
  * with the same `max_waiters` the creator used; the backing files must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5356,7 +7097,7 @@ int32_t subetha_condvar_unlink(const char *path, struct subetha_unlink_report *r
  * tickets: an empty one is initialized when the file does not exist, an
  * existing one is attached with its counter and its live pins in place.
  * `capacity` is how many scans may hold a pin at once. A file built with
- * another capacity is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5368,7 +7109,7 @@ int32_t subetha_epochs_create(const char *path,
 
 /**
  * Attach to the epoch table another process created at `path`; the file
- * must exist. `SUBETHA_E_RING_IO` names an absent file.
+ * must exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5440,9 +7181,9 @@ int32_t subetha_epochs_open_tickets(subetha_handle handle, uint64_t *out);
 int32_t subetha_epochs_reap_dead_pins(subetha_handle handle, uint64_t *out);
 
 /**
- * Pin the published epoch and write a handle naming the pin into `out`.
- * Nothing superseded at or after that epoch is reclaimable until the pin
- * handle is destroyed. `SUBETHA_E_EPOCHS_PINS_EXHAUSTED` when every slot
+ * Pin the published epoch and write a token naming the pin into `out`.
+ * Nothing superseded at or after that epoch is reclaimable until
+ * `subetha_pin_release` lets it go. `SUBETHA_E_EPOCHS_PINS_EXHAUSTED` when every slot
  * is held by a live process; a slot left by a process that died is
  * reclaimed here rather than counting against the table.
  *
@@ -5480,7 +7221,7 @@ int32_t subetha_pin_sees(subetha_handle handle, uint64_t token, uint64_t superse
 int32_t subetha_pin_release(subetha_handle handle, uint64_t token);
 
 /**
- * Reserve an epoch for one compound write and write a handle naming the
+ * Reserve an epoch for one compound write and write a token naming the
  * ticket into `out`. Every record the write stamps carries
  * `subetha_ticket_epoch`, and none of it is visible to a pin until the
  * ticket is published. `SUBETHA_E_EPOCHS_TICKETS_EXHAUSTED` when every
@@ -5576,7 +7317,7 @@ int32_t subetha_epochs_unlink(const char *path, struct subetha_unlink_report *re
  * bytes: an empty one is initialized when the file does not exist, an
  * existing one is attached with its allocated blocks and free list in
  * place, so a late joiner never wipes what a producer already filled. A
- * file built with another geometry is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * file built with another geometry is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5589,7 +7330,7 @@ int32_t subetha_frame_region_create(const char *path,
 
 /**
  * Attach to the region another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -5836,6 +7577,8 @@ int32_t subetha_capacity_pop_wait(subetha_handle handle,
  * Morph the ring's capacity to `new_capacity`, a power of two of at least
  * 2. Producers move to the fresh backing; the consumer drains the old one
  * first. Concurrent morphs serialize; the data path is never blocked.
+ * Every thread parked in a wait on the ring wakes and looks again, since
+ * a producer waiting for room finds it in the fresh backing.
  */
 int32_t subetha_capacity_morph_capacity(subetha_handle handle, uint32_t new_capacity);
 
@@ -5845,7 +7588,9 @@ int32_t subetha_capacity_morph_capacity(subetha_handle handle, uint32_t new_capa
  * of two or zero to keep, `target_kind` a `SUBETHA_TARGET_` constant with
  * `target_name` the base path or shared-memory prefix it needs. A new
  * locale stays the locale of every later morph and prewarm. A change of
- * shape alone morphs the active backing in place.
+ * shape alone morphs the active backing in place. Every thread parked in
+ * a wait on the ring wakes and looks again, as after
+ * `subetha_capacity_morph_capacity`.
  *
  * # Safety
  * `target_name` is null or a NUL-terminated UTF-8 string.
@@ -6010,7 +7755,9 @@ int32_t subetha_capacity_broadcast_recv_wait(subetha_handle handle,
 
 /**
  * Morph the ring's capacity to `new_capacity`, a power of two of at
- * least 2; every registered consumer follows.
+ * least 2; every registered consumer follows. Every thread parked in a
+ * wait on the ring wakes and looks again, since a producer waiting for
+ * room finds it in the new backing.
  */
 int32_t subetha_capacity_broadcast_morph_capacity(subetha_handle handle, uint32_t new_capacity);
 
@@ -6258,6 +8005,174 @@ const char *subetha_strerror(int32_t code);
 size_t subetha_last_error_detail(char *buf, size_t cap);
 
 /**
+ * Obtain the handle table at `path` holding `capacity` values: an empty
+ * one is initialized when the file does not exist, an existing one is
+ * attached with its live handles in place. A file of another capacity is
+ * `SUBETHA_E_LAYOUT_MISMATCH`. `capacity` runs from 1 to `UINT32_MAX - 1`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_handle_table_create(const char *path,
+                                    uint32_t capacity,
+                                    uint32_t mode,
+                                    subetha_handle *out);
+
+/**
+ * Attach to the handle table another process made at `path`, with the
+ * capacity it was made with; the file must exist.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_handle_table_open(const char *path,
+                                  uint32_t capacity,
+                                  uint32_t mode,
+                                  subetha_handle *out);
+
+/**
+ * Truncate the file at `path` and initialize an empty table there, so
+ * every handle a live peer holds stops naming anything. On Windows the
+ * file must not be mapped by any handle.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_handle_table_reset(const char *path,
+                                   uint32_t capacity,
+                                   uint32_t mode,
+                                   subetha_handle *out);
+
+/**
+ * Put the `len` bytes at `value` in the table and write the handle that
+ * names them into `out_handle`. `SUBETHA_E_MAP_FULL` when every slot
+ * holds a live value; more than `SUBETHA_HANDLE_TABLE_VALUE_MAX` bytes is
+ * `SUBETHA_E_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ * `value` is null or addresses `len` readable bytes; `out_handle` is a
+ * valid pointer.
+ */
+int32_t subetha_handle_table_insert(subetha_handle table,
+                                    const uint8_t *value,
+                                    size_t len,
+                                    uint64_t *out_handle);
+
+/**
+ * The value `handle` names, copied into `out`, which holds `out_cap`
+ * bytes, with its length written into `out_len`.
+ * `SUBETHA_E_MAP_KEY_ABSENT` when the handle names nothing, leaving `out`
+ * and `out_len` as they were; `SUBETHA_E_BUFFER_TOO_SMALL` when `out` is
+ * null or shorter than the value, with the length it needs written into
+ * `out_len` and nothing copied. A buffer of
+ * `SUBETHA_HANDLE_TABLE_VALUE_MAX` bytes holds any value.
+ *
+ * # Safety
+ * `out` is null or addresses `out_cap` writable bytes; `out_len` is a
+ * valid pointer.
+ */
+int32_t subetha_handle_table_get(subetha_handle table,
+                                 uint64_t handle,
+                                 uint8_t *out,
+                                 size_t out_cap,
+                                 size_t *out_len);
+
+/**
+ * Take the value `handle` names out of the table, copying it into `out`
+ * as `subetha_handle_table_get` copies it, so the handle and every copy
+ * of it stop naming anything. The refusals are `get`'s, and each leaves
+ * the value in the table: a buffer too short for it is refused before
+ * anything is taken out.
+ *
+ * # Safety
+ * `out` is null or addresses `out_cap` writable bytes; `out_len` is a
+ * valid pointer.
+ */
+int32_t subetha_handle_table_remove(subetha_handle table,
+                                    uint64_t handle,
+                                    uint8_t *out,
+                                    size_t out_cap,
+                                    size_t *out_len);
+
+/**
+ * Whether `handle` still names a value, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_handle_table_contains(subetha_handle table, uint64_t handle, bool *out);
+
+/**
+ * Put `count` values in under one handle lookup and one panic guard, the
+ * first at `values` and each next one `stride` bytes on, value `i` being
+ * `lens[i]` bytes, writing each one's handle into `out_handles`. The
+ * batch stops at the first value refused, `SUBETHA_E_MAP_FULL` being the
+ * one to expect, returns `SUBETHA_OK` when any went in, and `out_done`
+ * counts them; `out_handles` past that is left as it was.
+ *
+ * # Safety
+ * `values` addresses `count * stride` readable bytes, `lens` `count`
+ * readable lengths and `out_handles` `count` writable words; `out_done`
+ * is a valid pointer.
+ */
+int32_t subetha_handle_table_insert_many(subetha_handle table,
+                                         const uint8_t *values,
+                                         size_t stride,
+                                         const size_t *lens,
+                                         size_t count,
+                                         uint64_t *out_handles,
+                                         size_t *out_done);
+
+/**
+ * Look up `count` handles under one handle lookup and one panic guard:
+ * `out_present[i]` receives whether `handles[i]` names a value and, when
+ * it does, the value is copied to `out` plus `i * stride` and its length
+ * written into `out_lens[i]`; an absent handle's slot and length are left
+ * as they were. Every handle is looked up, present or not. `stride` must
+ * be at least `SUBETHA_HANDLE_TABLE_VALUE_MAX`, so every value fits.
+ *
+ * # Safety
+ * `handles` addresses `count` readable words, `out` `count * stride`
+ * writable bytes, `out_lens` `count` writable lengths and `out_present`
+ * `count` writable flags.
+ */
+int32_t subetha_handle_table_get_many(subetha_handle table,
+                                      const uint64_t *handles,
+                                      size_t count,
+                                      uint8_t *out,
+                                      size_t stride,
+                                      size_t *out_lens,
+                                      bool *out_present);
+
+/**
+ * A snapshot of the table into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_handle_table_read_stats(subetha_handle table,
+                                        struct subetha_handle_table_stats *out);
+
+/**
+ * Push the mapped bytes to disk and wait for them.
+ */
+int32_t subetha_handle_table_flush(subetha_handle table);
+
+/**
+ * Ask for the mapped bytes to reach disk without waiting.
+ */
+int32_t subetha_handle_table_flush_async(subetha_handle table);
+
+/**
+ * Remove the table file at `path`. The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_handle_table_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
  * Create a Lamport pair in anonymous memory: the producer handle into
  * `out_producer`, the consumer handle into `out_consumer`.
  *
@@ -6377,6 +8292,266 @@ int32_t subetha_lamport_consumer_read_stats(subetha_handle handle,
 int32_t subetha_lamport_unlink(const char *path, struct subetha_unlink_report *report);
 
 /**
+ * Make a sensor telling a loss caused by a noisy radio from one caused by
+ * a queue that overflowed, with nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_loss_kind_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed the spacing between two arrivals, in microseconds. A spacing of
+ * zero is accepted and changes nothing, as for a duplicate arrival.
+ */
+int32_t subetha_link_loss_kind_observe_spacing(subetha_handle sensor, double microseconds);
+
+/**
+ * Feed a one-way delay, in microseconds.
+ */
+int32_t subetha_link_loss_kind_observe_delay(subetha_handle sensor, double microseconds);
+
+/**
+ * What a loss of `gap` items was, given the spacing that held it, into
+ * `out_class`: `SUBETHA_LINK_LOSS_WIRELESS` or
+ * `SUBETHA_LINK_LOSS_CONGESTION`. Congestion is answered when either the
+ * spacing shows a queue or the delays are in a congestion spike, since a
+ * congestion loss taken for wireless is the costlier mistake. Each call
+ * counts toward the congestion share.
+ *
+ * # Safety
+ * `out_class` is a valid pointer.
+ */
+int32_t subetha_link_loss_kind_classify(subetha_handle sensor,
+                                        uint32_t gap,
+                                        double spacing_microseconds,
+                                        uint32_t *out_class);
+
+/**
+ * The loss-kind sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_loss_kind_read(subetha_handle sensor,
+                                    struct subetha_link_loss_kind_reading *out);
+
+/**
+ * Make a sensor fitting whether losses come alone or in runs, with
+ * nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_loss_bursts_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one item: `lost` is true when it was lost.
+ */
+int32_t subetha_link_loss_bursts_observe(subetha_handle sensor, bool lost);
+
+/**
+ * Feed `count` items in order under one handle lookup and one claim,
+ * `losses[i]` true when item `i` was lost.
+ *
+ * # Safety
+ * `losses` addresses `count` readable flags.
+ */
+int32_t subetha_link_loss_bursts_observe_many(subetha_handle sensor,
+                                              const bool *losses,
+                                              size_t count);
+
+/**
+ * The loss-bursts sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_loss_bursts_read(subetha_handle sensor,
+                                      struct subetha_link_loss_bursts_reading *out);
+
+/**
+ * Make a sensor reading jitter, spacing and whether one-way delay is
+ * climbing, over the last `window` items, at least 2.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_timing_create(uint32_t window, uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one item's send time, on the sender's clock, and receive time, on
+ * the receiver's, both in microseconds. The two clocks need not agree,
+ * and a send time may go back for an item that arrived out of order. A
+ * receive time earlier than the previous one is refused with
+ * `SUBETHA_E_INVALID_ARGUMENT` naming both and not counted: it is the
+ * receiving clock stepping back, not the link.
+ */
+int32_t subetha_link_timing_observe(subetha_handle sensor, uint64_t sent, uint64_t received);
+
+/**
+ * The timing sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_timing_read(subetha_handle sensor, struct subetha_link_timing_reading *out);
+
+/**
+ * Make a sensor looking for round trips that fall into two groups, which
+ * is what a wireless hop's retries look like, with nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_round_trip_shape_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one round trip, in microseconds.
+ */
+int32_t subetha_link_round_trip_shape_observe(subetha_handle sensor, double microseconds);
+
+/**
+ * Feed `count` round trips under one handle lookup and one claim. Every
+ * one is checked before any is fed, so a refusal, naming the first bad
+ * one, feeds none.
+ *
+ * # Safety
+ * `microseconds` addresses `count` readable doubles.
+ */
+int32_t subetha_link_round_trip_shape_observe_many(subetha_handle sensor,
+                                                   const double *microseconds,
+                                                   size_t count);
+
+/**
+ * The round-trip-shape sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_round_trip_shape_read(subetha_handle sensor,
+                                           struct subetha_link_round_trip_shape_reading *out);
+
+/**
+ * Make a sensor looking for a regular beat in the delays and when the
+ * next spike is due, with nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_periodicity_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one delay, in microseconds, and when it was taken, in microseconds
+ * on a clock that does not step back; a beat can only be found against
+ * time.
+ */
+int32_t subetha_link_periodicity_observe(subetha_handle sensor,
+                                         double delay_microseconds,
+                                         uint64_t at_microseconds);
+
+/**
+ * The periodicity sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_periodicity_read(subetha_handle sensor,
+                                      struct subetha_link_periodicity_reading *out);
+
+/**
+ * Make a sensor estimating the path's capacity from probes of
+ * `probe_bytes` bytes each, at least 1, sent in pairs and in trains.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_capacity_create(uint32_t probe_bytes, uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed the arrival of one probe of a pair, in microseconds on a clock that
+ * does not step back: `index` 0 is the pair's first probe and any other
+ * value its second. A pair whose two probes arrived together carries no
+ * rate and is not counted.
+ */
+int32_t subetha_link_capacity_observe_pair(subetha_handle sensor,
+                                           uint8_t index,
+                                           double arrived_microseconds);
+
+/**
+ * Feed the arrival of one probe of a train, in microseconds on a clock
+ * that does not step back.
+ */
+int32_t subetha_link_capacity_observe_train(subetha_handle sensor, double arrived_microseconds);
+
+/**
+ * Forget every probe and start again, which is what a caller does when
+ * the path may have changed.
+ */
+int32_t subetha_link_capacity_reset(subetha_handle sensor);
+
+/**
+ * The capacity sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_capacity_read(subetha_handle sensor,
+                                   struct subetha_link_capacity_reading *out);
+
+/**
+ * Make a sensor forecasting what the next interval's traffic is likely to
+ * be from what the last ones were, with nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_forecast_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one interval: `bytes` arrived over `seconds`, which must be finite
+ * and above zero.
+ */
+int32_t subetha_link_forecast_observe(subetha_handle sensor, uint64_t bytes, double seconds);
+
+/**
+ * The forecast sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_forecast_read(subetha_handle sensor,
+                                   struct subetha_link_forecast_reading *out);
+
+/**
+ * Make a sensor watching for the route changing under the traffic, with
+ * nothing observed yet.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_path_changes_create(uint32_t mode, subetha_handle *out);
+
+/**
+ * Feed one item received: its remaining time to live, its two-bit
+ * congestion marking (3 is congestion experienced), and how many hops it
+ * took.
+ */
+int32_t subetha_link_path_changes_observe(subetha_handle sensor,
+                                          uint8_t ttl,
+                                          uint8_t congestion_mark,
+                                          uint8_t hops);
+
+/**
+ * The path-changes sensor's reading, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_link_path_changes_read(subetha_handle sensor,
+                                       struct subetha_link_path_changes_reading *out);
+
+/**
  * Obtain the laned map under `dir`: `lanes` trees of `nodes_per_lane`
  * nodes each for `key_size`-byte keys and `value_size`-byte values, one
  * epoch table they share holding `max_pins` pins, and the claims table
@@ -6396,7 +8571,7 @@ int32_t subetha_laned_map_create(const char *dir,
 
 /**
  * Attach to the laned map another process created under `dir`; its files
- * must exist. `SUBETHA_E_RING_IO` names an absent one.
+ * must exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `dir` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -6578,7 +8753,7 @@ int32_t subetha_leader_create(const char *path, uint32_t mode, subetha_handle *o
 
 /**
  * Attach to the election another process created at `path`; the file
- * must exist. `SUBETHA_E_RING_IO` names an absent file.
+ * must exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -6662,11 +8837,21 @@ int32_t subetha_leader_flush(subetha_handle handle);
 int32_t subetha_leader_unlink(const char *path, struct subetha_unlink_report *report);
 
 /**
+ * This process's id, which is what a leadership claim and a heartbeat
+ * slot are made by. A C caller can reach its own platform's call for
+ * this; it is here so a program using the ABI needs nothing else.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_current_pid(uint32_t *out);
+
+/**
  * Obtain the list at `path` holding up to `capacity` nodes, the sentinel
  * head among them, at `layout`: an empty one is initialized when the file
  * does not exist, an existing one is attached with its nodes in place. A
  * file built with another capacity or layout is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -6680,7 +8865,7 @@ int32_t subetha_list_create(const char *path,
 
 /**
  * Attach to the list another process created at `path`; the file must
- * exist and already hold the sentinel head. `SUBETHA_E_RING_IO` names an
+ * exist and already hold the sentinel head. `SUBETHA_E_IO` names an
  * absent file.
  *
  * # Safety
@@ -6710,7 +8895,7 @@ int32_t subetha_list_reset(const char *path,
 
 /**
  * Add `data`, exactly `element_size` bytes, at the front and write the
- * new node's index into `out_index`. `SUBETHA_E_RING_FULL` when every
+ * new node's handle into `out_index`. `SUBETHA_E_RING_FULL` when every
  * slot is taken.
  *
  * # Safety
@@ -6719,11 +8904,11 @@ int32_t subetha_list_reset(const char *path,
 int32_t subetha_list_push_front(subetha_handle handle,
                                 const uint8_t *data,
                                 size_t len,
-                                uint32_t *out_index);
+                                uint64_t *out_index);
 
 /**
  * Add `data`, exactly `element_size` bytes, at the back and write the new
- * node's index into `out_index`.
+ * node's handle into `out_index`.
  *
  * # Safety
  * `data` points to `len` readable bytes; `out_index` is a valid pointer.
@@ -6731,7 +8916,7 @@ int32_t subetha_list_push_front(subetha_handle handle,
 int32_t subetha_list_push_back(subetha_handle handle,
                                const uint8_t *data,
                                size_t len,
-                               uint32_t *out_index);
+                               uint64_t *out_index);
 
 /**
  * Remove the first node, its value into `out`, at least `element_size`
@@ -6753,75 +8938,77 @@ int32_t subetha_list_pop_front(subetha_handle handle, uint8_t *out, size_t cap, 
 int32_t subetha_list_pop_back(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
 
 /**
- * Remove the node at `index`, wherever it sits, its value into `out`, at
- * least `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` for the sentinel
- * head, the nil index, or an index past the capacity.
+ * Remove the node `index` names, wherever it sits, its value into `out`,
+ * at least `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` for the
+ * sentinel head, the nil handle, a slot past the capacity, or a handle
+ * whose node is gone.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
  */
 int32_t subetha_list_remove(subetha_handle handle,
-                            uint32_t index,
+                            uint64_t index,
                             uint8_t *out,
                             size_t cap,
                             size_t *out_len);
 
 /**
- * Copy the value at `index` into `out`, at least `element_size` bytes.
+ * Copy the value of the node `index` names into `out`, at least
+ * `element_size` bytes.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
  */
 int32_t subetha_list_get(subetha_handle handle,
-                         uint32_t index,
+                         uint64_t index,
                          uint8_t *out,
                          size_t cap,
                          size_t *out_len);
 
 /**
- * Overwrite the value at `index` with `data`, exactly `element_size`
- * bytes, leaving the node where it is.
+ * Overwrite the value of the node `index` names with `data`, exactly
+ * `element_size` bytes, leaving the node where it is.
  *
  * # Safety
  * `data` points to `len` readable bytes.
  */
-int32_t subetha_list_set(subetha_handle handle, uint32_t index, const uint8_t *data, size_t len);
+int32_t subetha_list_set(subetha_handle handle, uint64_t index, const uint8_t *data, size_t len);
 
 /**
- * The first node's index into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
+ * The first node's handle into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
  * the list holds no node.
  *
  * # Safety
  * `out` is a valid pointer.
  */
-int32_t subetha_list_first(subetha_handle handle, uint32_t *out);
+int32_t subetha_list_first(subetha_handle handle, uint64_t *out);
 
 /**
- * The last node's index into `out`, or `SUBETHA_LIST_HEAD_INDEX` when the
- * list holds no node.
+ * The last node's handle into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
+ * the list holds no node.
  *
  * # Safety
  * `out` is a valid pointer.
  */
-int32_t subetha_list_last(subetha_handle handle, uint32_t *out);
+int32_t subetha_list_last(subetha_handle handle, uint64_t *out);
 
 /**
- * The index after `index` into `out`, which is
+ * The handle after `index` into `out`, which is
  * `SUBETHA_LIST_HEAD_INDEX` once the walk has passed the last node.
  *
  * # Safety
  * `out` is a valid pointer.
  */
-int32_t subetha_list_next(subetha_handle handle, uint32_t index, uint32_t *out);
+int32_t subetha_list_next(subetha_handle handle, uint64_t index, uint64_t *out);
 
 /**
- * The index before `index` into `out`, which is
+ * The handle before `index` into `out`, which is
  * `SUBETHA_LIST_HEAD_INDEX` once the walk has passed the first node.
  *
  * # Safety
  * `out` is a valid pointer.
  */
-int32_t subetha_list_prev(subetha_handle handle, uint32_t index, uint32_t *out);
+int32_t subetha_list_prev(subetha_handle handle, uint64_t index, uint64_t *out);
 
 /**
  * A snapshot of the list into `out`.
@@ -6830,6 +9017,18 @@ int32_t subetha_list_prev(subetha_handle handle, uint32_t index, uint32_t *out);
  * `out` is a valid pointer.
  */
 int32_t subetha_list_read_stats(subetha_handle handle, struct subetha_list_stats *out);
+
+/**
+ * Free what processes killed mid-operation left in the list now: each node
+ * one took and never linked or swapped out and never freed, and each value
+ * frame one took for a set. How many came back goes into `out_freed`.
+ * Attaching does the same, as does the next push into a full list once the
+ * operating system reports that a process attached to the list exited.
+ *
+ * # Safety
+ * `out_freed` is a valid pointer.
+ */
+int32_t subetha_list_reclaim(subetha_handle handle, uint64_t *out_freed);
 
 /**
  * Write the list's dirty pages to its file.
@@ -6900,6 +9099,22 @@ int32_t subetha_locale_ring_register_producer(subetha_handle handle, uint32_t *o
 int32_t subetha_locale_ring_register_consumer(subetha_handle handle, uint32_t *out);
 
 /**
+ * Give back a producer id `subetha_locale_ring_register_producer` wrote,
+ * on all three backings. The id is handed out again; the items the
+ * producer sent stay until a consumer receives them. An id no ring can
+ * issue is `SUBETHA_E_INVALID_ARGUMENT`.
+ */
+int32_t subetha_locale_ring_unregister_producer(subetha_handle handle, uint32_t producer_id);
+
+/**
+ * Give back a consumer id `subetha_locale_ring_register_consumer` wrote,
+ * on all three backings. The rings the consumer owned pass to the
+ * consumers that remain, so their items go on being received. An id no
+ * ring can issue is `SUBETHA_E_INVALID_ARGUMENT`.
+ */
+int32_t subetha_locale_ring_unregister_consumer(subetha_handle handle, uint32_t consumer_id);
+
+/**
  * Push into the live locale without waiting; the slot semantics are
  * `subetha_ring_try_push`'s.
  *
@@ -6956,13 +9171,16 @@ int32_t subetha_locale_ring_pop_wait(subetha_handle handle,
  * carrying the items in flight across. A migration to the live locale
  * is a no-op. In managed mode the locale is also what the sidecar is
  * asked for, as `subetha_locale_ring_request` asks, so the sidecar keeps
- * the ring there.
+ * the ring there. Every thread parked in a wait on the ring, in any
+ * process, wakes and looks again, since each handle's anonymous backing
+ * is its own and a move into or out of it changes what a waiter finds.
  */
 int32_t subetha_locale_ring_migrate(subetha_handle handle, uint32_t locale);
 
 /**
  * Managed mode: tell the sidecar the locale the caller wants; it migrates
- * once its hysteresis has elapsed. `SUBETHA_E_NOT_SUPPORTED` in strict
+ * once its hysteresis has elapsed, waking every waiter as
+ * `subetha_locale_ring_migrate` does. `SUBETHA_E_NOT_SUPPORTED` in strict
  * mode, where `subetha_locale_ring_migrate` is the call.
  */
 int32_t subetha_locale_ring_request(subetha_handle handle, uint32_t locale);
@@ -7188,7 +9406,7 @@ int32_t subetha_bit_vec_reset(const char *path,
 /**
  * Attach to a vector another process created at `path`. The file must
  * exist and must be at least as large as `capacity_bits` needs, or the
- * answer is `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * answer is `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -7303,7 +9521,7 @@ int32_t subetha_hll_create(const char *path,
 /**
  * Attach to a sketch another process created at `path`. The file must
  * exist and match `precision`, or the answer is
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -7497,7 +9715,7 @@ int32_t subetha_graph_flush(subetha_handle handle);
  * Create an LRU cache under `base_path`, holding `capacity` entries of
  * `key_size` and `value_size` bytes.
  *
- * Two files are made beside that prefix: the index and the recency order.
+ * One file is made beside that prefix, holding the index and the entries.
  *
  * # Safety
  * `base_path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -7510,7 +9728,7 @@ int32_t subetha_lru_create(const char *base_path,
                            subetha_handle *out);
 
 /**
- * Attach to a cache another process created under `base_path`. The files
+ * Attach to a cache another process created under `base_path`. The file
  * must exist and have been built with the same shape.
  *
  * # Safety
@@ -7524,8 +9742,8 @@ int32_t subetha_lru_open(const char *base_path,
                          subetha_handle *out);
 
 /**
- * Store `value` under `key` at the most recent end, evicting the least
- * recent entry first where the cache is full.
+ * Store `value` under `key`, marked referenced, evicting first where the
+ * cache is full and the key is new.
  *
  * `replaced` is set to true where the key was already present and its
  * value overwritten. It may be null when the caller does not care.
@@ -7542,7 +9760,7 @@ int32_t subetha_lru_put(subetha_handle handle,
                         bool *replaced);
 
 /**
- * Read the value for `key` into `value_out` without changing its recency.
+ * Read the value for `key` into `value_out`, leaving its mark as it was.
  *
  * `found` is set to whether the cache held it. When it did not, nothing
  * is written to `value_out`.
@@ -7559,8 +9777,8 @@ int32_t subetha_lru_get(subetha_handle handle,
                         bool *found);
 
 /**
- * Read the value for `key` into `value_out` and move it to the most
- * recent end.
+ * Read the value for `key` into `value_out` and mark it referenced, so
+ * eviction passes it once.
  *
  * # Safety
  * As [`subetha_lru_get`].
@@ -7573,7 +9791,7 @@ int32_t subetha_lru_get_and_touch(subetha_handle handle,
                                   bool *found);
 
 /**
- * Whether the cache holds `key`, without changing its recency.
+ * Whether the cache holds `key`, leaving its mark as it was.
  *
  * # Safety
  * `key` points to at least `key_len` bytes; `present` is a valid pointer.
@@ -7584,17 +9802,18 @@ int32_t subetha_lru_contains(subetha_handle handle,
                              bool *present);
 
 /**
- * Move `key` to the most recent end without reading its value.
+ * Mark `key` referenced, so eviction passes it once, without reading its
+ * value.
  *
- * `promoted` is set to whether the cache held it, and may be null.
+ * `touched` is set to whether the cache held it, and may be null.
  *
  * # Safety
- * `key` points to at least `key_len` bytes; `promoted` is null or valid.
+ * `key` points to at least `key_len` bytes; `touched` is null or valid.
  */
 int32_t subetha_lru_touch(subetha_handle handle,
                           const uint8_t *key,
                           uint64_t key_len,
-                          bool *promoted);
+                          bool *touched);
 
 /**
  * Drop `key`, writing its value into `value_out`.
@@ -7614,7 +9833,8 @@ int32_t subetha_lru_remove(subetha_handle handle,
                            bool *removed);
 
 /**
- * Drop the least recently used entry, writing its key and value out.
+ * Evict the entry eviction reaches first unmarked, writing its key and
+ * value out.
  *
  * `evicted` is set to whether there was anything to evict.
  *
@@ -7638,7 +9858,7 @@ int32_t subetha_lru_evict_oldest(subetha_handle handle,
 int32_t subetha_lru_read_stats(subetha_handle handle, struct subetha_lru_stats *out);
 
 /**
- * Push both of the cache's files to disk and wait for them.
+ * Push the cache's file to disk and wait for it.
  */
 int32_t subetha_lru_flush(subetha_handle handle);
 
@@ -8018,12 +10238,9 @@ int32_t subetha_umbra_clear_ext(uint8_t *pointer);
 
 /**
  * Obtain the set under `base_path` holding up to `capacity` elements of
- * `element_size` bytes: a new one starts on `strategy`, and one that
- * already exists keeps the strategy in force, which lives in a state
- * file beside the two backings and is what every handle reads.
- *
- * Both backings are created up front, so a later migration creates no
- * file while callers are attached.
+ * `element_size` bytes: a new one starts on `strategy` with no tables but
+ * its own, and one that already exists keeps the strategy in force, which
+ * lives in a state file beside its tables and is what every handle reads.
  *
  * # Safety
  * `base_path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -8055,7 +10272,9 @@ int32_t subetha_universal_open(const char *base_path,
  * Add `value` if it is not already present.
  *
  * `added` is set to true when it was added and false when the set
- * already held it. It may be null when the caller does not care.
+ * already held it; of several handles adding one value at once, in any
+ * processes, exactly one is told it was added. It may be null when the
+ * caller does not care.
  *
  * # Safety
  * `value` points to at least `value_len` bytes; `added` is null or valid.
@@ -8079,16 +10298,22 @@ int32_t subetha_universal_contains(subetha_handle handle,
 /**
  * Move the set to `strategy`, carrying every element across.
  *
- * Elements reach the target backing before the stamp changes, so a
- * reader whose stamp is unchanged was reading a complete backing
- * throughout. A failure part-way leaves the stamp untouched and the set
- * on its old backing. Migrating to the strategy already in force changes
- * nothing and does not advance the stamp.
+ * The live round is sealed first; another handle adding meanwhile runs
+ * the move to its end and adds to the round after, and the stamp moves
+ * only once every element published before the seal is copied into the
+ * next round of the other table, so a reader whose stamp is unchanged
+ * read one round throughout. Migrating to the strategy already in force
+ * changes nothing and does not advance the stamp.
+ * `SUBETHA_E_WOULD_BLOCK` when another process's move sealed the set
+ * first; that move is run to its end before this returns, and the set is
+ * on the table it chose.
  */
 int32_t subetha_universal_migrate(subetha_handle handle, uint32_t strategy);
 
 /**
- * Empty the live backing.
+ * Empty the set: it moves to the next round of its own table, which
+ * starts empty, so the stamp moves as for a migration. An element added
+ * while the clear runs is kept or dropped as a whole.
  */
 int32_t subetha_universal_clear(subetha_handle handle);
 
@@ -8101,9 +10326,19 @@ int32_t subetha_universal_clear(subetha_handle handle);
 int32_t subetha_universal_read_stats(subetha_handle handle, struct subetha_universal_stats *out);
 
 /**
- * Push both backings to disk and wait for them.
+ * Push the live table and the state file to disk and wait for them.
  */
 int32_t subetha_universal_flush(subetha_handle handle);
+
+/**
+ * Remove every file of the set under `base_path`: its state file and each
+ * table. The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `base_path` is a NUL-terminated UTF-8 string; `report` is null or a
+ * valid pointer.
+ */
+int32_t subetha_universal_unlink(const char *base_path, struct subetha_unlink_report *report);
 
 /**
  * Create a tower whose leaf at `leaf_path` holds `leaf_capacity` values
@@ -8303,7 +10538,8 @@ int32_t subetha_endpoint_registry_create(uint32_t mode, subetha_handle *out);
  * rebind reaches a caller holding an older reading.
  * The ring is taken before the registry is borrowed, and not inside that
  * borrow: a borrow of the handle table does not nest, so holding one
- * while asking for another refuses the second.
+ * while asking for another refuses the second. Each borrow is its own
+ * guarded call, so the one that fails leaves its own detail.
  */
 int32_t subetha_endpoint_bind_local(subetha_handle registry, uint64_t id, subetha_handle ring);
 
@@ -8574,8 +10810,8 @@ int32_t subetha_deque_create(const char *path,
 /**
  * Open the deque another process created at `path` as a thief: the
  * handle steals, and its push and pop return
- * `SUBETHA_E_DEQUE_NOT_OWNER`. `SUBETHA_E_RING_IO` names an absent file
- * and `SUBETHA_E_RING_LAYOUT_MISMATCH` one of another layout.
+ * `SUBETHA_E_DEQUE_NOT_OWNER`. `SUBETHA_E_IO` names an absent file
+ * and `SUBETHA_E_LAYOUT_MISMATCH` one of another layout.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout`, `options` and `out`
@@ -8710,7 +10946,7 @@ int32_t subetha_deque_unlink(const char *path, struct subetha_unlink_report *rep
  * values, `capacity` slots: an empty one is initialized when the file
  * does not exist, an existing one is attached with its entries in place.
  * A file built with another capacity or other sizes is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`. Size the table at twice the entries
+ * `SUBETHA_E_LAYOUT_MISMATCH`. Size the table at twice the entries
  * expected; the probe chain saturates past a load factor of 0.7.
  *
  * # Safety
@@ -8725,7 +10961,7 @@ int32_t subetha_hashmap_create(const char *path,
 
 /**
  * Attach to the map another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -8911,7 +11147,9 @@ int32_t subetha_hashmap_clear(subetha_handle handle);
 /**
  * Reclaim the tombstones removes left by rebuilding the table in place;
  * `out_reclaimed`, when not null, receives how many. Not safe against a
- * writer in any process; a reader may miss an entry mid-rebuild.
+ * writer in any process; a reader may miss an entry mid-rebuild. A map
+ * whose key and value take 8 bytes or fewer together holds no
+ * tombstones, and receives 0 with its table untouched.
  *
  * # Safety
  * `out_reclaimed` is null or a valid pointer.
@@ -8971,7 +11209,7 @@ int32_t subetha_hashmap_unlink(const char *path, struct subetha_unlink_report *r
  * initialized when the file does not exist, an existing one is attached
  * with its registered processes in place, so a late joiner does not
  * unregister anyone. A file built with another capacity is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -8983,7 +11221,7 @@ int32_t subetha_heartbeat_create(const char *path,
 
 /**
  * Attach to the table another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -9052,11 +11290,10 @@ int32_t subetha_heartbeat_mark_in_flight(subetha_handle handle, uint32_t slot, u
 int32_t subetha_heartbeat_clear_in_flight(subetha_handle handle, uint32_t slot, uint32_t bit);
 
 /**
- * Read the slot at `slot` into `out`, under its version so the answer is
- * never half of one write and half of another. Writes
- * `SUBETHA_HEARTBEAT_EMPTY_PID` into `out->pid` for a slot nobody holds,
- * which is not an error: a watcher walks every slot and reads the empty
- * ones as empty.
+ * Read the slot at `slot` into `out`, every field from one registration.
+ * Writes `SUBETHA_HEARTBEAT_EMPTY_PID` into `out->pid` for a slot nobody
+ * holds or whose register has not yet published, which is not an error: a
+ * watcher walks every slot and reads the empty ones as empty.
  *
  * # Safety
  * `out` is a valid pointer.
@@ -9089,7 +11326,7 @@ int32_t subetha_heartbeat_unlink(const char *path, struct subetha_unlink_report 
  * upper bounds at `boundaries`: an empty one is initialized when the
  * file does not exist, an existing one is attached with its counts in
  * place. A histogram built with other boundaries is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `boundaries` points to
@@ -9103,7 +11340,7 @@ int32_t subetha_histogram_create(const char *path,
 
 /**
  * Attach to the histogram another process created at `path`; the file
- * must exist. `SUBETHA_E_RING_IO` names an absent one.
+ * must exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `boundaries` points to
@@ -9200,7 +11437,7 @@ int32_t subetha_histogram_read_stats(subetha_handle handle, struct subetha_histo
  * at `refill_rate_per_sec`: a full bucket is initialized when the file
  * does not exist, an existing one is attached with its live token count
  * in place. A limiter built with another capacity or rate is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -9213,7 +11450,7 @@ int32_t subetha_rate_limiter_create(const char *path,
 
 /**
  * Attach to the limiter another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -9381,7 +11618,7 @@ int32_t subetha_epoch_barrier_unlink(const char *path, struct subetha_unlink_rep
  * participants: an empty one is initialized when the file does not
  * exist, an existing one is attached with its registered slots and its
  * published fence in place. A file built with another capacity is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -9439,7 +11676,10 @@ int32_t subetha_fence_clock_unregister(subetha_handle handle, uint32_t slot);
 /**
  * Step slot `slot`'s clock forward and write the new value into `out`.
  * Called as the participant does work, so what it publishes is at least
- * as late as anything it has done.
+ * as late as anything it has done. `SUBETHA_E_INVALID_ARGUMENT`, with the
+ * slot left as it was, when its logical part is already `UINT64_MAX` and
+ * the shared clock has not moved past its physical part: no reading
+ * orders after it.
  *
  * # Safety
  * `out` is a valid pointer.
@@ -9450,7 +11690,9 @@ int32_t subetha_fence_clock_tick(subetha_handle handle, uint32_t slot, struct su
  * Take `remote` into slot `slot`'s clock and write the result into
  * `out`: the later of the two, stepped, so an event that caused the
  * remote one compares below it. This is what a receiver calls with the
- * value that traveled beside a message.
+ * value that traveled beside a message. `SUBETHA_E_INVALID_ARGUMENT`,
+ * with the slot left as it was, when the logical part the merge steps is
+ * already `UINT64_MAX`, which a remote clock can carry.
  *
  * # Safety
  * `out` is a valid pointer.
@@ -9538,6 +11780,406 @@ int32_t subetha_fence_clock_flush(subetha_handle handle);
 int32_t subetha_fence_clock_unlink(const char *path, struct subetha_unlink_report *report);
 
 /**
+ * Fill `out` with the configuration an arena of `element_size` bytes
+ * aligned to `element_align` takes by default: 4 KB chunks, fanout 64,
+ * eight root slots, room for 65,536 records, 1,048,576 nodes and 1,048,576
+ * chunks, compaction once a handle's copies reach the chunks it reaches,
+ * and no shared handles.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_arena_config_default(uint64_t element_size,
+                                          uint64_t element_align,
+                                          struct subetha_fork_arena_config *out);
+
+/**
+ * Obtain the arena at `path`: an empty one is made when none is there, and
+ * an existing one is attached with everything in it. A file laid out for
+ * another configuration is a `SUBETHA_E_LAYOUT_MISMATCH`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `config` and `out` are valid
+ * pointers.
+ */
+int32_t subetha_fork_arena_create(const char *path,
+                                  const struct subetha_fork_arena_config *config,
+                                  uint32_t mode,
+                                  subetha_handle *out);
+
+/**
+ * Attach to the arena at `path`, which must exist. `SUBETHA_E_IO` names an
+ * absent file, and a file laid out for another configuration is a
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `config` and `out` are valid
+ * pointers.
+ */
+int32_t subetha_fork_arena_open(const char *path,
+                                const struct subetha_fork_arena_config *config,
+                                uint32_t mode,
+                                subetha_handle *out);
+
+/**
+ * Make the arena at `path` afresh, removing whatever was there, for a
+ * caller that knows no other handle is using it. On Windows the file must
+ * not be mapped by any handle.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `config` and `out` are valid
+ * pointers.
+ */
+int32_t subetha_fork_arena_reset(const char *path,
+                                 const struct subetha_fork_arena_config *config,
+                                 uint32_t mode,
+                                 subetha_handle *out);
+
+/**
+ * A new, empty fork handle with a record of its own, into `out`.
+ * `SUBETHA_E_ARENA_FULL` names the pool at its ceiling.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_arena_handle(subetha_handle arena, subetha_handle *out);
+
+/**
+ * A reader of the snapshot published in root slot `slot`, as a fork
+ * snapshot handle in `out`, or `SUBETHA_HANDLE_NONE` when nothing is
+ * published there. A slot holding a shared handle is refused with
+ * `SUBETHA_E_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_arena_attach(subetha_handle arena, uint64_t slot, subetha_handle *out);
+
+/**
+ * A shared fork handle of this process on the shared handle published in
+ * root slot `slot`, under a record of its own, in `out`, or
+ * `SUBETHA_HANDLE_NONE` when nothing is published there. A slot holding a
+ * snapshot is refused with `SUBETHA_E_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_arena_attach_shared(subetha_handle arena, uint64_t slot, subetha_handle *out);
+
+/**
+ * Release what dead processes held, free what nothing live reaches, and
+ * free nodes and chunks whose owner record has gone. `report` may be null.
+ *
+ * # Safety
+ * `report` is null or a valid pointer.
+ */
+int32_t subetha_fork_arena_sweep(subetha_handle arena,
+                                 struct subetha_fork_arena_sweep_report *report);
+
+/**
+ * A snapshot of the arena into `out`. The counts walk the pools, so this
+ * is a look for a caller watching what the arena retains, not a fast path.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_arena_read_stats(subetha_handle arena, struct subetha_fork_arena_stats *out);
+
+/**
+ * Remove the arena's header file at `path` and its pools' files beside it.
+ * The contract is `subetha_ring_unlink`'s.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_fork_arena_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
+ * The elements this handle holds, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_handle_len(subetha_handle handle, uint64_t *out);
+
+/**
+ * Copy element `index` into `out`, at least `element_size` bytes, its
+ * length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` at or past the length.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_fork_handle_get(subetha_handle handle,
+                                uint64_t index,
+                                uint8_t *out,
+                                size_t cap,
+                                size_t *out_len);
+
+/**
+ * Copy the `count` elements from `start` into the caller's own array, the
+ * element at `start + i` into `out + i * stride`, stopping at the length,
+ * and report how many it read. `SUBETHA_E_OUT_OF_BOUNDS` when `start` is
+ * at or past the length.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes; `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_fork_handle_read_range(subetha_handle handle,
+                                       uint64_t start,
+                                       uint8_t *out,
+                                       size_t stride,
+                                       size_t count,
+                                       size_t *out_done);
+
+/**
+ * Overwrite element `index` with `data`, exactly `element_size` bytes.
+ * Only this handle sees the write: anything on the path it shares with a
+ * fork is copied first. `SUBETHA_E_OUT_OF_BOUNDS` at or past the length.
+ *
+ * # Safety
+ * `data` points to `len` readable bytes.
+ */
+int32_t subetha_fork_handle_set(subetha_handle handle,
+                                uint64_t index,
+                                const uint8_t *data,
+                                size_t len);
+
+/**
+ * Append `data`, exactly `element_size` bytes, as one element, its index
+ * into `out_index` when that is not null. `SUBETHA_E_ARENA_FULL` names the
+ * pool at its ceiling.
+ *
+ * # Safety
+ * `data` points to `len` readable bytes; `out_index` is null or a valid
+ * pointer.
+ */
+int32_t subetha_fork_handle_push(subetha_handle handle,
+                                 const uint8_t *data,
+                                 size_t len,
+                                 uint64_t *out_index);
+
+/**
+ * Append `count` elements of `len` bytes each from the caller's own array,
+ * the one at `items + i * stride`. One handle lookup and one panic guard
+ * for the run; the batch stops at the first refusal and reports how many
+ * landed.
+ *
+ * # Safety
+ * `items` addresses `count * stride` readable bytes; `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_fork_handle_push_many(subetha_handle handle,
+                                      const uint8_t *items,
+                                      size_t stride,
+                                      size_t len,
+                                      size_t count,
+                                      size_t *out_done);
+
+/**
+ * Remove the last element into `out`, at least `element_size` bytes, its
+ * length into `out_len`. `SUBETHA_E_RING_EMPTY` when the handle holds no
+ * element.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_fork_handle_pop(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Keep the first `len` elements. A longer `len` changes nothing.
+ */
+int32_t subetha_fork_handle_truncate(subetha_handle handle, uint64_t len);
+
+/**
+ * Split this handle into two that hold the same elements, by one 16-byte
+ * swap, the second as a new fork handle in `out`. Nothing is copied until
+ * either writes, and neither sees what the other writes after this.
+ * `SUBETHA_E_ARENA_FULL` names the pool at its ceiling.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_handle_fork(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Stop writing: what this handle holds becomes a fork snapshot in `out`,
+ * which others can read, thaw and publish. The fork handle is used up and
+ * every later call on it but its destroy fails with
+ * `SUBETHA_E_INVALID_HANDLE`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_handle_freeze(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Turn this handle into a shared fork handle in `out`, in an arena made
+ * with `shared` set. The fork handle is used up and every later call on it
+ * but its destroy fails with `SUBETHA_E_INVALID_HANDLE`. In an arena made
+ * without `shared` the call is refused with `SUBETHA_E_INVALID_ARGUMENT`
+ * and the fork handle is kept.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_handle_share(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Take elements `start` up to `end` of the fork handle `from`, of the same
+ * arena, as this handle's own; both must hold `end` elements. Each chunk's
+ * part of the range is copied into a chunk this handle owns.
+ *
+ * The source is taken before this handle is borrowed, and not inside that
+ * borrow: a borrow of the handle table does not nest, so holding one while
+ * asking for another refuses the second. Each borrow is its own guarded
+ * call, so the one that fails leaves its own detail.
+ */
+int32_t subetha_fork_handle_merge(subetha_handle handle,
+                                  subetha_handle from,
+                                  uint64_t start,
+                                  uint64_t end);
+
+/**
+ * Copy what this handle reaches into nodes and chunks of a fresh record,
+ * so ancestors nothing else keeps are freed. A handle does this on its
+ * own at `compact_percent`; this is the same now.
+ */
+int32_t subetha_fork_handle_compact(subetha_handle handle);
+
+/**
+ * The elements this snapshot holds, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_snapshot_len(subetha_handle handle, uint64_t *out);
+
+/**
+ * Copy element `index` into `out`, at least `element_size` bytes, its
+ * length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` at or past the length.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_fork_snapshot_get(subetha_handle handle,
+                                  uint64_t index,
+                                  uint8_t *out,
+                                  size_t cap,
+                                  size_t *out_len);
+
+/**
+ * Copy the `count` elements from `start` into the caller's own array, as
+ * `subetha_fork_handle_read_range` does.
+ *
+ * # Safety
+ * `out` addresses `count * stride` writable bytes; `out_done` is a valid
+ * pointer.
+ */
+int32_t subetha_fork_snapshot_read_range(subetha_handle handle,
+                                         uint64_t start,
+                                         uint8_t *out,
+                                         size_t stride,
+                                         size_t count,
+                                         size_t *out_done);
+
+/**
+ * A writable fork handle starting from this snapshot, under a record of
+ * its own, in `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_fork_snapshot_thaw(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Publish this snapshot in root slot `slot`, where any process attaches to
+ * it. The slot holds it until the next publish there, past this handle's
+ * destroy.
+ */
+int32_t subetha_fork_snapshot_publish(subetha_handle handle, uint64_t slot);
+
+/**
+ * The elements the shared handle holds, into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_shared_fork_handle_len(subetha_handle handle, uint64_t *out);
+
+/**
+ * Copy element `index` into `out`, at least `element_size` bytes, its
+ * length into `out_len`, without waiting on a writer.
+ * `SUBETHA_E_OUT_OF_BOUNDS` at or past the length.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_shared_fork_handle_get(subetha_handle handle,
+                                       uint64_t index,
+                                       uint8_t *out,
+                                       size_t cap,
+                                       size_t *out_len);
+
+/**
+ * Overwrite element `index` with `data`, exactly `element_size` bytes, for
+ * every handle on these elements. `SUBETHA_E_OUT_OF_BOUNDS` at or past the
+ * length.
+ *
+ * # Safety
+ * `data` points to `len` readable bytes.
+ */
+int32_t subetha_shared_fork_handle_set(subetha_handle handle,
+                                       uint64_t index,
+                                       const uint8_t *data,
+                                       size_t len);
+
+/**
+ * Append `data`, exactly `element_size` bytes, as one element, its index
+ * into `out_index` when that is not null. `SUBETHA_E_ARENA_FULL` names the
+ * pool at its ceiling.
+ *
+ * # Safety
+ * `data` points to `len` readable bytes; `out_index` is null or a valid
+ * pointer.
+ */
+int32_t subetha_shared_fork_handle_push(subetha_handle handle,
+                                        const uint8_t *data,
+                                        size_t len,
+                                        uint64_t *out_index);
+
+/**
+ * A fork handle in `out` holding what the shared handle held once every
+ * write in flight had finished; the shared handle goes on.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_shared_fork_handle_fork(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Another shared fork handle on the same elements, under a record of its
+ * own, in `out`, for another thread.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_shared_fork_handle_share_again(subetha_handle handle, subetha_handle *out);
+
+/**
+ * Publish the shared handle in root slot `slot`, where another process
+ * takes a handle on it with `subetha_fork_arena_attach_shared`.
+ */
+int32_t subetha_shared_fork_handle_publish(subetha_handle handle, uint64_t slot);
+
+/**
+ * Copy into the shared record what its ancestors own and it reaches, so
+ * ancestors nothing else holds are freed. Writers go on throughout.
+ */
+int32_t subetha_shared_fork_handle_compact(subetha_handle handle);
+
+/**
  * Obtain the lazy value at `path`, holding `value_bytes`: an unclaimed
  * one is initialized when the file does not exist, and an existing one
  * is attached in whatever state it stands.
@@ -9565,7 +12207,8 @@ int32_t subetha_lazy_open(const char *path, size_t value_bytes, uint32_t mode, s
  *
  * One caller wins. Every other is told it did not, whether because
  * another claim stands or because the value is already published, and
- * reads the value with `subetha_lazy_wait` or `subetha_lazy_try_get`.
+ * reads the value with `subetha_lazy_try_get` once it is published. A
+ * claim whose process is gone is taken over by this call.
  *
  * # Safety
  * `out_won` is a valid pointer.
@@ -9591,33 +12234,6 @@ int32_t subetha_lazy_publish(subetha_handle handle, uint32_t pid, const uint8_t 
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
  */
 int32_t subetha_lazy_try_get(subetha_handle handle, uint8_t *out, size_t cap, size_t *out_len);
-
-/**
- * Wait for the published value into `out`, giving up after
- * `timeout_ms`.
- *
- * `SUBETHA_E_TIMEOUT` when the deadline passes with a live claim still
- * outstanding, and `SUBETHA_E_LAZY_CLAIMANT_GONE` as soon as the claim
- * belongs to a process that has died, since no deadline is long enough
- * for a publish that will never come.
- *
- * # Safety
- * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
- */
-int32_t subetha_lazy_wait(subetha_handle handle,
-                          int64_t timeout_ms,
-                          uint8_t *out,
-                          size_t cap,
-                          size_t *out_len);
-
-/**
- * Free a claim whose process is gone, and write whether one was freed
- * into `out_freed`. A claim held by a live process is left alone.
- *
- * # Safety
- * `out_freed` is null or a valid pointer.
- */
-int32_t subetha_lazy_reclaim(subetha_handle handle, bool *out_freed);
 
 /**
  * A snapshot of the value into `out`. The state races every claim and
@@ -9668,7 +12284,7 @@ int32_t subetha_shared_arc_create(const char *path,
  * Attach to the value another process created at `path`, whose region
  * must be `value_bytes` long, and take a holder slot. A backing built
  * for another length or another holder count is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10180,7 +12796,7 @@ int32_t subetha_transports_available(bool *out);
  * `fan_out_threshold` and `fan_in_threshold`: an empty one is initialized
  * when the file does not exist, an existing one is attached with its
  * counts in place. A map built for another node count is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10208,7 +12824,7 @@ int32_t subetha_topology_reset(const char *path,
 
 /**
  * Attach to the map another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10268,7 +12884,7 @@ int32_t subetha_topology_read_stats(subetha_handle handle, struct subetha_topolo
  * Obtain the waker at `path` holding `capacity` parks: an empty one is
  * initialized when the file does not exist, an existing one is attached
  * with its parked slots in place. A file built with another capacity is
- * a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10373,7 +12989,7 @@ int32_t subetha_waker_unlink(const char *path, struct subetha_unlink_report *out
  * Obtain the table at `path` with `capacity` slots: an empty one is laid
  * out when the file does not exist, an existing one is attached with its
  * claims in place, so a late joiner does not release anyone. A file
- * built with another capacity is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * built with another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10385,7 +13001,7 @@ int32_t subetha_holders_create(const char *path,
 
 /**
  * Attach to the table another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -10598,163 +13214,10 @@ int32_t subetha_ordered_flush(subetha_handle handle,
 int32_t subetha_ordered_read_stats(subetha_handle handle, struct subetha_ordered_stats *out);
 
 /**
- * Obtain the lease at `path` over a payload of `payload_size` bytes,
- * initialized with the `len` bytes at `initial` when the file does not
- * yet exist. An existing lease is attached with its owner and term in
- * place and `initial` goes unused. A region built for another payload
- * size is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `initial` points to `len`
- * readable bytes; `out` is a valid pointer.
- */
-int32_t subetha_owner_lease_create(const char *path,
-                                   const uint8_t *initial,
-                                   size_t len,
-                                   uint32_t payload_size,
-                                   uint32_t mode,
-                                   subetha_handle *out);
-
-/**
- * Attach to the lease another process created at `path`; the file must
- * exist and must declare `payload_size`. `SUBETHA_E_RING_IO` names an
- * absent file.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_owner_lease_open(const char *path,
-                                 uint32_t payload_size,
-                                 uint32_t mode,
-                                 subetha_handle *out);
-
-/**
- * Truncate the file at `path` and lay out an unheld lease there,
- * stripping whatever owner and term a live holder has.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `initial` points to `len`
- * readable bytes; `out` is a valid pointer.
- */
-int32_t subetha_owner_lease_reset(const char *path,
-                                  const uint8_t *initial,
-                                  size_t len,
-                                  uint32_t payload_size,
-                                  uint32_t mode,
-                                  subetha_handle *out);
-
-/**
- * Try to take the lease for `pid`, and write whether it was taken into
- * `out_acquired`. It is taken when nobody holds it, when `pid` is below
- * the current holder's and so preempts it, or when the holder's
- * heartbeat has fallen more than `grace_epochs` behind the global epoch.
- * A caller that already holds it is told so rather than refused.
- *
- * # Safety
- * `out_acquired` is a valid pointer.
- */
-int32_t subetha_owner_lease_try_acquire(subetha_handle handle,
-                                        uint32_t pid,
-                                        uint64_t grace_epochs,
-                                        bool *out_acquired);
-
-/**
- * Give the lease up, and write whether `pid` was holding it into
- * `out_released`.
- *
- * # Safety
- * `out_released` is null or a valid pointer.
- */
-int32_t subetha_owner_lease_release(subetha_handle handle, uint32_t pid, bool *out_released);
-
-/**
- * Copy the payload into `out`, at least `payload_size` bytes, and its
- * length into `out_len`. `SUBETHA_E_NOT_OWNER` when `pid` does not hold
- * the lease, in which case `out` is untouched.
- *
- * # Safety
- * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
- */
-int32_t subetha_owner_lease_read(subetha_handle handle,
-                                 uint32_t pid,
-                                 uint8_t *out,
-                                 size_t cap,
-                                 size_t *out_len);
-
-/**
- * Overwrite the payload with the `len` bytes at `data`, at most
- * `payload_size` of them, under the version so a reader never sees half
- * of each value. `SUBETHA_E_NOT_OWNER` when `pid` does not hold the
- * lease, in which case nothing is written.
- *
- * # Safety
- * `data` points to `len` readable bytes.
- */
-int32_t subetha_owner_lease_write(subetha_handle handle,
-                                  uint32_t pid,
-                                  const uint8_t *data,
-                                  size_t len);
-
-/**
- * Refresh the holder's heartbeat, and write whether `pid` still holds
- * the lease into `out_still_owner`. A holder calls this faster than the
- * epoch is ticked, or the grace window expires under it.
- *
- * # Safety
- * `out_still_owner` is null or a valid pointer.
- */
-int32_t subetha_owner_lease_beat(subetha_handle handle, uint32_t pid, bool *out_still_owner);
-
-/**
- * Advance the global epoch and write it into `out_epoch`. The grace
- * window is measured against this, so a stale holder is only detected
- * once something ticks it; whatever does so sets how quickly that
- * happens.
- *
- * # Safety
- * `out_epoch` is null or a valid pointer.
- */
-int32_t subetha_owner_lease_tick_epoch(subetha_handle handle, uint64_t *out_epoch);
-
-/**
- * A snapshot of the lease into `out`.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_owner_lease_read_stats(subetha_handle handle,
-                                       struct subetha_owner_lease_stats *out);
-
-/**
- * Write the lease's page to its file.
- */
-int32_t subetha_owner_lease_flush(subetha_handle handle);
-
-/**
- * Remove the lease's file at `path`. The contract is
- * `subetha_ring_unlink`'s.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
- * pointer.
- */
-int32_t subetha_owner_lease_unlink(const char *path, struct subetha_unlink_report *report);
-
-/**
- * This process's id, which is what a lease is held by. A C caller can
- * reach its own platform's call for this; it is here so a program using
- * the ABI needs nothing else to work the lease.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_current_pid(uint32_t *out);
-
-/**
  * Obtain the stack at `path`: an empty one is initialized when the file
  * does not exist, and an existing one is attached with its entries in
  * place. A file built with another capacity or layout is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`. `capacity` is at least 1;
+ * `SUBETHA_E_LAYOUT_MISMATCH`. `capacity` is at least 1;
  * `scan_interval_us` in the options is ignored, the stack has no sidecar.
  *
  * # Safety
@@ -10770,8 +13233,8 @@ int32_t subetha_stack_create(const char *path,
 /**
  * Attach to the stack another process created at `path`; the file must
  * exist, which is what tells this apart from `subetha_stack_create`.
- * `SUBETHA_E_RING_IO` names an absent file and
- * `SUBETHA_E_RING_LAYOUT_MISMATCH` one of another shape.
+ * `SUBETHA_E_IO` names an absent file and
+ * `SUBETHA_E_LAYOUT_MISMATCH` one of another shape.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout`, `options` and `out`
@@ -10969,7 +13432,8 @@ int32_t subetha_pubsub_create_shm(const char *name,
 
 /**
  * Attach to a pub/sub ring another process created in named shared
- * memory; the namespace must match the creator's.
+ * memory; the namespace must match the creator's. A ring created with
+ * another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -11134,7 +13598,7 @@ int32_t subetha_pubsub_unlink_position(const char *position_path,
  * empty one is initialized when the file does not exist, an existing one
  * is attached with its allocated slots and free list in place, so indexes
  * other processes hold keep resolving. A file built with another capacity
- * or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * or layout is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -11148,7 +13612,7 @@ int32_t subetha_region_create(const char *path,
 
 /**
  * Attach to the region another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -11263,7 +13727,7 @@ int32_t subetha_region_unlink(const char *path, struct subetha_unlink_report *re
  * Obtain the sampler at `path` holding `capacity` records: an empty one
  * is initialized when the file does not exist, an existing one is
  * attached with its sample in place. A sampler built with another
- * capacity is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -11275,7 +13739,7 @@ int32_t subetha_reservoir_create(const char *path,
 
 /**
  * Attach to the sampler another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -11416,7 +13880,8 @@ int32_t subetha_ring_create_shm(const char *name,
 /**
  * Attach to a ring another process created in named shared memory. The
  * attach makes nothing: a ring that is not there, including one created
- * under another namespace, fails with `SUBETHA_E_RING_IO`.
+ * under another namespace, fails with `SUBETHA_E_RING_IO`, and one created
+ * with another capacity with `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid
@@ -11449,17 +13914,23 @@ int32_t subetha_ring_register_consumer(subetha_handle handle, uint32_t *out);
 
 /**
  * Give a producer id back. The ring re-morphs to the live peer counts.
+ * An id no ring can issue is `SUBETHA_E_INVALID_ARGUMENT`.
  */
 int32_t subetha_ring_unregister_producer(subetha_handle handle, uint32_t producer_id);
 
 /**
- * Give a consumer id back. The ring re-morphs to the live peer counts.
+ * Give a consumer id back. The ring re-morphs to the live peer counts,
+ * and the rings the consumer owned pass to the consumers that remain,
+ * which wake if they are waiting. An id no ring can issue is
+ * `SUBETHA_E_INVALID_ARGUMENT`.
  */
 int32_t subetha_ring_unregister_consumer(subetha_handle handle, uint32_t consumer_id);
 
 /**
  * Push `len` bytes from `data` without waiting. `SUBETHA_E_RING_FULL` when
- * there is no room; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` above the slot.
+ * there is no room; `SUBETHA_E_RING_PAYLOAD_TOO_LARGE` above
+ * `SUBETHA_RING_PLAIN_ITEM_BYTES`, or above `SUBETHA_RING_PAYLOAD_MAX` in
+ * the Vyukov shape or on a ring built with stamps.
  *
  * # Safety
  * `data` points to `len` readable bytes.
@@ -11563,8 +14034,7 @@ int32_t subetha_ring_pop_wait(subetha_handle handle,
  * Pop on a stamped ring, also yielding the item's stamp into `out_stamp`,
  * so a consumer can check the order it paid for instead of trusting it.
  * Otherwise `subetha_ring_try_pop`. `SUBETHA_E_RING_NOT_STAMPED` on a ring
- * built without stamps; under a merge mode `SUBETHA_E_RING_NOT_DRAINER`
- * while another consumer holds the drainer lease.
+ * built without stamps.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` and `out_stamp` are
@@ -11700,9 +14170,12 @@ int32_t subetha_ring_send_frame_wait(subetha_handle handle,
  * carries its own length, unlike a slot. A frame larger than `cap` is not
  * lost: it is kept for this consumer id, the call returns
  * `SUBETHA_E_BUFFER_TOO_SMALL` with the size needed in `out_len`, and the
- * next call for the same consumer with room yields it. Not available on
- * a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY` when there is
- * nothing to take.
+ * next call for the same consumer with room yields it. A plain item next
+ * for this consumer, on the ring or held by `subetha_ring_recv_any`, stays
+ * where it is and the call returns `SUBETHA_E_NOT_A_FRAME`; a frame that
+ * fails its checks is taken off and refused with `SUBETHA_E_RING_IO`. Not
+ * available on a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY`
+ * when there is nothing to take.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -11726,6 +14199,49 @@ int32_t subetha_ring_recv_frame_wait(subetha_handle handle,
                                      size_t cap,
                                      size_t *out_len,
                                      int64_t timeout_ms);
+
+/**
+ * Receive the next item, a plain item or a frame, into `out`: its length
+ * into `out_len` and its kind, one of the `SUBETHA_RING_ITEM_` constants,
+ * into `out_kind`. A plain item's bytes are its slot's payload,
+ * `SUBETHA_RING_PLAIN_ITEM_BYTES` of them in a shape built of
+ * single-producer cores and `SUBETHA_RING_PAYLOAD_MAX` in the Vyukov shape;
+ * a frame's are the bytes it was sent with. An item larger than `cap` is
+ * kept for this consumer id as `subetha_ring_recv_frame` keeps a frame:
+ * the call returns `SUBETHA_E_BUFFER_TOO_SMALL` with the size needed in
+ * `out_len` and the kind in `out_kind`, and the next receive for the same
+ * consumer with room yields it; `subetha_ring_recv_frame` refuses a held
+ * plain item with `SUBETHA_E_NOT_A_FRAME` and keeps it. A frame that fails
+ * its checks is taken off and refused with `SUBETHA_E_RING_IO`. Not
+ * available on a ring built with ordering stamps. `SUBETHA_E_RING_EMPTY`
+ * when there is nothing to take.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` and `out_kind` are valid
+ * pointers.
+ */
+int32_t subetha_ring_recv_any(subetha_handle handle,
+                              uint32_t consumer_id,
+                              uint8_t *out,
+                              size_t cap,
+                              size_t *out_len,
+                              uint32_t *out_kind);
+
+/**
+ * `subetha_ring_recv_any`, parking until an item arrives or `timeout_ms`
+ * elapses; the waiting contract is `subetha_ring_pop_wait`'s.
+ *
+ * # Safety
+ * `out` points to `cap` writable bytes; `out_len` and `out_kind` are valid
+ * pointers.
+ */
+int32_t subetha_ring_recv_any_wait(subetha_handle handle,
+                                   uint32_t consumer_id,
+                                   uint8_t *out,
+                                   size_t cap,
+                                   size_t *out_len,
+                                   uint32_t *out_kind,
+                                   int64_t timeout_ms);
 
 /**
  * Remove every name a shared-memory ring under `name` holds, so no later
@@ -11912,233 +14428,10 @@ int32_t subetha_test_ring_trace_dump(size_t ring_index, size_t limit);
 #endif
 
 /**
- * Obtain the lock at `path`: an empty one is initialized when the file
- * does not exist, an existing one is attached with whatever holds are
- * live, so a caller arriving while another process holds the write lock
- * does not clear it.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_rwlock_create(const char *path, uint32_t mode, subetha_handle *out);
-
-/**
- * Attach to the lock another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_rwlock_open(const char *path, uint32_t mode, subetha_handle *out);
-
-/**
- * Truncate the file at `path` and initialize an unheld lock there,
- * discarding whatever a live holder owns.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_rwlock_reset(const char *path, uint32_t mode, subetha_handle *out);
-
-/**
- * Take a hold for reading without waiting, and write a handle naming it
- * into `out`. `SUBETHA_E_WOULD_BLOCK` while a writer holds the lock or
- * is waiting for it, which is what stops a stream of readers starving a
- * writer.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_try_read(subetha_handle handle, uint64_t *out);
-
-/**
- * Take a hold for writing without waiting, and write a handle naming it
- * into `out`. `SUBETHA_E_WOULD_BLOCK` while anyone holds the lock at
- * all.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_try_write(subetha_handle handle, uint64_t *out);
-
-/**
- * `subetha_rwlock_try_read`, waiting up to `timeout_ms` for the lock;
- * `SUBETHA_WAIT_FOREVER` waits without a deadline.
- * `SUBETHA_E_TIMEOUT` when the wait elapses and `SUBETHA_E_DESTROYED`
- * when the lock's handle is destroyed under it.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_read(subetha_handle handle, int64_t timeout_ms, uint64_t *out);
-
-/**
- * `subetha_rwlock_try_write`, waiting up to `timeout_ms` for the lock.
- * The contract is `subetha_rwlock_read`'s, and for as long as this waits
- * it counts in `waiting_writers`, so readers arriving after it are
- * refused and it takes the lock ahead of them.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_write(subetha_handle handle, int64_t timeout_ms, uint64_t *out);
-
-/**
- * Whether `token` names a hold taken for reading or for writing:
- * `SUBETHA_LOCK_READ` or `SUBETHA_LOCK_WRITE`. A token that names no
- * live hold is `SUBETHA_E_INVALID_ARGUMENT`, so this also answers
- * whether a token is still good.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_hold_kind(subetha_handle handle, uint64_t token, uint32_t *out);
-
-/**
- * A snapshot of the lock into `out`. Every count races an acquire or a
- * release in some process, so it is a diagnostic rather than something
- * to branch on.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_rwlock_read_stats(subetha_handle handle, struct subetha_rwlock_stats *out);
-
-/**
- * Give the lock back and close this hold's handle, which names nothing
- * afterward. Another process waiting on the lock is free to take it as
- * soon as this returns.
- *
- * This is the call to use to unlock. `subetha_handle_destroy` on a hold
- * does the same thing to the caller's eye, but pays a process-wide
- * barrier for this one handle where this call pays one for a batch of
- * them - about 331 ns against about 5 ns on an idle process, and
- * 5.90 us against the same 5 ns once other threads are running. A lock
- * taken and released in a loop should not be paying that.
- */
-int32_t subetha_rwlock_unlock(subetha_handle handle, uint64_t token);
-
-/**
- * Write the lock's page to its file.
- */
-int32_t subetha_rwlock_flush(subetha_handle handle);
-
-/**
- * Remove the lock's file at `path`. The contract is
- * `subetha_ring_unlink`'s.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
- * pointer.
- */
-int32_t subetha_rwlock_unlink(const char *path, struct subetha_unlink_report *report);
-
-/**
- * Create the semaphore at `path` with `initial` permits available and
- * `max_permits` as the ceiling a release may not push the count past.
- * `initial` above `max_permits` is refused. The three backing files are
- * initialized, so an existing semaphore at the same path is set back to
- * `initial`.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_semaphore_create(const char *path,
-                                 uint32_t initial,
-                                 uint32_t max_permits,
-                                 uint32_t mode,
-                                 subetha_handle *out);
-
-/**
- * Attach to the semaphore another process created at `path`, with the
- * same `max_permits` the creator used; the backing files must exist.
- * `SUBETHA_E_RING_IO` names an absent file.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
- */
-int32_t subetha_semaphore_open(const char *path,
-                               uint32_t max_permits,
-                               uint32_t mode,
-                               subetha_handle *out);
-
-/**
- * Take a permit without waiting, and write the token naming it into
- * `out`. `SUBETHA_E_WOULD_BLOCK` when no permit is available.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_semaphore_try_acquire(subetha_handle handle, uint64_t *out);
-
-/**
- * `subetha_semaphore_try_acquire`, waiting up to `timeout_ms` for a
- * permit; `SUBETHA_WAIT_FOREVER` waits without a deadline.
- * `SUBETHA_E_TIMEOUT` when the wait elapses and `SUBETHA_E_DESTROYED`
- * when the semaphore's handle is destroyed under it. The caller counts
- * among the waiters while it waits, so a release from any process
- * advances the wakeup generation.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_semaphore_acquire(subetha_handle handle, int64_t timeout_ms, uint64_t *out);
-
-/**
- * Give the permit `token` names back. Another process waiting on the
- * semaphore is free to take it as soon as this returns, and the token
- * names nothing afterward.
- *
- * A token given back twice is refused rather than returning a permit the
- * semaphore never lent, and so is a token from a permit that ended whose
- * slot has since been taken by another.
- */
-int32_t subetha_semaphore_release(subetha_handle handle, uint64_t token);
-
-/**
- * Whether `token` still names a permit this semaphore has lent.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_semaphore_holds(subetha_handle handle, uint64_t token, bool *out);
-
-/**
- * A snapshot of the semaphore into `out`. Every count races an acquire
- * or a release in some process, so it is a diagnostic rather than
- * something to branch on.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_semaphore_read_stats(subetha_handle handle, struct subetha_semaphore_stats *out);
-
-/**
- * Permits this handle has lent and not had back, which a caller reads
- * to find a leak: it should return to zero once every token taken has
- * been released.
- *
- * # Safety
- * `out` is a valid pointer.
- */
-int32_t subetha_semaphore_held(subetha_handle handle, uint64_t *out);
-
-/**
- * Remove the semaphore's three files at `path`: `<path>.count.bin`,
- * `<path>.wakeup.bin` and `<path>.waiters.bin`. The contract is
- * `subetha_ring_unlink`'s, and the report counts all three.
- *
- * # Safety
- * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
- * pointer.
- */
-int32_t subetha_semaphore_unlink(const char *path, struct subetha_unlink_report *report);
-
-/**
  * Obtain the slab at `path` for `capacity` records of `layout`: an empty
  * one is initialized when the file does not exist, an existing one is
  * attached with its records in place. A file built with another capacity
- * or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * or layout is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -12152,7 +14445,7 @@ int32_t subetha_slab_create(const char *path,
 
 /**
  * Attach to the slab another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * exist. `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -12197,8 +14490,10 @@ int32_t subetha_slab_reset(const char *path,
 /**
  * Copy the record at `index` into `out`, at least `element_size` bytes,
  * its length into `out_len`; a slot nothing has written reads as zeros.
- * The copy is taken under the slot's SeqLock, so it is never torn.
- * `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the capacity.
+ * The copy is checked against the slot's head and retried only when a
+ * write landed during it, so it is never torn and never waits on a
+ * writer. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the
+ * capacity.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -12210,10 +14505,10 @@ int32_t subetha_slab_get(subetha_handle handle,
                          size_t *out_len);
 
 /**
- * Write `data`, exactly `element_size` bytes, at `index` under the slot's
- * SeqLock. One writer per slot: two writers on the same slot race, and
- * serializing them is the caller's contract. `SUBETHA_E_OUT_OF_BOUNDS`
- * when `index` is at or past the capacity.
+ * Write `data`, exactly `element_size` bytes, at `index`: into the slot's
+ * idle buffer, made current with one compare-and-swap of its head.
+ * Writers of one slot take its claim in turn and each lands whole.
+ * `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at or past the capacity.
  *
  * # Safety
  * `data` points to `len` readable bytes.
@@ -12221,8 +14516,8 @@ int32_t subetha_slab_get(subetha_handle handle,
 int32_t subetha_slab_set(subetha_handle handle, uint64_t index, const uint8_t *data, size_t len);
 
 /**
- * The version word of slot `index` into `out`: twice the writes the slot
- * has taken, odd while a writer holds it.
+ * The version of slot `index` into `out`: twice the writes the slot has
+ * taken, odd while a writer holds it.
  *
  * # Safety
  * `out` is a valid pointer.
@@ -12407,10 +14702,17 @@ int32_t subetha_spsc_unlink(const char *base_path, struct subetha_unlink_report 
 int32_t subetha_spsc_notifier(subetha_handle ring, subetha_handle *out);
 
 /**
- * Obtain the vec at `path` for `capacity` elements of `layout`: an empty
- * one is initialized when the file does not exist, an existing one is
- * attached with its elements in place. A file built with another
- * capacity or layout is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * Obtain the vec at `path` for `capacity` elements of `layout` and a
+ * writer table of `writers` entries: an empty one is initialized when the
+ * file does not exist, an existing one is attached with its elements in
+ * place. A file built with another capacity, writer table or layout is a
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
+ *
+ * `writers` is how many entries the writer table holds: one per handle
+ * that writes the vec at the same time. A handle past the table's size
+ * writes all the same; if its process dies without destroying it, the vec
+ * keeps working as though that process still wrote, which is correct but
+ * slower, until it is reset.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -12418,13 +14720,15 @@ int32_t subetha_spsc_notifier(subetha_handle ring, subetha_handle *out);
  */
 int32_t subetha_vec_create(const char *path,
                            uint32_t capacity,
+                           uint32_t writers,
                            const struct subetha_element_layout *layout,
                            uint32_t mode,
                            subetha_handle *out);
 
 /**
- * Attach to the vec another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent file.
+ * Attach to the vec another process created at `path`, with the capacity,
+ * writer table and layout it was created with; the file must exist.
+ * `SUBETHA_E_IO` names an absent file.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -12432,6 +14736,7 @@ int32_t subetha_vec_create(const char *path,
  */
 int32_t subetha_vec_open(const char *path,
                          uint32_t capacity,
+                         uint32_t writers,
                          const struct subetha_element_layout *layout,
                          uint32_t mode,
                          subetha_handle *out);
@@ -12447,6 +14752,7 @@ int32_t subetha_vec_open(const char *path,
  */
 int32_t subetha_vec_open_read_only(const char *path,
                                    uint32_t capacity,
+                                   uint32_t writers,
                                    const struct subetha_element_layout *layout,
                                    uint32_t mode,
                                    subetha_handle *out);
@@ -12462,6 +14768,7 @@ int32_t subetha_vec_open_read_only(const char *path,
  */
 int32_t subetha_vec_reset(const char *path,
                           uint32_t capacity,
+                          uint32_t writers,
                           const struct subetha_element_layout *layout,
                           uint32_t mode,
                           subetha_handle *out);
@@ -12532,8 +14839,9 @@ int32_t subetha_vec_pop_back(subetha_handle handle, uint8_t *out, size_t cap, si
 
 /**
  * Copy the element at `index` into `out`, at least `element_size` bytes,
- * its length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is at
- * or past the length.
+ * its length into `out_len`. `SUBETHA_E_OUT_OF_BOUNDS` when `index` holds
+ * no element: at or past the length, or below it at a hole, a slot a pop
+ * took, or at a slot a push has reserved and not yet written.
  *
  * # Safety
  * `out` points to `cap` writable bytes; `out_len` is a valid pointer.
@@ -12545,9 +14853,9 @@ int32_t subetha_vec_get(subetha_handle handle,
                         size_t *out_len);
 
 /**
- * Overwrite the element at `index`, below the length, with `data`,
- * exactly `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` when `index` is
- * at or past the length.
+ * Overwrite the element at `index` with `data`, exactly `element_size`
+ * bytes, by one compare-and-swap on its slot. `SUBETHA_E_OUT_OF_BOUNDS`
+ * when `index` holds no element, as for `subetha_vec_get`.
  *
  * # Safety
  * `data` points to `len` readable bytes.
@@ -12555,10 +14863,11 @@ int32_t subetha_vec_get(subetha_handle handle,
 int32_t subetha_vec_set(subetha_handle handle, uint64_t index, const uint8_t *data, size_t len);
 
 /**
- * Empty the vec for every handle: the length goes to zero and the next
- * push lands at index zero. Slot bytes stay in place, unreachable by
- * index. Not safe against a push or a pop running in any process.
- * `SUBETHA_E_READ_ONLY` on a handle opened read-only.
+ * Empty the vec for every handle by one swap of its top word: the length
+ * goes to zero and the next push lands at index zero. A push or a pop
+ * racing it in any process lands before it, a pushed element then going
+ * with the rest, or after it. Slot bytes stay in place, unreachable by
+ * index. `SUBETHA_E_READ_ONLY` on a handle opened read-only.
  */
 int32_t subetha_vec_clear(subetha_handle handle);
 
@@ -12588,7 +14897,7 @@ int32_t subetha_vec_unlink(const char *path, struct subetha_unlink_report *repor
  * Obtain the chain at `path` holding `capacity` versions: an empty one is
  * initialized when the file does not exist, an existing one is attached
  * with its history in place. A chain built with another capacity is a
- * `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+ * `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -12612,7 +14921,7 @@ int32_t subetha_versioned_chain_reset(const char *path,
 
 /**
  * Attach to the chain another process created at `path`; the file must
- * exist. `SUBETHA_E_RING_IO` names an absent one.
+ * exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -12690,6 +14999,248 @@ int32_t subetha_versioned_chain_read_stats(subetha_handle handle,
                                            struct subetha_versioned_chain_stats *out);
 
 /**
+ * Obtain the index at `path` for `key_size`-byte keys and `value_size`-byte
+ * values over the epoch table `epochs` names, making it when the file does
+ * not exist and attaching to it when it does. Keys, versions and write
+ * lists live in chunk files beside `path`, named after it, of
+ * `1 << chunk_bits` slots each, 4 to 20 bits; a `chunk_bits` of zero takes
+ * `SUBETHA_VERSIONED_INDEX_CHUNK_BITS_DEFAULT`. The index keeps its own
+ * reference to the table; the calls that take tokens take them from
+ * `epochs` and no other handle.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_versioned_index_create(const char *path,
+                                       subetha_handle epochs,
+                                       size_t key_size,
+                                       size_t value_size,
+                                       uint32_t chunk_bits,
+                                       uint32_t mode,
+                                       subetha_handle *out);
+
+/**
+ * Attach to the index another process made at `path` over the epoch table
+ * `epochs` names, at the key and value sizes it was made with; the file
+ * must exist, and `SUBETHA_E_IO` names an absent one.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
+ */
+int32_t subetha_versioned_index_open(const char *path,
+                                     subetha_handle epochs,
+                                     size_t key_size,
+                                     size_t value_size,
+                                     uint32_t mode,
+                                     subetha_handle *out);
+
+/**
+ * Make `value` current at `key` in the statement holding the ticket
+ * `ticket`, whose snapshot is the pin `pin`, both tokens from the epoch
+ * table `epochs`. A second write under the same ticket replaces its own
+ * version. `SUBETHA_E_WRITE_CONFLICT` when the key's newest version was
+ * born after the pin by another epoch, which `out_conflict` receives when
+ * it is not null.
+ *
+ * # Safety
+ * `key` points to `key_len` readable bytes and `value` to `value_len`;
+ * `out_conflict` is null or a valid pointer.
+ */
+int32_t subetha_versioned_index_write(subetha_handle handle,
+                                      subetha_handle epochs,
+                                      uint64_t ticket,
+                                      uint64_t pin,
+                                      const uint8_t *key,
+                                      size_t key_len,
+                                      const uint8_t *value,
+                                      size_t value_len,
+                                      uint64_t *out_conflict);
+
+/**
+ * Delete `key` in the statement holding `ticket`, whose snapshot is `pin`:
+ * a version with no value, which a reader pinned earlier steps past.
+ * Deleting a version the ticket wrote leaves a deletion when that version
+ * superseded a value, and otherwise puts the key back as it was before the
+ * ticket wrote it. `SUBETHA_E_WRITE_CONFLICT` as for a write.
+ *
+ * # Safety
+ * `key` points to `key_len` readable bytes; `out_conflict` is null or a
+ * valid pointer.
+ */
+int32_t subetha_versioned_index_delete(subetha_handle handle,
+                                       subetha_handle epochs,
+                                       uint64_t ticket,
+                                       uint64_t pin,
+                                       const uint8_t *key,
+                                       size_t key_len,
+                                       uint64_t *out_conflict);
+
+/**
+ * Take back what `epoch` wrote to `key`: its version goes and the one it
+ * superseded is current again, and `out_voided` says whether there was
+ * one. An epoch's version is the newest on its key until the epoch
+ * publishes; once a later version supersedes it, it is history a reader
+ * may already have seen, and it stays.
+ *
+ * # Safety
+ * `key` points to `key_len` readable bytes; `out_voided` is null or a
+ * valid pointer.
+ */
+int32_t subetha_versioned_index_void(subetha_handle handle,
+                                     const uint8_t *key,
+                                     size_t key_len,
+                                     uint64_t epoch,
+                                     bool *out_voided);
+
+/**
+ * Take back everything `epoch` wrote, key by key, from the write list of
+ * the ticket holding it, reporting how many keys gave a version back
+ * through `out_voided` when that is not null. This is how the epoch of a
+ * dead ticket, which `subetha_epochs_dead_tickets` names, is taken back
+ * before `subetha_epochs_free_dead_ticket` releases its slot, and how a
+ * statement refused with `SUBETHA_E_WRITE_CONFLICT` takes back its own
+ * writes before it publishes.
+ *
+ * # Safety
+ * `out_voided` is null or a valid pointer.
+ */
+int32_t subetha_versioned_index_void_epoch(subetha_handle handle,
+                                           uint64_t epoch,
+                                           uint64_t *out_voided);
+
+/**
+ * The value of `key` the statement reading at the pin `pin` sees, into
+ * `out`, or the one its own ticket wrote when `ticket` is not zero; both
+ * tokens from `epochs`. `out_len` receives the value's size.
+ * `SUBETHA_E_MAP_KEY_ABSENT` when the statement sees no value there.
+ *
+ * # Safety
+ * `key` points to `key_len` readable bytes; `out` points to `cap`
+ * writable bytes; `out_len` is a valid pointer.
+ */
+int32_t subetha_versioned_index_get(subetha_handle handle,
+                                    subetha_handle epochs,
+                                    uint64_t ticket,
+                                    uint64_t pin,
+                                    const uint8_t *key,
+                                    size_t key_len,
+                                    uint8_t *out,
+                                    size_t cap,
+                                    size_t *out_len);
+
+/**
+ * One page of the entries the statement reading at the pin `pin` sees,
+ * those its own ticket wrote included when `ticket` is not zero, in key
+ * order, packed into `out` as key bytes then value bytes per entry; both
+ * tokens from `epochs`. `out_count` receives the entries and `out_len`
+ * the bytes they take.
+ *
+ * `low` and `high` bound the range, each null for no bound there and
+ * otherwise a key of the index's key size; `low_excluded` and
+ * `high_excluded` leave the bound key itself out. `limit` counts versions
+ * examined. When it stops the page, `out_has_cursor` is true and
+ * `out_cursor` receives the last key examined, and the next page passes
+ * that key as `low` with `low_excluded` set. A key's versions are never
+ * split across two pages, every page examines at least one key, and
+ * bounds that cross read as no rows. A page holds at most `limit` entries,
+ * or one when `limit` is zero, so an `out` of that many entries is never
+ * too small. `SUBETHA_E_BUFFER_TOO_SMALL` leaves `out` and `out_cursor`
+ * untouched with the bytes needed reported.
+ *
+ * # Safety
+ * `low`, `high` and `out_cursor` are null or point to `key_size` bytes;
+ * `out` points to `cap` writable bytes; `out_len`, `out_count` and
+ * `out_has_cursor` are valid pointers.
+ */
+int32_t subetha_versioned_index_range(subetha_handle handle,
+                                      subetha_handle epochs,
+                                      uint64_t ticket,
+                                      uint64_t pin,
+                                      const uint8_t *low,
+                                      bool low_excluded,
+                                      const uint8_t *high,
+                                      bool high_excluded,
+                                      size_t limit,
+                                      uint8_t *out,
+                                      size_t cap,
+                                      size_t *out_len,
+                                      size_t *out_count,
+                                      uint8_t *out_cursor,
+                                      bool *out_has_cursor);
+
+/**
+ * Whether any key in the range gained a version after `since` from an
+ * epoch other than the one of the ticket `ticket`, a deletion included,
+ * into `out_changed`: what a statement validates for each range it
+ * scanned before it publishes. `ticket` is a token from `epochs`, or zero
+ * for none; the bounds read as `subetha_versioned_index_range` reads them.
+ *
+ * # Safety
+ * `low` and `high` are null or point to `key_size` bytes; `out_changed`
+ * is a valid pointer.
+ */
+int32_t subetha_versioned_index_changed_since(subetha_handle handle,
+                                              subetha_handle epochs,
+                                              uint64_t ticket,
+                                              const uint8_t *low,
+                                              bool low_excluded,
+                                              const uint8_t *high,
+                                              bool high_excluded,
+                                              uint64_t since,
+                                              bool *out_changed);
+
+/**
+ * Drop every version superseded at or below the epoch table's reclaim
+ * horizon and every key whose newest version is a deletion at or below
+ * it, reporting how many versions holding a value went through
+ * `out_dropped` when that is not null. What goes is retired, and its slot
+ * is handed out again only once the horizon has passed the epoch it was
+ * retired at.
+ *
+ * # Safety
+ * `out_dropped` is null or a valid pointer.
+ */
+int32_t subetha_versioned_index_sweep(subetha_handle handle, uint64_t *out_dropped);
+
+/**
+ * The versions the index holds, current and superseded, deletions
+ * included, into `out`. It walks every key.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_versioned_index_version_count(subetha_handle handle, uint64_t *out);
+
+/**
+ * The keys whose newest version holds a value, into `out`. It walks every
+ * key.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_versioned_index_live_count(subetha_handle handle, uint64_t *out);
+
+/**
+ * A snapshot of the index into `out`.
+ *
+ * # Safety
+ * `out` is a valid pointer.
+ */
+int32_t subetha_versioned_index_read_stats(subetha_handle handle,
+                                           struct subetha_versioned_index_stats *out);
+
+/**
+ * Remove every file of the index at `path`: its main file and each chunk
+ * file beside it. The contract is `subetha_ring_unlink`'s. The epoch
+ * table is a file of its own, removed with `subetha_epochs_unlink`.
+ *
+ * # Safety
+ * `path` is a NUL-terminated UTF-8 string; `report` is null or a valid
+ * pointer.
+ */
+int32_t subetha_versioned_index_unlink(const char *path, struct subetha_unlink_report *report);
+
+/**
  * Obtain the map at `tree_path` with `capacity` nodes for `key_size`-byte
  * keys and `value_size`-byte values, and its epoch table at `epochs_path`
  * holding `max_pins` pins. `epochs_path` may be the table the store's
@@ -12724,7 +15275,7 @@ int32_t subetha_versioned_map_create_default(const char *tree_path,
 
 /**
  * Attach to the map and epoch table another process created; both files
- * must exist. `SUBETHA_E_RING_IO` names an absent one.
+ * must exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `tree_path` and `epochs_path` are NUL-terminated UTF-8 strings; `out`
@@ -12816,7 +15367,7 @@ int32_t subetha_versioned_map_range(subetha_handle handle,
 
 /**
  * Drop every tombstone no pin can reach, reporting how many went through
- * `out_freed` when that is not null. `SUBETHA_E_RING_IO` when none could
+ * `out_freed` when that is not null. `SUBETHA_E_IO` when none could
  * go, which is what a full tree reports.
  *
  * # Safety
@@ -12897,7 +15448,7 @@ int32_t subetha_versioned_slab_create_default(const char *slab_path,
 
 /**
  * Attach to the slab and epoch table another process created; both files
- * must exist. `SUBETHA_E_RING_IO` names an absent one.
+ * must exist. `SUBETHA_E_IO` names an absent one.
  *
  * # Safety
  * `slab_path` and `epochs_path` are NUL-terminated UTF-8 strings; `out`
@@ -13048,7 +15599,8 @@ int32_t subetha_vyukov_create_shm(const char *name,
 
 /**
  * Attach to a Vyukov ring another process created in named shared
- * memory; the namespace must match the creator's.
+ * memory; the namespace must match the creator's. A ring created with
+ * another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
  *
  * # Safety
  * `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid

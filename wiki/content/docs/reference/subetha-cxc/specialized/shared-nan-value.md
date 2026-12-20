@@ -12,13 +12,13 @@ weight: 30
 ![Scope](https://img.shields.io/badge/Scope-cross--process-brightgreen)
 
 A 64-bit NaN-boxed value that packs `f64 | i32 | u32 | bool | nil
-| OffsetPtr<T>` into a single `u64` slot via the IEEE-754 NaN bit
-patterns the FPU never produces during normal computation. Same
-shape as V8 / SpiderMonkey NaN boxing but cross-process safe:
-the `OffsetPtr` variant carries a 32-bit index into a
-`SharedRegion`, not a virtual address, so the same `u64` bit
-pattern resolves to the same logical pointer in every process
-that has the region mapped.
+| OffsetPtr<T>` into a single `u64` slot, every boxed value being a
+negative quiet NaN with its tag and payload in the mantissa. Same
+shape as SpiderMonkey's NaN boxing but cross-process safe: the
+`OffsetPtr` variant carries a 32-bit index into a `SharedRegion`,
+not a virtual address, so the same `u64` bit pattern resolves to
+the same logical pointer in every process that has the region
+mapped.
 
 > **The "8-byte heterogeneous value slot" primitive.** Rust's
 > idiomatic alternative is `enum { F64(f64), I32(i32), ... }`
@@ -31,36 +31,36 @@ that has the region mapped.
 **Constraints (read first):**
 
 - **Boxed-prefix `0xFFF8_0000_0000_0000`.** Sign bit 1 + all-ones
-  exponent + quiet-NaN bit. The FPU's normal-computation NaNs use
-  sign 0, so the prefix doesn't collide; any NaN passed to
-  `from_f64` is canonicalized to the positive canonical qNaN
-  (`0x7FF8_0000_0000_0000`) so the stored bits never look boxed.
-- **3-bit tag field (8 slots; 6 used, 2 reserved).** Source lines
-  22-32. Adding a new tag value requires reserving one of the
-  remaining slots; no expansion path beyond 8.
-- **48-bit payload.** Source line 62. `i32` and `u32` use 32 bits;
-  `OffsetPtr` uses 32 bits (max region size = 4 G slots);
-  `bool` uses 1 bit; remaining payload bits are zero.
-- **`OffsetPtr<T>` is type-erased in the slot.** Source lines
-  135-137. The `T` parameter is dropped at construction; callers
-  reconstruct any `T` at extraction time. This is what makes the
-  slot uniform-size across heterogeneous payloads but it
-  defeats compile-time type safety on the pointer.
-- **No payload type check on extraction.** Source lines 183-207.
-  `as_i32`, `as_f64`, etc. return `None` if the tag doesn't
-  match. The caller is responsible for knowing what they stored.
+  exponent + quiet-NaN bit. This is also the NaN an x86 invalid
+  operation produces, `0.0 / 0.0` among them, and those bits read
+  as nil, so any NaN passed to `from_f64` is canonicalized to the
+  positive canonical qNaN (`0x7FF8_0000_0000_0000`) and the stored
+  bits never look boxed.
+- **3-bit tag field (8 slots: 5 used here, tag 5 used by
+  `SharedNaNTaggedValue`, 2 free).** Adding a new tag value takes one
+  of the free slots; no expansion path beyond 8.
+- **48-bit payload.** `i32` and `u32` use 32 bits; `OffsetPtr` uses
+  32 bits (max region size = 4 G slots); `bool` uses 1 bit;
+  remaining payload bits are zero.
+- **`OffsetPtr<T>` is type-erased in the slot.** The `T` parameter
+  is dropped at construction; callers reconstruct any `T` at
+  extraction time. This is what makes the slot uniform-size across
+  heterogeneous payloads but it defeats compile-time type safety on
+  the pointer.
+- **Extraction checks the tag and nothing else.** `as_i32`, `as_f64`,
+  etc. return `None` if the tag doesn't match. An `OffsetPtr`'s `T`
+  is the caller's to know.
 - **`from_f64(NaN)` is lossy.** Any NaN input
   (positive, negative, signaling, quiet, with specific payload
   bits) is collapsed to `CANONICAL_QNAN`. The original NaN bit
   pattern is not recoverable.
-- **`#[repr(C)]` 8-byte slot.** Source line 92. Layout-stable for
-  cross-process bit patterns.
-- **Boolean payload uses only the lowest bit** (source line 200).
-  Other bits in the 48-bit payload area are zero. If you
-  construct a SharedNaNValue from raw bits with tag=bool and
-  non-zero payload, `as_bool()` returns based on bit 0 only.
-- **Reserved tags 6 and 7 are present** (source lines 30-32).
-  Construct via the public constants -
+- **`#[repr(C)]` 8-byte slot.** Layout-stable for cross-process bit
+  patterns.
+- **Boolean payload uses only the lowest bit.** Other bits in the
+  48-bit payload area are zero. If you construct a SharedNaNValue
+  from raw bits with tag=bool and non-zero payload, `as_bool()`
+  returns based on bit 0 only.
+- **Tags 6 and 7 are free.** Construct via the public constants -
   `from_raw(BOXED_PREFIX | (6 << TAG_SHIFT))` (the `pack` helper is
   private); `type_tag()` returns `NaNValueType::Reserved(6)`. The
   tag is what a caller reads to recognize its own extension; the
@@ -110,11 +110,12 @@ those sizes.
 ## The NaN-boxing encoding
 
 IEEE-754 binary64 reserves all bit patterns with `exponent =
-0x7FF` and any nonzero mantissa for NaN values. There are 2^52 - 1
-distinct NaN bit patterns, roughly 4.5e15 of them. Real FPUs only
-generate two canonical forms (positive qNaN, negative qNaN) plus
-the all-zero-payload variants. Every other NaN bit pattern is
-"unused" by normal float math.
+0x7FF` and any nonzero mantissa for NaN values. There are 2^53 - 2
+distinct NaN bit patterns, roughly 9e15 of them, 2^52 - 1 for each
+sign. An invalid operation on non-NaN inputs produces one default
+NaN: on x86 the negative quiet NaN with a zero payload, on Arm and
+RISC-V the positive one. Every other pattern is unused by float math
+on non-NaN inputs.
 
 NaN-boxing claims those unused patterns to store typed payloads:
 
@@ -133,24 +134,17 @@ block-beta
 ```
 
 The prefix `sign=1 + exp=0x7FF + qNaN=1` is
-`0xFFF8_0000_0000_0000`. Real-computation NaNs use `sign=0`, so
-they don't collide with the boxed prefix. To be safe against
-caller-supplied NaNs (e.g. from manual
-`f64::from_bits(0xFFF8_FFFF_FFFF_FFFF)`), `from_f64(NaN)`
-canonicalizes the bit pattern to `0x7FF8_0000_0000_0000`
-(positive canonical qNaN, not boxed).
+`0xFFF8_0000_0000_0000`, which is x86's default NaN: `0.0 / 0.0`
+produces exactly those bits, and read as a boxed value they are nil.
+So `from_f64(NaN)` canonicalizes every NaN, computed or caller-built
+(e.g. `f64::from_bits(0xFFF8_FFFF_FFFF_FFFF)`), to
+`0x7FF8_0000_0000_0000` (positive canonical qNaN, not boxed).
 
-`✶ Insight ────────────────────────────────`
-
-The NaN-box pattern is what makes interpreters like V8 and
-SpiderMonkey efficient: every JavaScript value (number / string
-ptr / object ptr / undefined / null / boolean) fits in 8 bytes.
-Adding cross-process semantics is the additional move:
-SharedNaNValue stores indices (OffsetPtr) instead of virtual
-addresses, so the 8-byte bit pattern is portable across
+NaN boxing fits every value of a dynamic language (number, string
+pointer, object pointer, undefined, null, boolean) in 8 bytes, as
+SpiderMonkey does. SharedNaNValue stores indices (OffsetPtr) instead
+of virtual addresses, so the 8-byte bit pattern is portable across
 processes that share the SharedRegion.
-
-`──────────────────────────────────────────`
 
 ---
 
@@ -163,14 +157,14 @@ processes that share the SharedRegion.
 | 2 | `U32` | low 32 bits |
 | 3 | `Bool` | low 1 bit (0 = false, 1 = true) |
 | 4 | `OffsetPtr` | low 32 bits = SharedRegion index |
-| 5 | reserved (TaggedOffsetPtr) | - |
-| 6, 7 | reserved | - |
+| 5 | reserved here; `SharedNaNTaggedValue`'s `TaggedOffsetPtr` | - |
+| 6, 7 | free | - |
 
-Three bits = 8 values; 6 carry a defined type and 2 are reserved as
-caller-defined extension slots. The `NaNValueType::Reserved(u64)`
-variant exposes the raw tag if you query a slot with a reserved
-tag, so existing readers don't crash on tags they don't
-understand.
+Three bits = 8 values; 5 carry a type here, tag 5 carries one in
+`SharedNaNTaggedValue`, and 2 are free as caller-defined extension
+slots. The `NaNValueType::Reserved(u64)` variant exposes the raw tag
+if you query a slot with tag 5, 6 or 7, so existing readers don't
+crash on tags they don't understand.
 
 ---
 
@@ -247,6 +241,7 @@ The default value is `NIL`.
 
 ```rust
 use subetha_cxc::{SharedHashMap, SharedNaNValue};
+use subetha_cxc::shared_region::OffsetPtr;
 
 let m: SharedHashMap<u32, SharedNaNValue>
     = SharedHashMap::create(&path, 16)?;
@@ -355,7 +350,7 @@ overhead, not algorithmic differences.
 | **Heterogeneous config maps** | `SharedHashMap<K, SharedNaNValue>` | Per-value compactness; mixed int/float/bool/ptr in one map. |
 | **Tagged-union slots in shared state** | Replacement for `enum` in cross-process structs | 8-byte slot vs 16-byte enum slot. |
 | **Weakly-typed message payloads** | Event queues where the schema varies per event | Sender stores typed; receiver dispatches on `type_tag()`. |
-| **Interpreter value representations** | JavaScript-shape values for embedded language | Same shape as V8 / SpiderMonkey but cross-process. |
+| **Interpreter value representations** | JavaScript-shape values for embedded language | Same shape as SpiderMonkey's but cross-process. |
 
 ---
 
@@ -364,39 +359,33 @@ overhead, not algorithmic differences.
 All confirmed against the source or the bench:
 
 - **NaN payloads are lossy.** `from_f64(NaN)` canonicalizes to
-  `0x7FF8_0000_0000_0000` (source line 111-115). The specific NaN
-  bit pattern (sNaN vs qNaN, NaN payload bits) is not preserved.
-  Test `f64_nan_canonicalised` exercises this.
-- **OffsetPtr's `T` parameter is type-erased.** Source line 135.
-  The caller can reconstruct as any `T`. Test
+  `0x7FF8_0000_0000_0000`. The specific NaN bit pattern (sNaN vs
+  qNaN, NaN payload bits) is not preserved. Test
+  `f64_nan_canonicalized` exercises this.
+- **OffsetPtr's `T` parameter is type-erased.** The caller can
+  reconstruct as any `T`. Test
   `offset_ptr_phantom_type_erased_then_reconstructed` exercises
   this. Type safety is the caller's responsibility.
-- **3-bit tag field = 8 slots, 2 reserved.** Source lines 22-32.
-  Adding a 9th value type requires restructuring the
-  encoding.
-- **48-bit payload caps `OffsetPtr` index at 2^32 (u32 max).**
-  Source line 137: `p.index as u64`. The full 48-bit payload is
-  not used by `from_offset_ptr`; only the low 32 bits.
-- **No `from_negative_f64_nan` path.** A caller that constructs
-  a NaN with `sign=1` and passes it via `from_raw(...)` (bypassing
-  `from_f64`) will produce a value that decodes as "boxed". This
-  is a constraint on `from_raw` callers: validate before
-  insertion or rely on `from_f64` to canonicalize.
+- **3-bit tag field = 8 slots, 2 free.** Adding a value type past
+  them requires restructuring the encoding.
+- **`OffsetPtr` uses 32 of the 48 payload bits.** Its index is a
+  `u32`, and `from_offset_ptr` stores it in the low 32 bits.
+- **`from_raw` does not check its bits.** A NaN with `sign=1` passed
+  via `from_raw(...)` (bypassing `from_f64`) decodes as "boxed", and
+  x86's default NaN decodes as nil: `from_raw((0.0 / 0.0).to_bits())`
+  is `NIL` there. A float goes through `from_f64`.
 - **`raw()` returns the underlying u64.** Cross-process callers
   must agree on endianness if they transit the value via raw
   bytes outside the MMF (e.g. over a network socket). On a single
   host, all processes share endianness.
-- **Reserved tags decode as `NaNValueType::Reserved(u64)`.** Source
-  lines 167-169. No accessor is exposed for reserved-tag payloads;
-  callers using reserved tags must use `from_raw` and inspect
-  manually.
+- **Tags 5, 6 and 7 decode as `NaNValueType::Reserved(u64)`.** No
+  accessor is exposed for their payloads; callers using them
+  construct with `from_raw` and read `raw()`.
 
 ---
 
 ## Common pitfalls
 
-- **Don't store an `OffsetPtr` whose index exceeds `u32::MAX`.**
-  The encoding masks to 32 bits; high bits are silently dropped.
 - **Don't use `from_raw(...)` with hand-constructed bit patterns
   unless you understand the boxed prefix.** A `from_raw(0xFFF8_...)`
   with `tag = 0` is a `Nil`; a `from_raw(0xFFF8_...)` with a
@@ -410,15 +399,8 @@ All confirmed against the source or the bench:
   `type_tag()` to inspect first if you don't know the variant.
 - **Don't mix `OffsetPtr<T1>` and `OffsetPtr<T2>` in the same
   slot without caller-tracked T discipline.** The slot only holds
-  the index; T is reconstructed at extraction time. If the caller
-  reconstructs with the wrong T, subsequent dereferences are UB.
-- **Don't rely on `Hash` for cross-process maps if the OffsetPtr
-  variant changes T at extraction.** The hash is over the raw u64
-  and is stable regardless of T, but downstream usage that
-  re-extracts may yield different T's.
-- **Don't expect the storage-density win in L1-resident batch
-  workloads.** The bench shows parity at 4 K slots. The win is
-  on collections that exceed L1 / L2 / L3 boundaries (1 M+ slots
-  on commodity hardware).
+  the index; T is reconstructed at extraction time. An index
+  resolved through the wrong `SharedRegion<T>` reads whichever slot
+  that region holds there.
 
 ---

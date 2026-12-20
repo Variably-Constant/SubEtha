@@ -5,7 +5,7 @@ weight: 20
 
 # Every object, in full
 
-Every one of the 121 object types a cmdlet or a method
+Every one of the 131 object types a cmdlet or a method
 can write, with each property and each method signature. Generated
 from the built module by
 `crates/subetha-pwrs/tools/Export-Reference.ps1`.
@@ -15,7 +15,7 @@ uses for an ordinary absent answer rather than a fault.
 
 ## Contents
 
-[`SubEtha.Adaptive`](#subethaadaptive), [`SubEtha.AdaptiveQueue`](#subethaadaptivequeue), [`SubEtha.Arena`](#subethaarena), [`SubEtha.Atomic`](#subethaatomic), [`SubEtha.Beat`](#subethabeat), [`SubEtha.BitVec`](#subethabitvec), [`SubEtha.BlockedBloomFilter`](#subethablockedbloomfilter), [`SubEtha.BloomFilter`](#subethabloomfilter), [`SubEtha.BloomSize`](#subethabloomsize), [`SubEtha.BroadcastRing`](#subethabroadcastring), [`SubEtha.BTreeMap`](#subethabtreemap), [`SubEtha.BurstRates`](#subethaburstrates), [`SubEtha.Capacity`](#subethacapacity), [`SubEtha.CapacityRing`](#subethacapacityring), [`SubEtha.CausalClock`](#subethacausalclock), [`SubEtha.Cell`](#subethacell), [`SubEtha.Certificate`](#subethacertificate), [`SubEtha.Channel`](#subethachannel), [`SubEtha.Clock`](#subethaclock), [`SubEtha.ClockReading`](#subethaclockreading), [`SubEtha.Condvar`](#subethacondvar), [`SubEtha.CountMinSketch`](#subethacountminsketch), [`SubEtha.Deque`](#subethadeque), [`SubEtha.Endpoint`](#subethaendpoint), [`SubEtha.Entry`](#subethaentry), [`SubEtha.EpochBarrier`](#subethaepochbarrier), [`SubEtha.Epochs`](#subethaepochs), [`SubEtha.EpochTicket`](#subethaepochticket), [`SubEtha.Exchange`](#subethaexchange), [`SubEtha.FanCount`](#subethafancount), [`SubEtha.FenceClock`](#subethafenceclock), [`SubEtha.FineBloom`](#subethafinebloom), [`SubEtha.Forecast`](#subethaforecast), [`SubEtha.FrameRegion`](#subethaframeregion), [`SubEtha.Graph`](#subethagraph), [`SubEtha.HandleTable`](#subethahandletable), [`SubEtha.HashMap`](#subethahashmap), [`SubEtha.Heartbeat`](#subethaheartbeat), [`SubEtha.HeartbeatSlot`](#subethaheartbeatslot), [`SubEtha.Histogram`](#subethahistogram), [`SubEtha.Hold`](#subethahold), [`SubEtha.HolderTable`](#subethaholdertable), [`SubEtha.HyperLogLog`](#subethahyperloglog), [`SubEtha.InstanceStats`](#subethainstancestats), [`SubEtha.KvMap`](#subethakvmap), [`SubEtha.LamportConsumer`](#subethalamportconsumer), [`SubEtha.LamportProducer`](#subethalamportproducer), [`SubEtha.LaneClaim`](#subethalaneclaim), [`SubEtha.LanedMap`](#subethalanedmap), [`SubEtha.LanedPin`](#subethalanedpin), [`SubEtha.LazyValue`](#subethalazyvalue), [`SubEtha.LeaderElection`](#subethaleaderelection), [`SubEtha.LeaseHold`](#subethaleasehold), [`SubEtha.LinkedList`](#subethalinkedlist), [`SubEtha.LocaleRing`](#subethalocalering), [`SubEtha.LossBursts`](#subethalossbursts), [`SubEtha.LossKind`](#subethalosskind), [`SubEtha.LruCache`](#subethalrucache), [`SubEtha.MapPin`](#subethamappin), [`SubEtha.MpmcConsumer`](#subethampmcconsumer), [`SubEtha.MpmcGrid`](#subethampmcgrid), [`SubEtha.MpmcProducer`](#subethampmcproducer), [`SubEtha.MpscConsumer`](#subethampscconsumer), [`SubEtha.MpscPool`](#subethampscpool), [`SubEtha.MpscProducer`](#subethampscproducer), [`SubEtha.Neighbor`](#subethaneighbor), [`SubEtha.Notifier`](#subethanotifier), [`SubEtha.NotifierSet`](#subethanotifierset), [`SubEtha.OpCounts`](#subethaopcounts), [`SubEtha.OrderedReceiver`](#subethaorderedreceiver), [`SubEtha.OwnerLease`](#subethaownerlease), [`SubEtha.PackedItems`](#subethapackeditems), [`SubEtha.Pair`](#subethapair), [`SubEtha.PathChanges`](#subethapathchanges), [`SubEtha.PathMark`](#subethapathmark), [`SubEtha.Periodicity`](#subethaperiodicity), [`SubEtha.PermitHold`](#subethapermithold), [`SubEtha.PubSub`](#subethapubsub), [`SubEtha.QosPolicy`](#subethaqospolicy), [`SubEtha.QosSnapshot`](#subethaqossnapshot), [`SubEtha.QuicBridgeClient`](#subethaquicbridgeclient), [`SubEtha.QuicBridgeServer`](#subethaquicbridgeserver), [`SubEtha.RateLimiter`](#subetharatelimiter), [`SubEtha.Region`](#subetharegion), [`SubEtha.Registration`](#subetharegistration), [`SubEtha.ReorderWindow`](#subethareorderwindow), [`SubEtha.Reservoir`](#subethareservoir), [`SubEtha.Ring`](#subetharing), [`SubEtha.RoundTripShape`](#subetharoundtripshape), [`SubEtha.RWLock`](#subetharwlock), [`SubEtha.Scan`](#subethascan), [`SubEtha.Semaphore`](#subethasemaphore), [`SubEtha.SensReceiver`](#subethasensreceiver), [`SubEtha.SensSender`](#subethasenssender), [`SubEtha.SharedArc`](#subethasharedarc), [`SubEtha.SidecarStatus`](#subethasidecarstatus), [`SubEtha.SketchSize`](#subethasketchsize), [`SubEtha.Slab`](#subethaslab), [`SubEtha.SlabPin`](#subethaslabpin), [`SubEtha.SlotVersion`](#subethaslotversion), [`SubEtha.SourcedItem`](#subethasourceditem), [`SubEtha.SpscRing`](#subethaspscring), [`SubEtha.Stack`](#subethastack), [`SubEtha.StampedItem`](#subethastampeditem), [`SubEtha.Subscriber`](#subethasubscriber), [`SubEtha.TcpBridgeClient`](#subethatcpbridgeclient), [`SubEtha.TcpBridgeServer`](#subethatcpbridgeserver), [`SubEtha.TileEntry`](#subethatileentry), [`SubEtha.TimePointTile`](#subethatimepointtile), [`SubEtha.Timing`](#subethatiming), [`SubEtha.TinyBloom`](#subethatinybloom), [`SubEtha.TopologyMap`](#subethatopologymap), [`SubEtha.Tower`](#subethatower), [`SubEtha.Traffic`](#subethatraffic), [`SubEtha.Universal`](#subethauniversal), [`SubEtha.Vec`](#subethavec), [`SubEtha.VersionChain`](#subethaversionchain), [`SubEtha.Versioned`](#subethaversioned), [`SubEtha.VersionedMap`](#subethaversionedmap), [`SubEtha.VersionedSlab`](#subethaversionedslab), [`SubEtha.WorkQueue`](#subethaworkqueue)
+[`SubEtha.Adaptive`](#subethaadaptive), [`SubEtha.AdaptiveQueue`](#subethaadaptivequeue), [`SubEtha.Arena`](#subethaarena), [`SubEtha.Atomic`](#subethaatomic), [`SubEtha.AtomicBool`](#subethaatomicbool), [`SubEtha.AtomicU32`](#subethaatomicu32), [`SubEtha.Beat`](#subethabeat), [`SubEtha.BitVec`](#subethabitvec), [`SubEtha.BlockedBloomFilter`](#subethablockedbloomfilter), [`SubEtha.BloomFilter`](#subethabloomfilter), [`SubEtha.BloomSize`](#subethabloomsize), [`SubEtha.BroadcastRing`](#subethabroadcastring), [`SubEtha.BTreeMap`](#subethabtreemap), [`SubEtha.BurstRates`](#subethaburstrates), [`SubEtha.Capacity`](#subethacapacity), [`SubEtha.CapacityRing`](#subethacapacityring), [`SubEtha.CausalClock`](#subethacausalclock), [`SubEtha.Cell`](#subethacell), [`SubEtha.CellReading`](#subethacellreading), [`SubEtha.CellWrite`](#subethacellwrite), [`SubEtha.Certificate`](#subethacertificate), [`SubEtha.Channel`](#subethachannel), [`SubEtha.Clock`](#subethaclock), [`SubEtha.ClockReading`](#subethaclockreading), [`SubEtha.Condvar`](#subethacondvar), [`SubEtha.CountMinSketch`](#subethacountminsketch), [`SubEtha.Deque`](#subethadeque), [`SubEtha.Endpoint`](#subethaendpoint), [`SubEtha.Entry`](#subethaentry), [`SubEtha.EpochBarrier`](#subethaepochbarrier), [`SubEtha.Epochs`](#subethaepochs), [`SubEtha.EpochTicket`](#subethaepochticket), [`SubEtha.Exchange`](#subethaexchange), [`SubEtha.FanCount`](#subethafancount), [`SubEtha.FenceClock`](#subethafenceclock), [`SubEtha.FineBloom`](#subethafinebloom), [`SubEtha.Forecast`](#subethaforecast), [`SubEtha.ForkArena`](#subethaforkarena), [`SubEtha.ForkHandle`](#subethaforkhandle), [`SubEtha.ForkInUse`](#subethaforkinuse), [`SubEtha.ForkSnapshot`](#subethaforksnapshot), [`SubEtha.ForkSweep`](#subethaforksweep), [`SubEtha.FrameRegion`](#subethaframeregion), [`SubEtha.Graph`](#subethagraph), [`SubEtha.HandleTable`](#subethahandletable), [`SubEtha.HashMap`](#subethahashmap), [`SubEtha.Heartbeat`](#subethaheartbeat), [`SubEtha.HeartbeatSlot`](#subethaheartbeatslot), [`SubEtha.Histogram`](#subethahistogram), [`SubEtha.HolderTable`](#subethaholdertable), [`SubEtha.HyperLogLog`](#subethahyperloglog), [`SubEtha.IndexPin`](#subethaindexpin), [`SubEtha.IndexTicket`](#subethaindexticket), [`SubEtha.InstanceStats`](#subethainstancestats), [`SubEtha.KvMap`](#subethakvmap), [`SubEtha.LamportConsumer`](#subethalamportconsumer), [`SubEtha.LamportProducer`](#subethalamportproducer), [`SubEtha.LaneClaim`](#subethalaneclaim), [`SubEtha.LanedMap`](#subethalanedmap), [`SubEtha.LanedPin`](#subethalanedpin), [`SubEtha.LazyValue`](#subethalazyvalue), [`SubEtha.LeaderElection`](#subethaleaderelection), [`SubEtha.LinkedList`](#subethalinkedlist), [`SubEtha.LocaleRing`](#subethalocalering), [`SubEtha.LossBursts`](#subethalossbursts), [`SubEtha.LossKind`](#subethalosskind), [`SubEtha.LruCache`](#subethalrucache), [`SubEtha.MapPin`](#subethamappin), [`SubEtha.MpmcConsumer`](#subethampmcconsumer), [`SubEtha.MpmcGrid`](#subethampmcgrid), [`SubEtha.MpmcProducer`](#subethampmcproducer), [`SubEtha.MpscConsumer`](#subethampscconsumer), [`SubEtha.MpscPool`](#subethampscpool), [`SubEtha.MpscProducer`](#subethampscproducer), [`SubEtha.Neighbor`](#subethaneighbor), [`SubEtha.Notifier`](#subethanotifier), [`SubEtha.NotifierSet`](#subethanotifierset), [`SubEtha.OpCounts`](#subethaopcounts), [`SubEtha.OrderedReceiver`](#subethaorderedreceiver), [`SubEtha.PackedItems`](#subethapackeditems), [`SubEtha.Pair`](#subethapair), [`SubEtha.PathChanges`](#subethapathchanges), [`SubEtha.PathMark`](#subethapathmark), [`SubEtha.Periodicity`](#subethaperiodicity), [`SubEtha.PubSub`](#subethapubsub), [`SubEtha.QosPolicy`](#subethaqospolicy), [`SubEtha.QosSnapshot`](#subethaqossnapshot), [`SubEtha.QuicBridgeClient`](#subethaquicbridgeclient), [`SubEtha.QuicBridgeServer`](#subethaquicbridgeserver), [`SubEtha.RateLimiter`](#subetharatelimiter), [`SubEtha.Region`](#subetharegion), [`SubEtha.Registration`](#subetharegistration), [`SubEtha.ReorderWindow`](#subethareorderwindow), [`SubEtha.Reservoir`](#subethareservoir), [`SubEtha.Ring`](#subetharing), [`SubEtha.RingCloser`](#subetharingcloser), [`SubEtha.RingItem`](#subetharingitem), [`SubEtha.RoundTripShape`](#subetharoundtripshape), [`SubEtha.Scan`](#subethascan), [`SubEtha.SensReceiver`](#subethasensreceiver), [`SubEtha.SensSender`](#subethasenssender), [`SubEtha.SharedArc`](#subethasharedarc), [`SubEtha.SharedForkHandle`](#subethasharedforkhandle), [`SubEtha.SidecarStatus`](#subethasidecarstatus), [`SubEtha.SketchSize`](#subethasketchsize), [`SubEtha.Slab`](#subethaslab), [`SubEtha.SlabPin`](#subethaslabpin), [`SubEtha.SlotVersion`](#subethaslotversion), [`SubEtha.SourcedItem`](#subethasourceditem), [`SubEtha.SpscRing`](#subethaspscring), [`SubEtha.Stack`](#subethastack), [`SubEtha.StampedItem`](#subethastampeditem), [`SubEtha.Subscriber`](#subethasubscriber), [`SubEtha.TcpBridgeClient`](#subethatcpbridgeclient), [`SubEtha.TcpBridgeServer`](#subethatcpbridgeserver), [`SubEtha.TileEntry`](#subethatileentry), [`SubEtha.TimePointTile`](#subethatimepointtile), [`SubEtha.Timing`](#subethatiming), [`SubEtha.TinyBloom`](#subethatinybloom), [`SubEtha.TopologyMap`](#subethatopologymap), [`SubEtha.Tower`](#subethatower), [`SubEtha.Traffic`](#subethatraffic), [`SubEtha.Universal`](#subethauniversal), [`SubEtha.UnlinkReport`](#subethaunlinkreport), [`SubEtha.Vec`](#subethavec), [`SubEtha.VersionChain`](#subethaversionchain), [`SubEtha.Versioned`](#subethaversioned), [`SubEtha.VersionedIndex`](#subethaversionedindex), [`SubEtha.VersionedMap`](#subethaversionedmap), [`SubEtha.VersionedSlab`](#subethaversionedslab), [`SubEtha.WorkQueue`](#subethaworkqueue)
 
 ## SubEtha.Adaptive
 
@@ -89,6 +89,38 @@ uses for an ordinary absent answer rather than a fault.
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `Store(ulong value, SubEtha.MemoryOrder? order)` | `void` |
 | `Swap(ulong value, SubEtha.MemoryOrder? order)` | `ulong` |
+
+## SubEtha.AtomicBool
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Load(SubEtha.MemoryOrder? order)` | `bool` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(bool value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(bool value, SubEtha.MemoryOrder? order)` | `bool` |
+
+## SubEtha.AtomicU32
+
+| Property | Type |
+|---|---|
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `CompareExchange(uint expected, uint desired, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAdd(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchAnd(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchOr(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchSub(uint? value, SubEtha.MemoryOrder? order)` | `uint` |
+| `FetchXor(uint value, SubEtha.MemoryOrder? order)` | `uint` |
+| `Load(SubEtha.MemoryOrder? order)` | `uint` |
+| `Observe(object policy)` | `SubEtha.Registration` |
+| `Store(uint value, SubEtha.MemoryOrder? order)` | `void` |
+| `Swap(uint value, SubEtha.MemoryOrder? order)` | `uint` |
 
 ## SubEtha.Beat
 
@@ -173,6 +205,7 @@ uses for an ordinary absent answer rather than a fault.
 | `Push(object item)` | `bool` |
 | `PushMany(object[] items)` | `ulong` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `UnregisterConsumer(ulong consumer)` | `void` |
@@ -245,6 +278,7 @@ uses for an ordinary absent answer rather than a fault.
 | `PinGeneration()` | `ulong` |
 | `Prewarm(ulong capacity)` | `void` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -282,10 +316,26 @@ uses for an ordinary absent answer rather than a fault.
 
 | Method | Answers |
 |---|---|
+| `CompareAndSet(ulong seen, object value)` | `SubEtha.CellWrite` |
 | `Flush()` | `void` |
 | `Get()` | `object` |
-| `Set(object value)` | `void` |
-| `Version()` | `uint` |
+| `Load()` | `SubEtha.CellReading` |
+| `Set(object value)` | `ulong` |
+| `Version()` | `ulong` |
+
+## SubEtha.CellReading
+
+| Property | Type |
+|---|---|
+| `Value` | `object` |
+| `Version` | `ulong` |
+
+## SubEtha.CellWrite
+
+| Property | Type |
+|---|---|
+| `Landed` | `bool` |
+| `Version` | `ulong` |
 
 ## SubEtha.Certificate
 
@@ -369,9 +419,11 @@ uses for an ordinary absent answer rather than a fault.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Thief` | `bool` |
 
 | Method | Answers |
@@ -491,6 +543,79 @@ uses for an ordinary absent answer rather than a fault.
 | `NextRate()` | `double` |
 | `Observe(ulong bytes, double seconds)` | `void` |
 
+## SubEtha.ForkArena
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+| `ElementType` | `string[]` |
+| `Path` | `string` |
+| `RootSlots` | `ulong` |
+| `Shared` | `bool` |
+
+| Method | Answers |
+|---|---|
+| `Attach(ulong slot)` | `SubEtha.ForkSnapshot` |
+| `AttachShared(ulong slot)` | `SubEtha.SharedForkHandle` |
+| `DropFailures()` | `ulong` |
+| `Handle()` | `SubEtha.ForkHandle` |
+| `InUse()` | `SubEtha.ForkInUse` |
+| `Sweep()` | `SubEtha.ForkSweep` |
+
+## SubEtha.ForkHandle
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+
+| Method | Answers |
+|---|---|
+| `Compact()` | `void` |
+| `Count()` | `ulong` |
+| `Fork()` | `SubEtha.ForkHandle` |
+| `Freeze()` | `SubEtha.ForkSnapshot` |
+| `Get(ulong index)` | `object` |
+| `Merge(SubEtha.ForkHandle source, ulong start, ulong end)` | `void` |
+| `Pop()` | `object` |
+| `Push(object value)` | `ulong?` |
+| `PushMany(object[] values)` | `ulong` |
+| `ReadRange(ulong start, ulong count)` | `object` |
+| `Set(ulong index, object value)` | `void` |
+| `Share()` | `SubEtha.SharedForkHandle` |
+| `Truncate(ulong len)` | `void` |
+| `UsedUp()` | `bool` |
+
+## SubEtha.ForkInUse
+
+| Property | Type |
+|---|---|
+| `Chunks` | `ulong` |
+| `Nodes` | `ulong` |
+| `Records` | `ulong` |
+
+## SubEtha.ForkSnapshot
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+
+| Method | Answers |
+|---|---|
+| `Count()` | `ulong` |
+| `Get(ulong index)` | `object` |
+| `Publish(ulong slot)` | `void` |
+| `ReadRange(ulong start, ulong count)` | `object` |
+| `Thaw()` | `SubEtha.ForkHandle` |
+
+## SubEtha.ForkSweep
+
+| Property | Type |
+|---|---|
+| `DeadHolders` | `ulong` |
+| `Orphans` | `ulong` |
+| `Unreachable` | `ulong` |
+| `WalksFinished` | `ulong` |
+
 ## SubEtha.FrameRegion
 
 | Property | Type |
@@ -558,22 +683,34 @@ uses for an ordinary absent answer rather than a fault.
 | Property | Type |
 |---|---|
 | `Capacity` | `ulong` |
+| `Count` | `int` |
+| `IsFixedSize` | `bool` |
+| `IsReadOnly` | `bool` |
+| `IsSynchronized` | `bool` |
+| `Item` | `object` |
+| `Keys` | `ICollection` |
 | `KeySize` | `ulong` |
 | `Path` | `string` |
+| `SyncRoot` | `object` |
+| `Values` | `ICollection` |
 | `ValueSize` | `ulong` |
 
 | Method | Answers |
 |---|---|
+| `Add(object key, object value)` | `void` |
 | `Clear()` | `void` |
 | `CompareExchange(object key, object expected, object desired)` | `SubEtha.Exchange` |
 | `Contains(object key)` | `bool` |
-| `Count()` | `ulong` |
+| `ContainsKey(object key)` | `bool` |
+| `CopyTo(Array array, int index)` | `void` |
 | `Get(object key)` | `object` |
+| `GetEnumerator()` | `IDictionaryEnumerator` |
 | `GetMany(object[] keys)` | `object[]` |
 | `Insert(object key, object value)` | `SubEtha.InsertOutcome` |
 | `InsertMany(object[] keys, object[] values)` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
-| `Remove(object key)` | `object` |
+| `Remove(object key)` | `bool` |
+| `Take(object key)` | `object` |
 | `Tombstones()` | `ulong` |
 
 ## SubEtha.Heartbeat
@@ -621,17 +758,6 @@ uses for an ordinary absent answer rather than a fault.
 | `RecordMany(ulong[] values)` | `ulong` |
 | `TotalCount()` | `ulong` |
 
-## SubEtha.Hold
-
-| Property | Type |
-|---|---|
-| `Held` | `bool` |
-| `Write` | `bool` |
-
-| Method | Answers |
-|---|---|
-| `Release()` | `void` |
-
 ## SubEtha.HolderTable
 
 | Property | Type |
@@ -664,6 +790,22 @@ uses for an ordinary absent answer rather than a fault.
 | `InsertMany(object[] items)` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `Reset()` | `void` |
+
+## SubEtha.IndexPin
+
+| Method | Answers |
+|---|---|
+| `Epoch()` | `ulong` |
+| `Held()` | `bool` |
+| `Release()` | `void` |
+
+## SubEtha.IndexTicket
+
+| Method | Answers |
+|---|---|
+| `Epoch()` | `ulong` |
+| `Held()` | `bool` |
+| `Publish()` | `void` |
 
 ## SubEtha.InstanceStats
 
@@ -792,7 +934,6 @@ uses for an ordinary absent answer rather than a fault.
 | `Get()` | `object` |
 | `Publish(object value, uint? pid)` | `bool` |
 | `Ready()` | `bool` |
-| `Wait(double? timeout)` | `object` |
 
 ## SubEtha.LeaderElection
 
@@ -812,38 +953,27 @@ uses for an ordinary absent answer rather than a fault.
 | `TickEpoch()` | `ulong` |
 | `TryClaim(ulong? graceEpochs, uint? pid)` | `bool` |
 
-## SubEtha.LeaseHold
-
-| Property | Type |
-|---|---|
-| `Held` | `bool` |
-| `Pid` | `uint` |
-
-| Method | Answers |
-|---|---|
-| `Beat()` | `bool` |
-| `Read()` | `object` |
-| `Release()` | `void` |
-| `Write(object value)` | `bool` |
-
 ## SubEtha.LinkedList
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Count()` | `ulong` |
-| `Get(uint index)` | `object` |
+| `Get(ulong handle)` | `object` |
 | `PopBack()` | `object` |
 | `PopFront()` | `object` |
-| `PushBack(object value)` | `uint` |
-| `PushBackMany(object[] values)` | `uint[]` |
-| `PushFront(object value)` | `uint` |
-| `Remove(uint index)` | `object` |
+| `PushBack(object value)` | `ulong` |
+| `PushBackMany(object[] values)` | `ulong[]` |
+| `PushFront(object value)` | `ulong` |
+| `Reclaim()` | `ulong` |
+| `Remove(ulong handle)` | `object` |
 
 ## SubEtha.LocaleRing
 
@@ -864,6 +994,7 @@ uses for an ordinary absent answer rather than a fault.
 | `MigrateTo(SubEtha.Locale locale)` | `void` |
 | `OrderingMode()` | `SubEtha.OrderingMode?` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
@@ -872,6 +1003,8 @@ uses for an ordinary absent answer rather than a fault.
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SetOrderingMode(SubEtha.OrderingMode mode)` | `void` |
 | `SidecarMigrations()` | `ulong` |
+| `UnregisterConsumer(ulong consumer)` | `void` |
+| `UnregisterProducer(ulong producer)` | `void` |
 
 ## SubEtha.LossBursts
 
@@ -1042,29 +1175,6 @@ uses for an ordinary absent answer rather than a fault.
 | `RingShared()` | `bool` |
 | `Strategy()` | `string` |
 
-## SubEtha.OwnerLease
-
-| Property | Type |
-|---|---|
-| `MaxValueBytes` | `ulong` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Beat(uint? pid)` | `bool` |
-| `Flush()` | `void` |
-| `FlushAsync()` | `void` |
-| `HeldBy(uint? pid)` | `bool` |
-| `Hold(ulong? graceEpochs, uint? pid)` | `SubEtha.LeaseHold` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Owner()` | `uint?` |
-| `Read(uint? pid)` | `object` |
-| `Release(uint? pid)` | `bool` |
-| `Term()` | `uint` |
-| `TickEpoch()` | `ulong` |
-| `TryAcquire(ulong? graceEpochs, uint? pid)` | `bool` |
-| `Write(object value, uint? pid)` | `bool` |
-
 ## SubEtha.PackedItems
 
 | Property | Type |
@@ -1103,16 +1213,6 @@ uses for an ordinary absent answer rather than a fault.
 | `Observe(double delayMicroseconds, ulong atMicroseconds)` | `void` |
 | `Period()` | `SubEtha.Beat` |
 | `SecondsToNext()` | `double?` |
-
-## SubEtha.PermitHold
-
-| Property | Type |
-|---|---|
-| `Held` | `bool` |
-
-| Method | Answers |
-|---|---|
-| `Release()` | `void` |
 
 ## SubEtha.PubSub
 
@@ -1205,17 +1305,32 @@ uses for an ordinary absent answer rather than a fault.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
 | `SlotSize` | `ulong` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
 | `Allocate(object value)` | `uint` |
 | `Count()` | `ulong` |
+| `Flush()` | `void` |
 | `Get(uint index)` | `object` |
+| `GetInto(uint index, byte[] buffer)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(uint index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
 | `Snapshot()` | `object` |
+| `SnapshotInto(byte[] buffer)` | `ulong` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 
 ## SubEtha.Registration
 
@@ -1285,23 +1400,46 @@ uses for an ordinary absent answer rather than a fault.
 |---|---|
 | `ApproxLen()` | `ulong` |
 | `Capacity()` | `ulong` |
+| `Closer()` | `SubEtha.RingCloser` |
 | `IsEmpty()` | `bool` |
 | `MorphRefusals()` | `ulong` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OrderedReceiver(ulong consumer)` | `SubEtha.OrderedReceiver` |
 | `Recv(ulong consumer)` | `object` |
+| `RecvAny(ulong consumer)` | `SubEtha.RingItem` |
+| `RecvAnyFor(ulong consumer, double? timeout)` | `SubEtha.RingItem` |
+| `RecvFor(ulong consumer, double? timeout)` | `object` |
+| `RecvForInto(ulong consumer, byte[] buffer, double? timeout)` | `ulong?` |
 | `RecvFrame(ulong consumer)` | `object` |
+| `RecvInto(ulong consumer, byte[] buffer)` | `ulong?` |
 | `RecvMany(ulong consumer, ulong maxItems)` | `object[]` |
+| `RecvPacked(ulong consumer, ulong maxItems)` | `SubEtha.PackedItems` |
 | `RegisterConsumer()` | `ulong` |
 | `RegisterProducer()` | `ulong` |
 | `Send(ulong producer, object item)` | `bool` |
+| `SendFor(ulong producer, object item, double? timeout)` | `bool` |
 | `SendFrame(ulong producer, object payload)` | `bool` |
+| `SendFrameFor(ulong producer, object payload, double? timeout)` | `bool` |
 | `SendMany(ulong producer, object[] items)` | `ulong` |
 | `SendPacked(ulong producer, object data, ulong itemLen)` | `ulong` |
 | `Shape()` | `string` |
 | `SidecarMorphs()` | `ulong` |
 | `Stamped()` | `bool` |
 | `TotalCapacity()` | `ulong` |
+
+## SubEtha.RingCloser
+
+| Method | Answers |
+|---|---|
+| `Close()` | `void` |
+| `IsClosed()` | `bool` |
+
+## SubEtha.RingItem
+
+| Property | Type |
+|---|---|
+| `Bytes` | `object` |
+| `Kind` | `string` |
 
 ## SubEtha.RoundTripShape
 
@@ -1313,45 +1451,12 @@ uses for an ordinary absent answer rather than a fault.
 | `TwoGroups()` | `double?` |
 | `WirelessConfidence()` | `Single` |
 
-## SubEtha.RWLock
-
-| Property | Type |
-|---|---|
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `Read()` | `SubEtha.Hold` |
-| `Readers()` | `uint` |
-| `ReadFor(double timeout)` | `SubEtha.Hold` |
-| `TryRead()` | `SubEtha.Hold` |
-| `TryWrite()` | `SubEtha.Hold` |
-| `Write()` | `SubEtha.Hold` |
-| `WriteFor(double timeout)` | `SubEtha.Hold` |
-
 ## SubEtha.Scan
 
 | Property | Type |
 |---|---|
 | `Entries` | `SubEtha.Entry[]` |
 | `ResumeFrom` | `ulong?` |
-
-## SubEtha.Semaphore
-
-| Property | Type |
-|---|---|
-| `MaxPermits` | `uint` |
-| `Path` | `string` |
-
-| Method | Answers |
-|---|---|
-| `Acquire()` | `SubEtha.PermitHold` |
-| `AcquireFor(double timeout)` | `SubEtha.PermitHold` |
-| `Available()` | `uint` |
-| `Observe(object policy)` | `SubEtha.Registration` |
-| `TryAcquire()` | `SubEtha.PermitHold` |
-| `Waiters()` | `uint` |
 
 ## SubEtha.SensReceiver
 
@@ -1402,6 +1507,23 @@ uses for an ordinary absent answer rather than a fault.
 | `ReadAt(ulong offset, ulong length)` | `object` |
 | `WriteAt(ulong offset, object value)` | `void` |
 
+## SubEtha.SharedForkHandle
+
+| Property | Type |
+|---|---|
+| `ElementSize` | `ulong` |
+
+| Method | Answers |
+|---|---|
+| `Compact()` | `void` |
+| `Count()` | `ulong` |
+| `Fork()` | `SubEtha.ForkHandle` |
+| `Get(ulong index)` | `object` |
+| `Publish(ulong slot)` | `void` |
+| `Push(object value)` | `ulong?` |
+| `Set(ulong index, object value)` | `void` |
+| `ShareAgain()` | `SubEtha.SharedForkHandle` |
+
 ## SubEtha.SidecarStatus
 
 | Property | Type |
@@ -1421,9 +1543,11 @@ uses for an ordinary absent answer rather than a fault.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
 
 | Method | Answers |
@@ -1481,9 +1605,11 @@ uses for an ordinary absent answer rather than a fault.
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
 | `Path` | `string` |
+| `Tag` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -1658,23 +1784,39 @@ uses for an ordinary absent answer rather than a fault.
 | `ContainsMany(ulong[] values)` | `bool[]` |
 | `Count()` | `ulong` |
 | `Generation()` | `ushort` |
-| `Insert(ulong value)` | `void` |
+| `Insert(ulong value)` | `bool` |
 | `InsertMany(ulong[] values)` | `ulong` |
 | `MigrateTo(SubEtha.SetStrategy strategy)` | `void` |
-| `Migrations()` | `uint` |
 | `Observe(object policy)` | `SubEtha.Registration` |
 | `OpCounts()` | `SubEtha.OpCounts` |
 | `Snapshot()` | `ulong[]` |
 | `Strategy()` | `SubEtha.SetStrategy` |
+| `Version()` | `uint` |
+
+## SubEtha.UnlinkReport
+
+| Property | Type |
+|---|---|
+| `Missing` | `ulong` |
+| `Removed` | `ulong` |
 
 ## SubEtha.Vec
 
 | Property | Type |
 |---|---|
+| `Alignment` | `ulong` |
+| `CanRead` | `bool` |
+| `CanSeek` | `bool` |
+| `CanWrite` | `bool` |
 | `Capacity` | `ulong` |
 | `ElementSize` | `ulong` |
+| `IsDisposed` | `bool` |
+| `Length` | `long` |
 | `Path` | `string` |
+| `Position` | `long` |
+| `Tag` | `ulong` |
 | `Writable` | `bool` |
+| `Writers` | `ulong` |
 
 | Method | Answers |
 |---|---|
@@ -1682,11 +1824,17 @@ uses for an ordinary absent answer rather than a fault.
 | `Count()` | `ulong` |
 | `Flush()` | `void` |
 | `Get(ulong index)` | `object` |
+| `GetInto(ulong index, byte[] buffer)` | `ulong?` |
 | `Pop()` | `object` |
 | `Push(object value)` | `ulong?` |
 | `PushMany(object[] values)` | `ulong` |
+| `Read(byte[] buffer, int offset, int count)` | `int` |
 | `ReadRange(ulong start, ulong count)` | `object` |
+| `ReadRangeInto(ulong start, ulong count, byte[] buffer)` | `ulong` |
+| `Seek(long offset, SeekOrigin origin)` | `long` |
 | `Set(ulong index, object value)` | `void` |
+| `SetLength(long value)` | `void` |
+| `Write(byte[] buffer, int offset, int count)` | `void` |
 | `WriteRange(ulong start, object data)` | `ulong` |
 
 ## SubEtha.VersionChain
@@ -1714,6 +1862,31 @@ uses for an ordinary absent answer rather than a fault.
 |---|---|
 | `Bytes` | `object` |
 | `Version` | `ulong` |
+
+## SubEtha.VersionedIndex
+
+| Property | Type |
+|---|---|
+| `EpochsPath` | `string` |
+| `Path` | `string` |
+
+| Method | Answers |
+|---|---|
+| `Begin()` | `SubEtha.IndexTicket` |
+| `ChangedSince(SubEtha.IndexPin pin, ulong since, ulong? low, ulong? high, SubEtha.IndexTicket own)` | `bool` |
+| `DeadTickets()` | `ulong[]` |
+| `Delete(ulong key, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
+| `FreeDeadTicket(ulong epoch)` | `bool` |
+| `GetAt(ulong key, SubEtha.IndexPin pin, SubEtha.IndexTicket own)` | `ulong?` |
+| `LiveCount()` | `ulong` |
+| `Now()` | `ulong` |
+| `Pin()` | `SubEtha.IndexPin` |
+| `RangeAt(SubEtha.IndexPin pin, ulong? low, ulong? high, ulong? limit, SubEtha.IndexTicket own)` | `SubEtha.Scan` |
+| `Sweep()` | `ulong` |
+| `VersionCount()` | `ulong` |
+| `Void(ulong key, ulong epoch)` | `bool` |
+| `VoidEpoch(ulong epoch)` | `ulong` |
+| `Write(ulong key, ulong value, SubEtha.IndexTicket ticket, SubEtha.IndexPin pin)` | `void` |
 
 ## SubEtha.VersionedMap
 

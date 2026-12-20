@@ -33,18 +33,18 @@ edges region, both backed by
 
 - **Native sidecar integration**: the struct carries a `HandshakeHeader` + `ObservationRing` and implements `subetha_sidecar::AdaptiveInstance`. Wrap in `SidecarBox::new` to register with the global sidecar; raw `create()` / `open()` return the unregistered type unchanged.
 
-- **`N: Copy + Default + 'static`, `E: Copy + Default + 'static`**
-  fixed-size payloads (`Default` seeds zeroed slots).
+- **`N: Copy + 'static`, `E: Copy + 'static`** fixed-size payloads.
 - **Bounded capacity at create**: separate caps for nodes and
   edges.
 - **Single-writer, multi-reader**: reads (`neighbors`,
-  `node_value`, `edge_endpoints`, `out_degree`) are lock-free.
-  Writes (`add_node`, `add_edge`, `remove_edge`) require external
-  serialization.
+  `node_value`, `edge_endpoints`, `out_degree`) take no lock and do
+  not synchronize with the writer, so `neighbors` is a snapshot, not
+  stable under writes to its source. Writes (`add_node`, `add_edge`,
+  `remove_edge`) require external serialization.
 - **NIL sentinel** = `u32::MAX` at every level.
-- **Per-node linked list of edges**: walks are O(out-degree)
-  cache-line-bounded jumps through the edges region via each
-  edge's `next_in_src_list`.
+- **Per-node linked list of edges**: walks are O(out-degree) jumps
+  through the edges region via each edge's `next_in_src_list`, the
+  newest edge first.
 - **Indices are not staleness-checked**: `NodeIndex` / `EdgeIndex`
   are bare `u32` slot indices with no generation tag. There is no
   `remove_node`, so node slots are never reused; edge slots are
@@ -74,10 +74,10 @@ edges region, both backed by
 
 ```mermaid
 flowchart LR
-    N["nodes.bin - SharedRegion of GraphNode&lt;N&gt;<br/>node i: N value + first_edge index"]
-    E["edges.bin - SharedRegion of GraphEdge&lt;E&gt;<br/>edge j: E value + dst_node + next_edge index"]
-    N -- first_edge --> E
-    E -- next_edge --> E
+    N["nodes.bin - SharedRegion of GraphNode&lt;N&gt;<br/>node i: N value + first_out_edge index + n_out_edges"]
+    E["edges.bin - SharedRegion of GraphEdge&lt;E&gt;<br/>edge j: E value + dst + next_in_src_list index"]
+    N -- first_out_edge --> E
+    E -- next_in_src_list --> E
     classDef nodeC fill:#1e3a8a,color:#ffffff
     classDef edgeC fill:#0f766e,color:#ffffff
     class N nodeC
@@ -92,18 +92,20 @@ linked list per node.
 
 ## Adjacency layout
 
-For node 0 with edges to nodes [3, 7, 12]:
+For node 0 with edges added to nodes 3, 7 and 12, in that order:
 
 ```text
 node[0]:
   value: N
-  first_edge: 0    ----> edge[0] dst=3, next=1
-                         edge[1] dst=7, next=2
-                         edge[2] dst=12, next=NIL
+  n_out_edges: 3
+  first_out_edge: 2    ----> edge[2] dst=12, next=1
+                             edge[1] dst=7, next=0
+                             edge[0] dst=3, next=NIL
 ```
 
-Three edges. Walking `neighbors(node_0)` chases the next_edge
-pointers from 0 -> 1 -> 2 -> NIL.
+Three edges. `add_edge` puts a new edge at the head, so walking
+`neighbors(node_0)` chases the `next_in_src_list` links from
+2 -> 1 -> 0 -> NIL, the newest edge first.
 
 ---
 
@@ -178,10 +180,10 @@ is the only way to bound state for criterion's iter count.
 ```rust
 use subetha_cxc::SharedGraph;
 
-let g: SharedGraph<&str, u32> = SharedGraph::create("/tmp/g", 64, 256).unwrap();
-let a = g.add_node("A").unwrap();
-let b = g.add_node("B").unwrap();
-let c = g.add_node("C").unwrap();
+let g: SharedGraph<u32, u32> = SharedGraph::create("/tmp/g", 64, 256).unwrap();
+let a = g.add_node(10).unwrap();
+let b = g.add_node(20).unwrap();
+let c = g.add_node(30).unwrap();
 g.add_edge(a, b, 1).unwrap();
 g.add_edge(a, c, 2).unwrap();
 g.add_edge(b, c, 3).unwrap();
@@ -202,9 +204,9 @@ g.flush().unwrap();
 // so walk them directly (there is no iterator method).
 let g: SharedGraph<u64, u64> = SharedGraph::open("/tmp/g", 4096, 16384).unwrap();
 for i in 0..g.node_count() as u32 {
-    let n = NodeIndex::new(i);
-    for edge in g.neighbors(n) {
-        process_edge(edge);
+    let n = subetha_cxc::NodeIndex::new(i);
+    for (edge, dst, value) in g.neighbors(n) {
+        process_edge(edge, dst, value);
     }
 }
 ```
@@ -216,8 +218,8 @@ for i in 0..g.node_count() as u32 {
 ### Pattern: cross-process call graph / dependency graph
 
 A build system records targets and their dependencies; multiple
-analysis processes traverse the graph concurrently
-(lock-free reads).
+analysis processes traverse the graph at once, each read taking no
+lock.
 
 ### Pattern: state machine spread across processes
 
@@ -244,8 +246,8 @@ re-opening the files at process start restores the graph.
 - **Linked-list adjacency**: walks are O(out-degree) with
   per-edge pointer jumps. Vec-based adjacency wins on dense
   fan-outs (~50+ edges per node).
-- **N and E must be `Copy + Default + 'static`**: pointer-bearing
-  types need indirection through other regions.
+- **N and E must be `Copy + 'static`**: pointer-bearing types need
+  indirection through other regions.
 - **Cross-process backed by MMF.**
 
 ---
@@ -253,9 +255,9 @@ re-opening the files at process start restores the graph.
 ## Common pitfalls
 
 - **Concurrent writes without external synchronization.**
-  add_node, add_edge, remove_edge mutate per-node linked-list
-  heads; concurrent mutators corrupt structure. Wrap in a
-  per-process mutex if multiple writers exist.
+  add_edge and remove_edge read a node, change its list head and
+  write it back; two at once on one source lose an edge. Writers in
+  several processes need serialization that reaches all of them.
 
 - **Retaining a stale `EdgeIndex` after `remove_edge`.** The edge
   slot returns to the free list and a later `add_edge` reuses it;
@@ -264,27 +266,25 @@ re-opening the files at process start restores the graph.
   when their edge is removed. (Nodes have no removal, so
   `NodeIndex` values stay valid for the graph's lifetime.)
 
-- **Walking neighbors during another writer's add_edge.** A
-  reader may observe a partially-linked edge (the writer's
-  `next_edge` store happens before the head update; readers
-  see the new head pointing at a complete edge). Single-
-  writer eliminates the race.
+- **Walking neighbors during the writer's add_edge or remove_edge.**
+  The writer stores the edge before it moves the node's head, but
+  neither store is a Release and neither read an Acquire, so nothing
+  orders them for a reader on weakly ordered hardware, and a reader on
+  any hardware can read a node or an edge while it is being written. A
+  walk is exact once the writer has stopped.
 
 - **Sizing edges region too small for fan-out.** A node with
   100 out-edges consumes 100 edge slots. Plan for max-degree
   * node-count.
 
-- **Wrapping in a Mutex.** Pointless for reads; per-op reads
-  are already lock-free. Single writes need a mutex at most.
-
 ---
 
 ## References
 
-- Source: `crates/subetha-cxc/src/shared_graph.rs` (532 lines, 11
-  unit tests covering add_node + add_edge + neighbors, edge
-  removal + reuse, cross-handle visibility, struct N + E
-  payloads, and disk persistence). Full read API:
+- Source: `crates/subetha-cxc/src/shared_graph.rs` (11 unit tests
+  covering add_node + add_edge + neighbors, edge removal, cross-handle
+  visibility, struct N + E payloads, capacity, and disk persistence).
+  Full read API:
   node_count/edge_count/max_nodes/max_edges, node_value,
   edge_endpoints, out_degree, neighbors; `GraphError` is
   `Region` / `InvalidNode` / `InvalidEdge` / `IoError`.

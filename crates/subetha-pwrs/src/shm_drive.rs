@@ -2,14 +2,26 @@
 //! user and outliving the session, reached as `$shm:name`.
 //!
 //! PowerShell resolves `$drive:name` through a provider's content
-//! operations, so `$shm:name = value` is a `set_content` and `$shm:name`
-//! a `get_content`, and the item and container operations serve
-//! `Get-Item`, `Set-Item`, `Remove-Item` and `Get-ChildItem` on the same
-//! names. The values live in a [`SharedNamedValues`] store: the default
-//! drive's files are `shm.map`, `shm.arena` and `shm.epochs` in the
-//! user's SubEtha directory, the one the wait calibration caches in,
-//! and `New-PSDrive -PSProvider SubEthaShm -Root <directory>` opens the
-//! files of that name in another directory.
+//! operations, so `$shm:name = value` is a `clear_content` and then a
+//! `write_content`, and `$shm:name` a `get_content`. `Add-Content`
+//! appends to a name's value, and `Set-Content` replaces it with every
+//! batch its input gives. The item and container operations serve
+//! `Get-Item`, `Set-Item`, `Remove-Item`, `Get-ChildItem` with `-Filter`,
+//! `Rename-Item`, `Copy-Item` and `Move-Item` on the same names, and
+//! PowerShell expands a name with wildcards against the names a listing
+//! gives. The values live in a [`SharedNamedValues`] store: the default
+//! drive's files are `shm.<format>.map`, `shm.<format>.arena` and
+//! `shm.<format>.epochs` in the user's SubEtha directory, the one the wait
+//! calibration caches in, and `New-PSDrive -PSProvider SubEthaShm -Root
+//! <directory>` opens the files of that name in another directory. Every
+//! drive's root is its name, a colon and a separator, as the default
+//! drive's is, and the root item is its store's directory. The
+//! `<format>` is [`FORMAT`] in sixteen hex digits, derived from the three
+//! files' magics and the default drive's layout, so a release that changes
+//! any of them builds a fresh store beside an earlier release's, whose
+//! values stay in its own files. A default drive whose store does not open
+//! is left unmounted, and the module's import goes ahead with a warning
+//! naming the store's directory and what refused it.
 //!
 //! # Values
 //!
@@ -35,9 +47,9 @@ use pwrs::sys::{
     PS_TYPE_BOOL, PS_TYPE_DATETIME, PS_TYPE_F32, PS_TYPE_F64, PS_TYPE_I16, PS_TYPE_I32, PS_TYPE_I64, PS_TYPE_I8,
     PS_TYPE_STRING, PS_TYPE_U16, PS_TYPE_U32, PS_TYPE_U64, PS_TYPE_U8,
 };
-use pwrs::values::{DateTimeKind, PsDateTime};
+use pwrs::values::{enum_value, DateTimeKind, PsDateTime};
 use pwrs::PsType;
-use subetha_cxc::{NamedValuesError, NamedValuesLayout, SharedNamedValues};
+use subetha_cxc::{name_key, NamedValuesError, NamedValuesLayout, SharedNamedValues};
 
 /// Names the default drive holds.
 pub const NAMES: usize = 4096;
@@ -55,12 +67,50 @@ pub const MAX_CLASS: u32 = 25;
 /// Readers at once, across every process.
 pub const PINS: usize = 256;
 
-/// The name the three files share.
-pub const STEM: &str = "shm";
+/// The drive's name.
+pub const DRIVE: &str = "shm";
 
 /// The default drive's store.
 pub const LAYOUT: NamedValuesLayout =
     NamedValuesLayout { names: NAMES, arena_bytes: ARENA_BYTES, min_class: MIN_CLASS, max_class: MAX_CLASS, pins: PINS };
+
+/// The store's format: FNV-1a over the map's, the arena's and the epochs'
+/// magics and the five numbers of [`LAYOUT`]. Each of the three files
+/// changes its magic whenever its layout changes, so a change to any file's
+/// layout, or to the default drive's, gives the store new file names.
+pub const FORMAT: u64 = format_of(&[
+    subetha_cxc::MAP_MAGIC as u64,
+    subetha_cxc::RAW_ARENA_MAGIC,
+    subetha_cxc::EPOCH_MAGIC,
+    NAMES as u64,
+    ARENA_BYTES as u64,
+    MIN_CLASS as u64,
+    MAX_CLASS as u64,
+    PINS as u64,
+]);
+
+/// FNV-1a over the little-endian bytes of `words`, in order.
+const fn format_of(words: &[u64]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < words.len() {
+        let bytes = words[i].to_le_bytes();
+        let mut b = 0;
+        while b < bytes.len() {
+            hash ^= bytes[b] as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            b += 1;
+        }
+        i += 1;
+    }
+    hash
+}
+
+/// The name the three files share: the drive's name and [`FORMAT`] in
+/// sixteen hex digits, so the map is `shm.<format>.map`.
+pub fn stem() -> String {
+    format!("{DRIVE}.{FORMAT:016x}")
+}
 
 /// The tag byte ahead of a stored value.
 mod tag {
@@ -102,6 +152,52 @@ fn store_err(what: &str, e: NamedValuesError) -> PsError {
         NamedValuesError::Map(_) | NamedValuesError::Arena(_) | NamedValuesError::Epochs(_) => ErrorCategory::InvalidOperation,
     };
     PsError::new(category, "SubEthaShm", format!("{what}: {e}"))
+}
+
+/// Writes `text` to this session's host as `$Host.UI.WriteWarningLine`
+/// does, and to standard error where the thread runs no runspace or the
+/// host does not take it. The drive's import runs inside the import's own
+/// pipeline, with no pipeline of its own to write a warning record to,
+/// and a running pipeline's session state refuses calls from outside it,
+/// so the warning runs as a pipeline nested in the import's.
+fn warn_host(text: &str) {
+    match warn_through_host(text) {
+        Ok(true) => {}
+        Ok(false) => eprintln!("WARNING: {text}"),
+        Err(e) => eprintln!("WARNING: {text} (no host took it: {e})"),
+    }
+}
+
+/// Writes `text` as a host warning through a pipeline nested in the
+/// runspace this thread runs: false when the thread runs none.
+fn warn_through_host(text: &str) -> PsResult<bool> {
+    let runspace = PsType::from_name("System.Management.Automation.Runspaces.Runspace").call_static("get_DefaultRunspace", &[])?;
+    if runspace.is_null() {
+        return Ok(false);
+    }
+    let current = enum_value("System.Management.Automation.RunspaceMode", 0)?;
+    let nested = PsType::from_name("System.Management.Automation.PowerShell").call_static("Create", &[current])?;
+    let written = write_warning_line(&nested, text);
+    let disposed = nested.call("Dispose", &[]);
+    match (written, disposed) {
+        (Ok(()), Ok(_)) => Ok(true),
+        (Err(e), Ok(_)) | (Ok(()), Err(e)) => Err(e),
+        (Err(w), Err(d)) => Err(PsError::new(ErrorCategory::InvalidOperation, "SubEthaShm", format!("{w}; disposing the pipeline: {d}"))),
+    }
+}
+
+/// Runs `$Host.UI.WriteWarningLine(text)` in `nested`, an empty
+/// `PowerShell` on the current runspace; an error the script wrote is the
+/// error.
+fn write_warning_line(nested: &PsObject, text: &str) -> PsResult<()> {
+    nested.call("AddScript", &["param($Text) $Host.UI.WriteWarningLine($Text)".into_ps()?])?;
+    nested.call("AddArgument", &[text.into_ps()?])?;
+    nested.call("Invoke", &[])?;
+    if bool::from_ps(&nested.get("HadErrors")?)? {
+        let first = nested.get("Streams")?.get("Error")?.call("get_Item", &[0i32.into_ps()?])?;
+        return Err(PsError::new(ErrorCategory::InvalidOperation, "SubEthaShm", String::from_ps(&first.call("ToString", &[])?)?));
+    }
+    Ok(())
 }
 
 /// The bytes a value is stored as: its tag, then its bytes.
@@ -243,6 +339,16 @@ fn decode(bytes: &[u8]) -> PsResult<PsObject> {
     }
 }
 
+/// The objects a stored value holds as content: the elements of a byte
+/// array or a list, and any other value as itself. A string or a
+/// hashtable is one object, though either enumerates.
+fn content_of(value: PsObject) -> PsResult<Vec<PsObject>> {
+    match value.type_name()?.as_str() {
+        "System.Byte[]" | "System.Object[]" | "System.Collections.ArrayList" => Vec::<PsObject>::from_ps(&value),
+        _ => Ok(vec![value]),
+    }
+}
+
 /// A `SubEtha.ShmValue` item: the name and the value.
 fn item_of(name: &str, value: PsObject) -> PsResult<Item> {
     let obj = pwrs::object::new_psobject("SubEtha.ShmValue");
@@ -251,13 +357,31 @@ fn item_of(name: &str, value: PsObject) -> PsResult<Item> {
     Ok(Item::leaf(name, obj))
 }
 
+/// Whether `name` is selected by the `-Filter` of the call running now, a
+/// name pattern matched by PowerShell's own wildcard rules without regard
+/// to case, as FileSystem's is; every name is, with no filter.
+fn selected(filter: Option<&PsObject>, name: &str) -> PsResult<bool> {
+    match filter {
+        Some(pattern) => bool::from_ps(&pattern.call("IsMatch", &[name.into_ps()?])?),
+        None => Ok(true),
+    }
+}
+
+/// The call's `-Filter` as PowerShell's own wildcard pattern, matching
+/// without regard to case; None without one.
+fn filter_of_call() -> PsResult<Option<PsObject>> {
+    match pwrs::provider::call().filter {
+        Some(text) => Ok(Some(
+            PsType::from_name("System.Management.Automation.WildcardPattern").new(&[text.into_ps()?, "IgnoreCase".into_ps()?])?,
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Values under names, shared by every process of the user.
-#[provider(name = "SubEthaShm")]
+#[provider(name = "SubEthaShm", capabilities = ["Filter"])]
 pub struct ShmDrive {
     store: SharedNamedValues,
-    /// The root the drive was registered with, which names the
-    /// container and nothing in it.
-    root: String,
 }
 
 impl ShmDrive {
@@ -269,12 +393,12 @@ impl ShmDrive {
     }
 
     fn store_in(dir: &Path) -> PsResult<SharedNamedValues> {
-        SharedNamedValues::create(dir, STEM, LAYOUT).map_err(|e| store_err(&format!("obtaining the store in {}", dir.display()), e))
+        SharedNamedValues::create(dir, &stem(), LAYOUT).map_err(|e| store_err(&format!("obtaining the store in {}", dir.display()), e))
     }
 
-    fn is_root(&self, path: &str) -> bool {
-        let trimmed = path.trim_end_matches(['\\', '/']);
-        trimmed.is_empty() || trimmed.eq_ignore_ascii_case(self.root.trim_end_matches(['\\', '/']))
+    /// Whether `path` is the drive's root, the container of every name.
+    fn is_root(path: &str) -> bool {
+        path.trim_matches(['\\', '/']).is_empty()
     }
 
     /// The name a path addresses: its last segment.
@@ -284,6 +408,66 @@ impl ShmDrive {
             return Err(PsError::new(ErrorCategory::InvalidArgument, "SubEthaShmName", "a value needs a name"));
         }
         Ok(name)
+    }
+
+    /// The name a copy or a move of the value named `from` lands under at
+    /// `dest`: `from` itself when `dest` is the root, else the one segment
+    /// `dest` names.
+    fn dest_name(dest: &str, from: &str) -> PsResult<String> {
+        let trimmed = dest.trim_matches(['\\', '/']);
+        if trimmed.is_empty() {
+            return Ok(from.to_string());
+        }
+        if trimmed.contains(['\\', '/']) {
+            return Err(PsError::new(
+                ErrorCategory::InvalidArgument,
+                "SubEthaShmName",
+                format!("{dest} is not a name: a name is one path segment, below the root and above nothing"),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// The value named `from`'s bytes, or the error naming it absent.
+    fn bytes_of(&self, from: &str) -> PsResult<Vec<u8>> {
+        self.get_bytes(from)?
+            .ok_or_else(|| PsError::new(ErrorCategory::ObjectNotFound, "SubEthaShmName", format!("the drive holds no {from}")))
+    }
+
+    /// Refuse to put a value under `to`, which `store` holds already,
+    /// unless `-Force` was given: Move-Item's rule onto an existing file.
+    fn refuse_existing(store: &ShmDrive, to: &str) -> PsResult<()> {
+        if !pwrs::provider::call().force && store.get_bytes(to)?.is_some() {
+            return Err(PsError::new(
+                ErrorCategory::ResourceExists,
+                "SubEthaShmExists",
+                format!("the drive holds {to} already; -Force replaces it"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Give the value named `from` the name `to` on this drive. A name
+    /// that differs from `from` only in case is the same name, which the
+    /// store keeps as first written, so it is taken out before it goes
+    /// back in under the new spelling, and put back as it was if that
+    /// fails. Another name is written before `from` is taken out, so
+    /// another process can see both for a moment and never neither.
+    fn rename(&self, from: &str, to: &str) -> PsResult<Item> {
+        let bytes = self.bytes_of(from)?;
+        if name_key(from) == name_key(to) {
+            self.take(from)?;
+            if let Err(e) = self.store.set(to, &bytes) {
+                self.store
+                    .set(from, &bytes)
+                    .map_err(|back| store_err(&format!("writing {to}: {e}; putting {from} back"), back))?;
+                return Err(store_err(&format!("writing {to}"), e));
+            }
+        } else {
+            self.store.set(to, &bytes).map_err(|e| store_err(&format!("writing {to}"), e))?;
+            self.take(from)?;
+        }
+        item_of(to, decode(&bytes)?)
     }
 
     fn get_bytes(&self, name: &str) -> PsResult<Option<Vec<u8>>> {
@@ -301,16 +485,26 @@ impl ShmDrive {
 }
 
 impl Provider for ShmDrive {
+    /// The `shm:` drive over the user's store; none, with a warning naming
+    /// the store and what refused it, when the store does not open, so the
+    /// import goes ahead without the drive.
     fn default_drives() -> PsResult<Vec<(Drive, ShmDrive)>> {
-        let drive = ShmDrive { store: Self::default_store()?, root: String::new() };
-        Ok(vec![(Drive { name: STEM.to_string(), root: String::new() }, drive)])
+        match Self::default_store() {
+            Ok(store) => Ok(vec![(Drive { name: DRIVE.to_string(), root: String::new() }, ShmDrive { store })]),
+            Err(e) => {
+                warn_host(&format!("The {DRIVE}: drive is not mounted: {}", e.message));
+                Ok(Vec::new())
+            }
+        }
     }
 
-    /// A drive over the `shm` files in the directory `root` names, or over
-    /// the user's own when `root` is empty.
+    /// A drive `New-PSDrive` makes over the `shm` files in the directory
+    /// `root` names, or over the user's own when `root` is empty. The
+    /// drive's own root is empty whatever the directory, so PowerShell's
+    /// paths on it are its names, as on the default drive.
     fn new_drive(name: &str, root: &str) -> PsResult<(Drive, ShmDrive)> {
         let store = if root.is_empty() { Self::default_store()? } else { Self::store_in(Path::new(root))? };
-        Ok((Drive { name: name.to_string(), root: root.to_string() }, ShmDrive { store, root: root.to_string() }))
+        Ok((Drive { name: name.to_string(), root: String::new() }, ShmDrive { store }))
     }
 
     fn is_valid_path(_path: &str) -> bool {
@@ -318,19 +512,20 @@ impl Provider for ShmDrive {
     }
 
     fn item_exists(&mut self, path: &str) -> PsResult<bool> {
-        if self.is_root(path) {
+        if Self::is_root(path) {
             return Ok(true);
         }
         Ok(self.get_bytes(&Self::name_of(path)?)?.is_some())
     }
 
     fn is_item_container(&mut self, path: &str) -> PsResult<bool> {
-        Ok(self.is_root(path))
+        Ok(Self::is_root(path))
     }
 
+    /// The root item is the directory the drive's store is in.
     fn get_item(&mut self, path: &str) -> PsResult<Option<Item>> {
-        if self.is_root(path) {
-            return Ok(Some(Item::container(self.root.clone(), self.root.clone().into_ps()?)));
+        if Self::is_root(path) {
+            return Ok(Some(Item::container(String::new(), self.store.dir().display().to_string().into_ps()?)));
         }
         let name = Self::name_of(path)?;
         match self.get_bytes(&name)? {
@@ -354,17 +549,104 @@ impl Provider for ShmDrive {
         Ok(())
     }
 
-    /// The names, under the root; a name itself holds nothing.
+    /// The names, under the root, that the call's `-Filter` selects; a
+    /// name itself holds nothing.
     fn get_child_items(&mut self, path: &str, _recurse: bool) -> PsResult<Vec<Item>> {
-        if !self.is_root(path) {
+        if !Self::is_root(path) {
             return Ok(Vec::new());
         }
+        let filter = filter_of_call()?;
         let entries = self.store.entries().map_err(|e| store_err("listing the names", e))?;
-        entries.into_iter().map(|(name, bytes)| item_of(&name, decode(&bytes)?)).collect()
+        let mut items = Vec::with_capacity(entries.len());
+        for (name, bytes) in entries {
+            if selected(filter.as_ref(), &name)? {
+                items.push(item_of(&name, decode(&bytes)?)?);
+            }
+        }
+        Ok(items)
+    }
+
+    /// The names `get_child_items` lists, without decoding their values:
+    /// what PowerShell matches a name with wildcards against.
+    fn get_child_names(&mut self, path: &str) -> PsResult<Vec<String>> {
+        if !Self::is_root(path) {
+            return Ok(Vec::new());
+        }
+        let filter = filter_of_call()?;
+        let entries = self.store.entries().map_err(|e| store_err("listing the names", e))?;
+        let mut names = Vec::with_capacity(entries.len());
+        for (name, _) in entries {
+            if selected(filter.as_ref(), &name)? {
+                names.push(name);
+            }
+        }
+        Ok(names)
     }
 
     fn has_child_items(&mut self, path: &str) -> PsResult<bool> {
-        Ok(self.is_root(path) && !self.store.is_empty())
+        Ok(Self::is_root(path) && !self.store.is_empty())
+    }
+
+    /// `Rename-Item`: the value under the new name, refused when the drive
+    /// holds that name already, as FileSystem refuses one onto an existing
+    /// file. A new name that differs only in case changes the spelling.
+    fn rename_item(&mut self, path: &str, new_name: &str) -> PsResult<Option<Item>> {
+        let from = Self::name_of(path)?;
+        let to = Self::dest_name(new_name, &from)?;
+        if name_key(&from) != name_key(&to) && self.get_bytes(&to)?.is_some() {
+            return Err(PsError::new(ErrorCategory::ResourceExists, "SubEthaShmExists", format!("the drive holds {to} already")));
+        }
+        Ok(Some(self.rename(&from, &to)?))
+    }
+
+    /// `Copy-Item` within the drive: the value under the destination's
+    /// name as well, replacing a value there, as FileSystem's copy replaces
+    /// a file; the root as the destination keeps the name, which is no
+    /// copy at all and is refused.
+    fn copy_item(&mut self, path: &str, dest: &str, _recurse: bool) -> PsResult<Option<Item>> {
+        let from = Self::name_of(path)?;
+        let to = Self::dest_name(dest, &from)?;
+        if name_key(&from) == name_key(&to) {
+            return Err(PsError::new(ErrorCategory::InvalidArgument, "SubEthaShmName", format!("{from} cannot be copied onto itself")));
+        }
+        let bytes = self.bytes_of(&from)?;
+        self.store.set(&to, &bytes).map_err(|e| store_err(&format!("writing {to}"), e))?;
+        Ok(Some(item_of(&to, decode(&bytes)?)?))
+    }
+
+    /// `Copy-Item` to another shm: drive: the value under the destination's
+    /// name in that drive's store, replacing a value there.
+    fn copy_item_to(&mut self, path: &str, dest_drive: &mut Self, dest: &str, _recurse: bool) -> PsResult<Option<Item>> {
+        let from = Self::name_of(path)?;
+        let to = Self::dest_name(dest, &from)?;
+        let bytes = self.bytes_of(&from)?;
+        dest_drive.store.set(&to, &bytes).map_err(|e| store_err(&format!("writing {to}"), e))?;
+        Ok(Some(item_of(&to, decode(&bytes)?)?))
+    }
+
+    /// `Move-Item` within the drive: the value under the destination's
+    /// name and gone from its own, refused onto a name the drive holds
+    /// unless `-Force` replaces it, as FileSystem's move is.
+    fn move_item(&mut self, path: &str, dest: &str) -> PsResult<Option<Item>> {
+        let from = Self::name_of(path)?;
+        let to = Self::dest_name(dest, &from)?;
+        if name_key(&from) != name_key(&to) {
+            Self::refuse_existing(self, &to)?;
+        }
+        Ok(Some(self.rename(&from, &to)?))
+    }
+
+    /// `Move-Item` to another shm: drive: the value written to that
+    /// drive's store, then taken out of this one's, refused onto a name the
+    /// other drive holds unless `-Force` replaces it.
+    fn move_item_to(&mut self, path: &str, dest_drive: &mut Self, dest: &str) -> PsResult<Option<Item>> {
+        let from = Self::name_of(path)?;
+        let to = Self::dest_name(dest, &from)?;
+        Self::refuse_existing(dest_drive, &to)?;
+        let bytes = self.bytes_of(&from)?;
+        dest_drive.store.set(&to, &bytes).map_err(|e| store_err(&format!("writing {to}"), e))?;
+        self.take(&from)?;
+        Ok(Some(item_of(&to, decode(&bytes)?)?))
     }
 
     fn new_item(&mut self, path: &str, _item_type: &str, value: PsObject) -> PsResult<Option<Item>> {
@@ -386,33 +668,33 @@ impl Provider for ShmDrive {
         }
     }
 
-    /// One object is the value; several are stored as one array, or as a
-    /// byte array when every one is a byte, since the engine hands an
-    /// assigned array over one element at a time; none, or one `$null`,
-    /// removes the name.
-    fn set_content(&mut self, path: &str, content: Vec<PsObject>) -> PsResult<()> {
+    /// Appends the objects of one write to the name's content, which is
+    /// stored as one object when it is one, and otherwise as one array, or
+    /// as a byte array when every object is a byte, since the engine hands
+    /// an assigned array over one element at a time. None, or one `$null`,
+    /// writes nothing; an assignment clears the name first, so assigning
+    /// `$null` removes it.
+    fn write_content(&mut self, path: &str, lines: Vec<PsObject>) -> PsResult<()> {
         let name = Self::name_of(path)?;
-        match content.len() {
-            0 => {
-                self.take(&name)?;
-                Ok(())
-            }
-            1 if content[0].is_null() => {
-                self.take(&name)?;
-                Ok(())
-            }
-            1 => self.put(&name, &content[0]),
-            _ => {
-                let mut bytes = Vec::with_capacity(content.len());
-                for item in &content {
-                    if item.type_tag()? != PS_TYPE_U8 {
-                        return self.put(&name, &PsArray(content).into_ps()?);
-                    }
-                    bytes.push(u8::from_ps(item)?);
-                }
-                self.put(&name, &<u8 as IntoPs>::vec_into_ps(bytes)?)
-            }
+        if lines.is_empty() || (lines.len() == 1 && lines[0].is_null()) {
+            return Ok(());
         }
+        let mut content = match self.get_bytes(&name)? {
+            Some(bytes) => content_of(decode(&bytes)?)?,
+            None => Vec::new(),
+        };
+        content.extend(lines);
+        if content.len() == 1 {
+            return self.put(&name, &content[0]);
+        }
+        let mut bytes = Vec::with_capacity(content.len());
+        for item in &content {
+            if item.type_tag()? != PS_TYPE_U8 {
+                return self.put(&name, &PsArray(content).into_ps()?);
+            }
+            bytes.push(u8::from_ps(item)?);
+        }
+        self.put(&name, &<u8 as IntoPs>::vec_into_ps(bytes)?)
     }
 
     fn clear_content(&mut self, path: &str) -> PsResult<()> {

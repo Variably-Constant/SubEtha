@@ -92,10 +92,11 @@
 //! same chain meet at its first Empty or first tombstone, unless a
 //! remove opens a slot one of them has already passed: the other can
 //! then claim that slot while the first claims further on. A remove
-//! therefore bumps `removals` before its tombstone lands, and an
-//! insert whose claim finds the count moved since its walk began gives
-//! the claim back and walks again, which brings it to the other's
-//! entry.
+//! therefore marks itself in `removes` before its tombstone lands and
+//! again once it has. An insert whose claim finds `removes` moved since
+//! its walk began gives the claim back and walks again, which brings it
+//! to the other's entry, and a walk that begins with a remove in flight
+//! takes no tombstone, so two such inserts meet at the first Empty.
 //!
 //! # Capacity and load factor
 //!
@@ -124,7 +125,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::w8_table::{self, W8Table};
+
 pub const MAP_MAGIC: u32 = 0x4150_484D;
+/// The magic of a word map: a map whose key and value take at most 8 bytes
+/// together, its entries in 32-byte buckets after the header.
+pub const MAP_W8_MAGIC: u32 = 0x4150_4838;
 pub const MAP_PAYLOAD_BYTES: usize = 48;
 
 pub const SLOT_EMPTY: u8 = 0;
@@ -139,14 +145,41 @@ pub struct MapHeader {
     pub key_size: u32,
     pub value_size: u32,
     /// Monotonic counter of tombstones currently in the table.
-    /// Bumped by `remove`, zeroed by `compact`. Used by callers
-    /// (e.g. `SharedLRUCache`) to decide when to compact.
+    /// Bumped by `remove`, zeroed by `compact`. Used by callers to
+    /// decide when to compact.
     pub tombstones: AtomicU64,
-    /// Removes so far, each counted before its tombstone lands. An insert
-    /// of a new key reads it before its walk and again after its claim,
-    /// and gives the claim back when it moved.
-    pub removals: AtomicU64,
-    _pad: [u8; 24],
+    _retired: u64,
+    /// The removes that began, counted from bit 20, and the removes in
+    /// flight, below it. An insert of a new key reads it before its walk and
+    /// again after its claim, and gives the claim back when it moved.
+    pub removes: AtomicU64,
+    _pad: [u8; 16],
+}
+
+/// One remove begun in [`MapHeader::removes`]; the bits below it count the
+/// removes in flight.
+const REMOVE_BEGUN: u64 = 1 << 20;
+
+/// Whether a read of [`MapHeader::removes`] shows a remove in flight, between
+/// its mark and its tombstone. A remover that dies there leaves this true
+/// until `compact` or `clear`: walks take no tombstone, and nothing waits.
+#[inline(always)]
+pub(crate) const fn remove_in_flight(removes: u64) -> bool {
+    removes & (REMOVE_BEGUN - 1) != 0
+}
+
+impl MapHeader {
+    /// Mark a remove begun, before its tombstone lands.
+    #[inline]
+    pub(crate) fn begin_remove(&self) {
+        self.removes.fetch_add(REMOVE_BEGUN + 1, Ordering::SeqCst);
+    }
+
+    /// Mark a remove done, once its tombstone has landed.
+    #[inline]
+    pub(crate) fn end_remove(&self) {
+        self.removes.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[repr(C, align(64))]
@@ -167,15 +200,47 @@ pub const fn map_file_size(capacity: usize) -> usize {
     size_of::<MapHeader>() + capacity * size_of::<MapSlot>()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The file size of a word map of `capacity` buckets.
+pub const fn word_map_file_size(capacity: usize) -> usize {
+    size_of::<MapHeader>() + capacity * w8_table::BUCKET
+}
+
+#[derive(Debug)]
 pub enum MapError {
     Full,
     PayloadTooLarge,
-    LayoutMismatch,
+    /// The file holds a map of another shape; the mismatch names the field
+    /// and both values.
+    LayoutMismatch(crate::layout::Mismatch),
     /// [`compare_exchange`](SharedHashMap::compare_exchange) found no
     /// entry for the key.
     KeyAbsent,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for MapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "every slot is taken"),
+            Self::PayloadTooLarge => {
+                write!(f, "the key and value do not fit a slot, or a slice is the wrong size")
+            }
+            Self::LayoutMismatch(m) => write!(f, "a map of another shape: {m}"),
+            Self::KeyAbsent => write!(f, "no entry for the key"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for MapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::Full | Self::PayloadTooLarge | Self::LayoutMismatch(_) | Self::KeyAbsent => None,
+        }
+    }
 }
 
 /// A slot's hash word while its contents are not yet published: the
@@ -183,7 +248,7 @@ pub enum MapError {
 pub const HASH_UNSET: u64 = 0;
 
 impl From<std::io::Error> for MapError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +311,7 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 pub struct SharedHashMap<K: Copy + Eq + 'static, V: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     /// `capacity - 1`, valid only when `cap_is_pow2`.
@@ -256,6 +321,9 @@ pub struct SharedHashMap<K: Copy + Eq + 'static, V: Copy + 'static> {
     /// loop reduces twice per step (start + each probe), so this removes
     /// the DIV from the hash-map hot path when capacity is pow2.
     cap_is_pow2: bool,
+    /// The buckets a word map keeps its entries in; a table over none for
+    /// a map of slots.
+    w8: W8Table,
     _phantom: PhantomData<(K, V)>,
     header_sidecar: subetha_core::HandshakeHeader,
     ring_sidecar: Box<subetha_core::ObservationRing>,
@@ -275,11 +343,100 @@ impl<K: Copy + Eq + Send + Sync + 'static, V: Copy + Send + Sync + 'static>
 }
 
 impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
+    /// Whether this map is a word map: a key of 1 to 8 bytes and a value
+    /// that fit 8 bytes together, kept in a [`W8Table`] whose removes leave
+    /// no tombstone and whose operations never wait on one another.
+    const IS_WORD: bool = size_of::<K>() >= 1 && size_of::<K>() + size_of::<V>() <= 8;
+
+    fn magic() -> u32 {
+        if Self::IS_WORD { MAP_W8_MAGIC } else { MAP_MAGIC }
+    }
+
+    fn file_size(capacity: usize) -> usize {
+        if Self::IS_WORD { word_map_file_size(capacity) } else { map_file_size(capacity) }
+    }
+
     fn check_layout() -> Result<(), MapError> {
         if size_of::<K>() + size_of::<V>() > MAP_PAYLOAD_BYTES {
             return Err(MapError::PayloadTooLarge);
         }
+        if Self::IS_WORD && !crate::atomic_pair::supported() {
+            return Err(MapError::IoError(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this processor has no lock-free 16-byte compare-and-swap",
+            )));
+        }
         Ok(())
+    }
+
+    /// `(k, v)` as a word map's entry: the key's bytes, then the value's, in
+    /// memory order.
+    #[inline(always)]
+    fn entry(k: &K, v: &V) -> u64 {
+        let mut e = [0u8; 8];
+        // SAFETY: a word map's key and value take at most the 8 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(k as *const K as *const u8, e.as_mut_ptr(), size_of::<K>());
+            std::ptr::copy_nonoverlapping(v as *const V as *const u8, e.as_mut_ptr().add(size_of::<K>()), size_of::<V>());
+        }
+        u64::from_le_bytes(e)
+    }
+
+    /// A word map's entry for `k` with no value: the bits the table
+    /// compares keys by.
+    #[inline(always)]
+    fn key_bits(k: &K) -> u64 {
+        let mut e = [0u8; 8];
+        // SAFETY: as in `entry`.
+        unsafe { std::ptr::copy_nonoverlapping(k as *const K as *const u8, e.as_mut_ptr(), size_of::<K>()) };
+        u64::from_le_bytes(e)
+    }
+
+    /// The key a word map's entry holds.
+    fn key_of(e: u64) -> K {
+        let bytes = e.to_le_bytes();
+        let mut k = std::mem::MaybeUninit::<K>::uninit();
+        // SAFETY: the entry's low bytes are a key `entry` wrote.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), k.as_mut_ptr() as *mut u8, size_of::<K>());
+            k.assume_init()
+        }
+    }
+
+    /// The value a word map's entry holds.
+    #[inline(always)]
+    fn value_of(e: u64) -> V {
+        let bytes = e.to_le_bytes();
+        let mut v = std::mem::MaybeUninit::<V>::uninit();
+        // SAFETY: the bytes past the key are a value `entry` wrote.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(size_of::<K>()), v.as_mut_ptr() as *mut u8, size_of::<V>());
+            v.assume_init()
+        }
+    }
+
+    /// A word map's home bucket for `k`: FNV-1a over its bytes, which is
+    /// where a raw handle on the same file finds it too.
+    #[inline(always)]
+    fn home(&self, k: &K) -> usize {
+        // SAFETY: a key is size_of::<K>() readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(k as *const K as *const u8, size_of::<K>()) };
+        self.w8.home_of(fnv1a_64(bytes))
+    }
+
+    /// [`place`](Self::place) in a word map.
+    #[inline(always)]
+    fn word_place(&self, key: K, value: V, overwrite: bool) -> Result<Placed<V>, MapError> {
+        match self.w8.insert(self.home(&key), Self::entry(&key, &value), overwrite) {
+            Ok(w8_table::Placed::Inserted) => {
+                self.header().count.fetch_add(1, Ordering::AcqRel);
+                Ok(Placed::New)
+            }
+            Ok(w8_table::Placed::Replaced(old) | w8_table::Placed::Present(old)) => {
+                Ok(Placed::Existing(Self::value_of(old)))
+            }
+            Err(w8_table::Full) => Err(MapError::Full),
+        }
     }
 
     /// Obtain the map at `path`, initializing an empty one if the path does
@@ -290,33 +447,15 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     pub fn create(path: impl AsRef<Path>, capacity: usize) -> Result<Self, MapError> {
         Self::check_layout()?;
         assert!(capacity >= 2);
-        let total = map_file_size(capacity);
+        let total = Self::file_size(capacity);
         let (file, mmap) = crate::mmf_attach::create_or_attach(
             path.as_ref(),
             total,
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const MapHeader)).magic == MAP_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const MapHeader)).magic) },
+            u64::from(Self::magic()),
         )
-        .map_err(|e| {
-            if crate::mmf_attach::is_size_mismatch(&e) {
-                MapError::LayoutMismatch
-            } else {
-                // The raw OS error, before it is thrown away. MapError
-                // is Copy and carries only an ErrorKind, and ErrorKind
-                // is a lossy projection: StorageFull is reached from
-                // more than one Win32 code, and which one it is decides
-                // where to look. A caller holding the MapError cannot
-                // recover it, so it is said here or not at all.
-                eprintln!(
-                    "subetha-cxc: the region at {} ({total} bytes) could not be obtained: \
-                     {e} (kind {:?}, os error {:?})",
-                    path.as_ref().display(),
-                    e.kind(),
-                    e.raw_os_error(),
-                );
-                MapError::from(e)
-            }
-        })?;
+        .map_err(|e| crate::mmf_attach::attach_error(e, MapError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
     }
 
@@ -326,7 +465,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     pub fn reset(path: impl AsRef<Path>, capacity: usize) -> Result<Self, MapError> {
         Self::check_layout()?;
         assert!(capacity >= 2);
-        let total = map_file_size(capacity);
+        let total = Self::file_size(capacity);
         let (file, mmap) = crate::mmf_attach::reset(path.as_ref(), total, |ptr| unsafe {
             Self::init_region(ptr, capacity)
         })?;
@@ -348,7 +487,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
             (*hdr).capacity = capacity as u32;
             (*hdr).key_size = size_of::<K>() as u32;
             (*hdr).value_size = size_of::<V>() as u32;
-            std::ptr::write_volatile(&raw mut (*hdr).magic, MAP_MAGIC);
+            std::ptr::write_volatile(&raw mut (*hdr).magic, Self::magic());
         }
     }
 
@@ -356,17 +495,26 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// match this type at this capacity.
     fn from_region(file: File, mmap: MmapMut, capacity: usize) -> Result<Self, MapError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const MapHeader) };
-        if hdr.magic != MAP_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.key_size != size_of::<K>() as u32
-            || hdr.value_size != size_of::<V>() as u32
-        {
-            return Err(MapError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", u64::from(hdr.magic), u64::from(Self::magic())),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("key size", u64::from(hdr.key_size), size_of::<K>() as u64),
+            ("value size", u64::from(hdr.value_size), size_of::<V>() as u64),
+        ])
+        .map_err(MapError::LayoutMismatch)?;
+        let w8 = if Self::IS_WORD {
+            // SAFETY: the buckets follow the 64-byte header in the page-aligned
+            // mapping of word_map_file_size(capacity) bytes the handle holds,
+            // and check_layout found the 16-byte swap.
+            unsafe { W8Table::new(mmap.as_ptr().add(size_of::<MapHeader>()) as *mut u8, capacity, size_of::<K>()) }
+        } else {
+            W8Table::unused()
+        };
         Ok(Self {
-            _file: file, mmap, capacity,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity,
             cap_mask: capacity.wrapping_sub(1),
             cap_is_pow2: capacity.is_power_of_two(),
+            w8,
             _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
@@ -375,10 +523,15 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
 
     pub fn open(path: impl AsRef<Path>, expected_capacity: usize) -> Result<Self, MapError> {
         Self::check_layout()?;
-        let total = map_file_size(expected_capacity);
+        let total = Self::file_size(expected_capacity);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(MapError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(MapError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -551,7 +704,8 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// `Updated` when an existing key's value was overwritten,
     /// `Err(Full)` if the table has no slot for the key (probed
     /// every slot without finding Empty, a key match, or a
-    /// reclaimable tombstone).
+    /// reclaimable tombstone; no tombstone is reclaimable while a
+    /// remove is in flight).
     ///
     /// # Tombstone reuse
     ///
@@ -587,6 +741,9 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// key; when a claim is given back; and when the key's entry is
     /// removed between its hash matching and its lock.
     fn place(&self, key: K, value: V, overwrite: bool) -> Result<Placed<V>, MapError> {
+        if Self::IS_WORD {
+            return self.word_place(key, value, overwrite);
+        }
         let h = Self::hash_key(&key);
         let start = self.wrap(h as usize);
         loop {
@@ -600,12 +757,14 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
 
     /// One pass of the linear probe from `start`. Tracks the first
     /// tombstone seen so a probe that ends at an Empty claims the
-    /// tombstone in preference to the Empty.
+    /// tombstone in preference to the Empty, unless a remove is in flight
+    /// as the walk begins.
     fn probe_once(&self, h: u64, start: usize, key: &K, value: &V, overwrite: bool) -> Probe<V> {
         // Compared again once a slot is claimed; see `claim`. The walk's
         // loads are SeqCst so they fall in one order with the claims and
-        // with the count's reads and bumps.
-        let removals = self.header().removals.load(Ordering::SeqCst);
+        // with the marks' reads and writes.
+        let removes = self.header().removes.load(Ordering::SeqCst);
+        let reuse = !remove_in_flight(removes);
         let mut first_tombstone: Option<usize> = None;
         for i in 0..self.capacity {
             let idx = self.wrap(start + i);
@@ -615,12 +774,12 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
                 // End of the chain: the key is absent. Claim the tracked
                 // tombstone, else this Empty.
                 if let Some(tomb_idx) = first_tombstone {
-                    return match self.claim(tomb_idx, SLOT_TOMBSTONE, removals, h, key, value) {
+                    return match self.claim(tomb_idx, SLOT_TOMBSTONE, removes, h, key, value) {
                         Claim::Placed => Probe::Placed(Placed::New),
                         Claim::Lost | Claim::GaveBack => Probe::Restart,
                     };
                 }
-                match self.claim(idx, SLOT_EMPTY, removals, h, key, value) {
+                match self.claim(idx, SLOT_EMPTY, removes, h, key, value) {
                     Claim::Placed => return Probe::Placed(Placed::New),
                     Claim::GaveBack => return Probe::Restart,
                     // The Empty went to another writer; see what it became.
@@ -630,7 +789,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
             if state == SLOT_TOMBSTONE {
                 // Remember the first and keep probing, since a later slot
                 // may hold the key.
-                if first_tombstone.is_none() {
+                if reuse && first_tombstone.is_none() {
                     first_tombstone = Some(idx);
                 }
                 continue;
@@ -639,7 +798,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
                 Found::Here(existing) => return Probe::Placed(Placed::Existing(existing)),
                 Found::Moved => return Probe::Restart,
                 Found::Vacated => {
-                    if first_tombstone.is_none() {
+                    if reuse && first_tombstone.is_none() {
                         first_tombstone = Some(idx);
                     }
                 }
@@ -649,7 +808,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
         // Every slot walked with no key and no Empty: the tracked
         // tombstone is the last chance.
         match first_tombstone {
-            Some(tomb_idx) => match self.claim(tomb_idx, SLOT_TOMBSTONE, removals, h, key, value) {
+            Some(tomb_idx) => match self.claim(tomb_idx, SLOT_TOMBSTONE, removes, h, key, value) {
                 Claim::Placed => Probe::Placed(Placed::New),
                 Claim::Lost | Claim::GaveBack => Probe::Restart,
             },
@@ -703,7 +862,9 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// another key held it, where another insert of this key can land
     /// without passing this claim, so the claim is given back as a
     /// tombstone and the probe walks again.
-    fn claim(&self, idx: usize, from: u8, removals: u64, h: u64, key: &K, value: &V) -> Claim {
+    fn claim(&self, idx: usize, from: u8, removes: u64, h: u64, key: &K, value: &V) -> Claim {
+        #[cfg(test)]
+        crate::test_races::pause_point();
         let slot = self.slot(idx);
         if slot
             .state
@@ -718,7 +879,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
             // so it is cleared here before the payload lands.
             slot.hash.store(HASH_UNSET, Ordering::Release);
         }
-        if self.header().removals.load(Ordering::SeqCst) != removals {
+        if self.header().removes.load(Ordering::SeqCst) != removes {
             slot.state.store(SLOT_TOMBSTONE, Ordering::SeqCst);
             if from == SLOT_EMPTY {
                 self.header().tombstones.fetch_add(1, Ordering::AcqRel);
@@ -766,6 +927,9 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// `contains_key`, and `remove` so each public entry point
     /// pushes its own semantic op_kind without double-counting.
     fn get_inner(&self, key: &K) -> Option<V> {
+        if Self::IS_WORD {
+            return self.w8.get(self.home(key), Self::key_bits(key)).map(Self::value_of);
+        }
         let h = Self::hash_key(key);
         let start = self.wrap(h as usize);
         for i in 0..self.capacity {
@@ -836,6 +1000,13 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// lands between them. Bytes, not `PartialEq`: a `V` with padding
     /// or a NaN inside compares as its bits.
     pub fn compare_exchange(&self, key: &K, expected: V, new: V) -> Result<Result<(), V>, MapError> {
+        if Self::IS_WORD {
+            return match self.w8.compare_exchange(self.home(key), Self::entry(key, &expected), Self::entry(key, &new)) {
+                None => Err(MapError::KeyAbsent),
+                Some(Ok(())) => Ok(Ok(())),
+                Some(Err(found)) => Ok(Err(Self::value_of(found))),
+            };
+        }
         let h = Self::hash_key(key);
         let start = self.wrap(h as usize);
         for i in 0..self.capacity {
@@ -923,6 +1094,11 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     }
 
     fn remove_inner(&self, key: &K) -> Option<V> {
+        if Self::IS_WORD {
+            let e = self.w8.remove(self.home(key), Self::key_bits(key))?;
+            self.header().count.fetch_sub(1, Ordering::AcqRel);
+            return Some(Self::value_of(e));
+        }
         let h = Self::hash_key(key);
         let start = self.wrap(h as usize);
         for i in 0..self.capacity {
@@ -945,12 +1121,13 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
                 self.unlock_slot(slot, held);
                 return None;
             }
+            // Marked before the tombstone lands, so an insert of a new key
+            // whose walk passed this entry sees the mark move before it
+            // publishes, and again after, so a walk that passed the entry
+            // inside this window sees it too.
+            self.header().begin_remove();
             #[cfg(test)]
             crate::test_races::pause_point();
-            // Counted before the tombstone lands, so an insert of a new key
-            // whose walk passed this entry sees the count move before it
-            // publishes.
-            self.header().removals.fetch_add(1, Ordering::SeqCst);
             // Under the lock this fails only against a remove from a
             // process of an earlier release, which takes no lock.
             let tombstoned = slot
@@ -963,6 +1140,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
                 // the removed entry.
                 slot.hash.store(HASH_UNSET, Ordering::Release);
             }
+            self.header().end_remove();
             self.unlock_slot(slot, held);
             if !tombstoned {
                 return None;
@@ -979,18 +1157,24 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// concurrency-safe vs concurrent insert/remove - callers should
     /// ensure no other writers are active when calling this.
     pub fn clear(&self) {
-        for i in 0..self.capacity {
-            let slot = self.slot(i);
-            slot.state.store(SLOT_EMPTY, Ordering::Release);
+        if Self::IS_WORD {
+            self.w8.clear();
+        } else {
+            for i in 0..self.capacity {
+                let slot = self.slot(i);
+                slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
         }
         self.header().count.store(0, Ordering::Release);
         self.header().tombstones.store(0, Ordering::Release);
+        self.header().removes.store(0, Ordering::SeqCst);
         self.ring_sidecar
             .push_op(crate::sidecar_ops::hash_map::OP_CLEAR, 0);
     }
 
     /// Current tombstone count (slots marked dead by `remove` that
-    /// have not yet been reclaimed by `compact`).
+    /// have not yet been reclaimed by `compact`). A word map's removes
+    /// leave none, so it reads 0.
     #[inline]
     pub fn tombstone_count(&self) -> usize {
         self.header().tombstones.load(Ordering::Acquire) as usize
@@ -999,7 +1183,8 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// Heuristic: returns `true` if tombstones occupy at least
     /// `threshold_fraction` of capacity. Callers typically pass
     /// `0.30` (30 %) - past that, linear-probe chains stretch out
-    /// and lookup/insert latency degrades sharply. Cheap O(1).
+    /// and lookup/insert latency degrades sharply. Cheap O(1). A word
+    /// map holds no tombstones, so this is false for any fraction above 0.
     pub fn should_compact(&self, threshold_fraction: f64) -> bool {
         debug_assert!(
             (0.0..=1.0).contains(&threshold_fraction),
@@ -1010,7 +1195,8 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     }
 
     /// Reclaim tombstones via in-place rebuild. Returns the number
-    /// of slots reclaimed.
+    /// of slots reclaimed. A word map holds none, and returns 0 without
+    /// touching its table.
     ///
     /// # What it does
     ///
@@ -1040,6 +1226,10 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     pub fn compact(&self) -> Result<usize, MapError> {
         self.ring_sidecar
             .push_op(crate::sidecar_ops::hash_map::OP_COMPACT, 0);
+        if Self::IS_WORD {
+            // A word map's removes leave no tombstone to reclaim.
+            return Ok(0);
+        }
         let mut live: Vec<(K, V)> = Vec::with_capacity(self.len());
         let mut reclaimed = 0usize;
         for i in 0..self.capacity {
@@ -1057,6 +1247,7 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
         }
         self.header().count.store(0, Ordering::Release);
         self.header().tombstones.store(0, Ordering::Release);
+        self.header().removes.store(0, Ordering::SeqCst);
         for (k, v) in live {
             // Re-insert under single-writer contract: cannot race,
             // and `Full` is impossible because the live set fit in
@@ -1073,6 +1264,9 @@ impl<K: Copy + Eq + 'static, V: Copy + 'static> SharedHashMap<K, V> {
     /// that must see every entry snapshots again once the writers have
     /// returned.
     pub fn snapshot(&self) -> Vec<(K, V)> {
+        if Self::IS_WORD {
+            return self.w8.entries().into_iter().map(|e| (Self::key_of(e), Self::value_of(e))).collect();
+        }
         let mut out = Vec::with_capacity(self.len());
         for i in 0..self.capacity {
             let slot = self.slot(i);
@@ -1113,6 +1307,64 @@ mod tests {
     /// map so it drops after it.
     fn tmp(name: &str) -> crate::test_paths::TmpFile {
         crate::test_paths::TmpFile::new(format!("subetha-hashmap-{name}-{}.bin", std::process::id()))
+    }
+
+    /// A walk that read the remove count after a remove's bump and passed
+    /// that remove's slot before its tombstone landed, and an insert of the
+    /// same key that then took the tombstone, leave the key in one slot.
+    #[test]
+    fn one_key_holds_one_slot_when_a_remove_opens_a_slot_behind_an_insert() {
+        let p = tmp("behind");
+        let m: Arc<SharedHashMap<u64, u64>> = Arc::new(SharedHashMap::create(&p, 64).unwrap());
+        let home = |k: u64| m.wrap(SharedHashMap::<u64, u64>::hash_key(&k) as usize);
+        let other = 1u64;
+        let key = (2..).find(|&k| home(k) == home(other)).unwrap();
+        m.insert(other, 0).unwrap();
+
+        let (removing, remove) = stopped({
+            let m = Arc::clone(&m);
+            move || m.remove(&other)
+        });
+        let (placing, first) = stopped({
+            let m = Arc::clone(&m);
+            move || m.insert(key, 1)
+        });
+        removing.release();
+        assert_eq!(remove.join().unwrap(), Some(0));
+        let second = m.insert(key, 2).unwrap();
+        placing.release();
+        let first = first.join().unwrap().unwrap();
+
+        let copies = m.snapshot().iter().filter(|(k, _)| *k == key).count();
+        assert_eq!(copies, 1, "key {key} holds {copies} slots, the inserts returning {first:?} and {second:?}");
+        assert_eq!(m.len(), 1, "one key, counted once");
+    }
+
+    /// A walk that begins with a remove in flight passes a tombstone and
+    /// takes the first Empty, and a remover that never finishes stops
+    /// nothing but tombstone reuse, until `compact`.
+    #[test]
+    fn a_remove_in_flight_stops_tombstone_reuse_and_nothing_else() {
+        let p = tmp("in-flight");
+        let m: Arc<SharedHashMap<u64, u64>> = Arc::new(SharedHashMap::create(&p, 64).unwrap());
+        let home = |k: u64| m.wrap(SharedHashMap::<u64, u64>::hash_key(&k) as usize);
+        let opened = 1u64;
+        let key = (2..).find(|&k| home(k) == home(opened)).unwrap();
+        m.insert(opened, 0).unwrap();
+        m.remove(&opened).unwrap();
+        assert_eq!(m.tombstone_count(), 1);
+
+        m.header().begin_remove();
+        assert!(remove_in_flight(m.header().removes.load(Ordering::SeqCst)));
+        m.insert(key, 1).unwrap();
+        assert_eq!(m.tombstone_count(), 1, "the tombstone stayed, the key took the Empty past it");
+        assert_eq!(m.get(&key), Some(1), "and is found past the tombstone");
+
+        assert_eq!(m.compact().unwrap(), 1);
+        assert!(!remove_in_flight(m.header().removes.load(Ordering::SeqCst)), "compact clears what a dead remover left");
+        m.remove(&key).unwrap();
+        m.insert(key, 2).unwrap();
+        assert_eq!(m.tombstone_count(), 0, "the tombstone is taken once no remove is in flight");
     }
 
     #[test]
@@ -1170,16 +1422,16 @@ mod tests {
         let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 32).unwrap();
         assert!(matches!(
             SharedHashMap::<u32, u64>::create(&p, 16),
-            Err(MapError::LayoutMismatch),
+            Err(MapError::LayoutMismatch(_)),
         ));
         assert!(matches!(
             SharedHashMap::<u64, u64>::create(&p, 32),
-            Err(MapError::LayoutMismatch),
+            Err(MapError::LayoutMismatch(_)),
         ));
         let started = std::time::Instant::now();
         assert!(matches!(
             SharedHashMap::<u32, u64>::create(&p, 64),
-            Err(MapError::LayoutMismatch),
+            Err(MapError::LayoutMismatch(_)),
         ));
         assert!(
             started.elapsed() < crate::mmf_attach::INIT_WAIT / 2,
@@ -1238,7 +1490,7 @@ mod tests {
         m.insert(2, 2).unwrap();
         m.insert(3, 3).unwrap();
         m.insert(4, 4).unwrap();
-        assert_eq!(m.insert(5, 5).err(), Some(MapError::Full));
+        assert!(matches!(m.insert(5, 5).err(), Some(MapError::Full)));
         // Update of existing key still works.
         assert_eq!(m.insert(1, 100).unwrap(), InsertOutcome::Updated);
     }
@@ -1277,7 +1529,7 @@ mod tests {
     #[test]
     fn a_snapshot_passes_over_a_slot_claimed_but_not_yet_published() {
         let p = tmp("claimed");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 16).unwrap();
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 16).unwrap();
         m.insert(1, 10).unwrap();
 
         // A second insert held between its claim and its publish, as a
@@ -1291,7 +1543,7 @@ mod tests {
             .expect("the claim");
         assert_eq!(m.snapshot(), vec![(1, 10)], "a slot an insert has claimed and not yet written is not an entry");
 
-        m.publish_claimed(idx, SharedHashMap::<u32, u32>::hash_key(&2), &2, &20);
+        m.publish_claimed(idx, SharedHashMap::<u32, u64>::hash_key(&2), &2, &20);
         m.header().count.fetch_add(1, Ordering::AcqRel);
         let mut snap = m.snapshot();
         snap.sort();
@@ -1364,7 +1616,7 @@ mod tests {
         impl Eq for BigKey {}
         let p = tmp("too-large");
         let r = SharedHashMap::<BigKey, u32>::create(&p, 4);
-        assert_eq!(r.err(), Some(MapError::PayloadTooLarge));
+        assert!(matches!(r.err(), Some(MapError::PayloadTooLarge)));
     }
 
     #[test]
@@ -1404,12 +1656,34 @@ mod tests {
         assert_eq!(m.load_factor(), 0.3);
     }
 
+    /// A word map's removes free their buckets at once: no tombstone is
+    /// counted, compact has nothing to reclaim, and churn through many more
+    /// keys than it holds never fills it; a full one still refuses a new
+    /// key.
+    #[test]
+    fn a_word_maps_removes_leave_no_tombstone() {
+        let p = tmp("word-churn");
+        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 8).unwrap();
+        for k in 0..10_000u32 {
+            assert_eq!(m.insert(k, k ^ 7).unwrap(), InsertOutcome::Inserted, "key {k}");
+            assert_eq!(m.remove(&k), Some(k ^ 7));
+        }
+        assert_eq!(m.tombstone_count(), 0);
+        assert!(!m.should_compact(0.01));
+        assert_eq!(m.compact().unwrap(), 0);
+        for k in 0..8u32 {
+            m.insert(k, k).unwrap();
+        }
+        assert!(matches!(m.insert(99, 0), Err(MapError::Full)));
+        assert_eq!(m.len(), 8);
+    }
+
     #[test]
     fn remove_bumps_tombstone_counter() {
         let p = tmp("tomb-counter");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 16).unwrap();
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 16).unwrap();
         assert_eq!(m.tombstone_count(), 0);
-        for k in 0..5u32 { m.insert(k, k).unwrap(); }
+        for k in 0..5u32 { m.insert(k, u64::from(k)).unwrap(); }
         assert_eq!(m.tombstone_count(), 0);
         m.remove(&1);
         m.remove(&3);
@@ -1434,8 +1708,8 @@ mod tests {
     #[test]
     fn compact_reclaims_tombstones() {
         let p = tmp("compact-reclaim");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 16).unwrap();
-        for k in 0..10u32 { m.insert(k, k * 10).unwrap(); }
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 16).unwrap();
+        for k in 0..10u32 { m.insert(k, u64::from(k) * 10).unwrap(); }
         for k in [0u32, 2, 4, 6, 8] { m.remove(&k); }
         assert_eq!(m.tombstone_count(), 5);
         let reclaimed = m.compact().unwrap();
@@ -1478,12 +1752,12 @@ mod tests {
         // tombstone-reuse path is not exercised. Compact must
         // reclaim every dead slot exactly.
         let p = tmp("compact-churn");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 64).unwrap();
-        for k in 0..32u32 { m.insert(k, k).unwrap(); }
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 64).unwrap();
+        for k in 0..32u32 { m.insert(k, u64::from(k)).unwrap(); }
         for round in 0..16u32 {
             m.remove(&round);
             let new_key = 100 + round;
-            m.insert(new_key, new_key).unwrap();
+            m.insert(new_key, u64::from(new_key)).unwrap();
         }
         assert_eq!(m.tombstone_count(), 16);
         let live_before = m.len();
@@ -1494,7 +1768,7 @@ mod tests {
         for round in 0..16u32 {
             assert_eq!(m.get(&round), None);
             let new_key = 100 + round;
-            assert_eq!(m.get(&new_key), Some(new_key));
+            assert_eq!(m.get(&new_key), Some(u64::from(new_key)));
         }
     }
 
@@ -1505,8 +1779,8 @@ mod tests {
         // returning Full. This validates the tombstone-reuse-on-
         // insert path.
         let p = tmp("reuse-avoids-full");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 8).unwrap();
-        for k in 0..8u32 { m.insert(k, k).unwrap(); }
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 8).unwrap();
+        for k in 0..8u32 { m.insert(k, u64::from(k)).unwrap(); }
         m.remove(&3);
         assert_eq!(m.tombstone_count(), 1);
         // Without reuse this returns Full (7 live + 1 tombstone
@@ -1527,8 +1801,8 @@ mod tests {
         // that lack the insert pressure to trigger reuse
         // naturally.
         let p = tmp("compact-still-useful");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 32).unwrap();
-        for k in 0..20u32 { m.insert(k, k).unwrap(); }
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 32).unwrap();
+        for k in 0..20u32 { m.insert(k, u64::from(k)).unwrap(); }
         for k in 0..15u32 { m.remove(&k); }
         assert_eq!(m.tombstone_count(), 15);
         let reclaimed = m.compact().unwrap();
@@ -1540,11 +1814,11 @@ mod tests {
     #[test]
     fn should_compact_threshold_logic() {
         let p = tmp("should-compact");
-        let m: SharedHashMap<u32, u32> = SharedHashMap::create(&p, 100).unwrap();
+        let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 100).unwrap();
         // 0 tombstones / 100 capacity = 0.0
         assert!(!m.should_compact(0.01));
         // Insert 50, remove 30 → 30 tombstones / 100 = 0.30.
-        for k in 0..50u32 { m.insert(k, k).unwrap(); }
+        for k in 0..50u32 { m.insert(k, u64::from(k)).unwrap(); }
         for k in 0..30u32 { m.remove(&k); }
         assert_eq!(m.tombstone_count(), 30);
         assert!(m.should_compact(0.30));
@@ -1627,14 +1901,14 @@ mod tests {
     fn compare_exchange_swaps_only_on_the_expected_bytes() {
         let p = tmp("cas");
         let m: SharedHashMap<u32, u64> = SharedHashMap::create(&p, 16).unwrap();
-        assert_eq!(m.compare_exchange(&1, 0, 5), Err(MapError::KeyAbsent));
+        assert!(matches!(m.compare_exchange(&1, 0, 5), Err(MapError::KeyAbsent)));
         m.insert(1, 10).unwrap();
-        assert_eq!(m.compare_exchange(&1, 99, 11), Ok(Err(10)), "a mismatch reports the current value");
+        assert_eq!(m.compare_exchange(&1, 99, 11).unwrap(), Err(10), "a mismatch reports the current value");
         assert_eq!(m.get(&1), Some(10), "and writes nothing");
-        assert_eq!(m.compare_exchange(&1, 10, 11), Ok(Ok(())));
+        assert_eq!(m.compare_exchange(&1, 10, 11).unwrap(), Ok(()));
         assert_eq!(m.get(&1), Some(11));
         m.remove(&1);
-        assert_eq!(m.compare_exchange(&1, 11, 12), Err(MapError::KeyAbsent));
+        assert!(matches!(m.compare_exchange(&1, 11, 12), Err(MapError::KeyAbsent)));
     }
 
     /// Writers contending on a single key's value through compare_exchange
@@ -1794,7 +2068,7 @@ mod tests {
         assert!(!exchange.is_finished(), "the compare_exchange waits on the slot lock the stopped remove holds");
         pause.release();
         assert_eq!(remove.join().unwrap(), Some(100), "the remove hands back the value the entry held when it went");
-        assert_eq!(exchange.join().unwrap(), Err(MapError::KeyAbsent), "the compare_exchange finds the entry gone");
+        assert!(matches!(exchange.join().unwrap(), Err(MapError::KeyAbsent)), "the compare_exchange finds the entry gone");
         assert_eq!(m.get(&7), None);
         assert_eq!(m.len(), 0);
     }
@@ -1825,7 +2099,7 @@ mod tests {
             .compare_exchange(SLOT_TOMBSTONE, SLOT_OCCUPIED, Ordering::AcqRel, Ordering::Acquire)
             .expect("the remove left a's slot a tombstone");
         pause.release();
-        assert_eq!(exchange.join().unwrap(), Err(MapError::KeyAbsent), "the compare_exchange finds the entry gone");
+        assert!(matches!(exchange.join().unwrap(), Err(MapError::KeyAbsent)), "the compare_exchange finds the entry gone");
         m.publish_claimed(slot, SharedHashMap::<u64, u64>::hash_key(&b), &b, &20);
         m.header().count.fetch_add(1, Ordering::AcqRel);
         assert_eq!(m.get(&a), None);
@@ -1856,7 +2130,7 @@ mod tests {
         assert!(!remove.is_finished(), "the remove waits on the slot lock the stopped swap holds");
         pause.release();
         let swapped = swap.join().unwrap();
-        assert!(swapped == Ok(Some(100)), "the swap hands back the value it replaced: {swapped:?}");
+        assert!(matches!(swapped, Ok(Some(100))), "the swap hands back the value it replaced: {swapped:?}");
         assert_eq!(remove.join().unwrap(), Some(200), "the remove hands back the value the swap put there");
         assert_eq!(m.get(&7), None);
         assert_eq!(m.len(), 0);

@@ -6,15 +6,11 @@ weight: 90
 # Citations and references
 
 CXC composes algorithms from the published lock-free, probabilistic
-data-structure, and distributed-systems literature. This page records
-the source of each named algorithm or pattern the codebase uses, the
-original publication or canonical specification, and the file under
-`crates/` that implements it.
-
-The intent is a single authoritative attribution list: every algorithm
-named in source comments has a citation here, and every citation here
-points at concrete file paths so the reader can verify the
-implementation against the source paper.
+data-structure, distributed-systems and transport literature. This page
+records the source of each named algorithm or pattern the codebase uses,
+the original publication or canonical specification, and the file under
+`crates/` that implements it, so the reader can verify the implementation
+against the source.
 
 ## Lock-free queues and stacks
 
@@ -32,6 +28,19 @@ implementation against the source paper.
   enqueue / dequeue. The byte layout works the same way whether the
   ring backs a same-process channel, a cross-process MMF, or a
   disk-persistent file.
+
+### Lamport single-producer, single-consumer ring
+
+- **Source**: Leslie Lamport, *Specifying Concurrent Program Modules*,
+  ACM Transactions on Programming Languages and Systems 5(2), April
+  1983, pp. 190-222. <https://doi.org/10.1145/69624.357207>
+- **Used in**:
+  [`crates/subetha-cxc/src/spsc_ring.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/spsc_ring.rs)
+  (`SpscRingCore`), which `SharedRingMpmc`, `SharedRingMpsc` and the
+  lanes of `AdaptiveRing` compose.
+- **Role**: a head only the producer writes and a tail only the consumer
+  writes, so neither side needs a CAS: a push or a pop is one Acquire
+  load of the other side's counter and one Release store of its own.
 
 ### Treiber stack
 
@@ -56,7 +65,10 @@ implementation against the source paper.
   proactive top-down split/merge variant follows Cormen, Leiserson,
   Rivest, Stein, *Introduction to Algorithms* (B-Trees chapter).
 - **Used in**:
-  [`crates/subetha-cxc/src/shared_btree_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_btree_map.rs).
+  [`crates/subetha-cxc/src/shared_btree_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_btree_map.rs)
+  (`SharedBTreeMap`) and
+  [`crates/subetha-cxc/src/raw_btree_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/raw_btree_map.rs)
+  (`RawBTreeMap`, keys and values sized at run time).
 - **Role**: cross-process ordered map with O(log N) bounds and
   cache-friendly multi-key nodes; a global seqlock makes reads
   lock-free against a single writer, and the contiguous per-node key
@@ -70,11 +82,14 @@ implementation against the source paper.
   <https://doi.org/10.1145/1073970.1073974>
 - **Used in**:
   [`crates/subetha-cxc/src/shared_deque.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque.rs)
-  (`SharedDeque<T>`).
-- **Role**: asymmetric SPMC deque with owner-side `push` and `pop` that
-  pay no atomic CAS on the fast path (just Relaxed loads / stores on
-  the `bottom` index) and thief-side `steal` that pays exactly one CAS
-  on the `top` index. Lifting the protocol into a memory-mapped file
+  (`SharedDeque<T>`), and with three items per slot in
+  [`crates/subetha-cxc/src/shared_deque_fcl.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque_fcl.rs)
+  (`SharedDequeFcl`).
+- **Role**: asymmetric SPMC deque. The owner's `push` writes its slot,
+  fences Release and stores `bottom`; its `pop` stores `bottom`, fences
+  SeqCst and reads `top`, with a CAS on `top` only when it races a
+  thief for the last item. A thief's `steal` pays one CAS on `top`.
+  Lifting the protocol into a memory-mapped file
   lets the same primitive serve in-process worker-thread stealing and
   cross-process work distribution, because the atomics touch physical
   pages whose coherence is identical to the cross-thread case (kernel
@@ -98,11 +113,10 @@ implementation against the source paper.
   cache line so one Release-store publishes K items together and one
   cache-line transfer delivers K items to a claiming thief - is a
   direct application of the standard parallel-systems result that
-  cross-core coherence cost is per-line, not per-byte. The
-  particular three-item-per-64-byte layout used in
+  cross-core coherence cost is per-line, not per-byte.
   [`SharedDequeKhpd`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque_khpd.rs)
-  comes from internal research on sub-Chase-Lev MMF deque variants
-  benchmarked on Zen+ R7 2700 + EPYC 9B14 Genoa.
+  carries three 16-byte items and an 8-byte state word in each
+  64-byte line.
 - **Used in**:
   [`crates/subetha-cxc/src/shared_deque_khpd.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque_khpd.rs)
   (`SharedDequeKhpd`).
@@ -126,30 +140,36 @@ implementation against the source paper.
   `array_queue.rs` source header credits Vyukov verbatim.
 - **Source (LOH composition)**: architectural pattern. The hybrid -
   a process-private owner-side LIFO that drains a batch into a
-  Vyukov-sequenced LCRQ ring via one `tail.fetch_add(N)` plus N
-  Release-stores - amortizes the producer-counter atomic over an
-  arbitrary batch size while keeping the per-item owner-side push
-  at zero atomic cost. Comes from internal research on sub-Chase-
-  Lev MMF deque variants.
+  Vyukov-sequenced LCRQ ring via one compare-and-swap on `tail` that
+  reserves N slots, plus N Release-stores - amortizes the
+  producer-counter atomic over an arbitrary batch size while keeping
+  the per-item owner-side push at zero atomic cost.
 - **Used in**:
   [`crates/subetha-cxc/src/shared_deque_loh.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque_loh.rs)
-  (`SharedDequeLoh`).
+  (`SharedDequeLoh`), and in
+  [`crates/subetha-cxc/src/shared_deque_khl.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_deque_khl.rs)
+  (`SharedDequeKhl`), whose Vyukov-sequenced slots carry three items
+  each and whose owner reserves a batch's slots by one Release-store
+  on its own `tail`.
 - **Role**: a sibling to `SharedDeque` (Chase-Lev) and
   `SharedDequeKhpd` (publication-line) for workloads where the
-  producer can batch K items per call and pay one
-  `tail.fetch_add(K)` plus K Release-stores per call instead of K
-  independent Release-stores on `bottom`. The win zone is bursty
+  producer can batch K items per call and pay one compare-and-swap on
+  `tail` plus K Release-stores per call instead of K independent
+  Release-stores on `bottom`. The win zone is bursty
   dispatch where the per-burst migration amortizes over many items
   per cache-line bounce.
 
 ### Per-thief mailbox + WAITPKG hardware wait
 
 - **Source (ISA)**: Intel WAITPKG extension specification
-  (`UMONITOR` / `UMWAIT` / `TPAUSE`). Introduced in the Intel
-  64 and IA-32 Architectures Software Developer's Manual, Volume 2;
-  shipped on Tremont (2019), Tiger Lake (2020) and later Intel
-  cores, and AMD Zen 5 (2024) and later AMD cores.
-  <https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/waitpkg-instructions.html>
+  (`UMONITOR` / `UMWAIT` / `TPAUSE`), in the Intel 64 and IA-32
+  Architectures Software Developer's Manual, Volume 2.
+  <https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html>.
+  It shipped on Intel's Tremont Atoms, Alder Lake and later client
+  parts, and Sapphire Rapids and later Xeons. Tiger Lake and AMD Zen 5
+  have `MOVDIR64B` without it, as
+  [GCC's per-CPU lists](https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html)
+  show.
 - **Source (deque shape)**: architectural pattern. Per-thief
   mailbox cache lines eliminate the shared-head CAS contention of
   classical work-stealing deques (Chase-Lev, LCRQ, etc.) by making
@@ -167,8 +187,9 @@ implementation against the source paper.
   mailbox layout gives a zero-CAS-contention steal path; the
   WAITPKG branch additionally lets the thief halt the logical CPU
   via `UMONITOR` + `UMWAIT` so idle thieves do not burn pipeline
-  slots polling. Hosts without WAITPKG (most pre-2020 silicon and
-  AMD Zen+/2/3/4) fall through to a `PAUSE`-spin path automatically.
+  slots polling. Hosts without WAITPKG (AMD parts through Zen 5, and
+  Intel cores before those above, Tiger Lake included) fall through to
+  a `PAUSE`-spin path automatically.
 
 ## Memory reclamation and consistency
 
@@ -180,12 +201,13 @@ implementation against the source paper.
   (PDCS), 1998.
 - **Used in**:
   [`crates/subetha-core/src/handshake.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-core/src/handshake.rs)
-  (`HandshakeHeader` documents the standard RCU/epoch double-check
-  pattern explicitly), and indirectly by `AdaptiveIpc<T>` whenever
-  it reads the strategy tag to pick its underlying primitive.
-- **Role**: the sidecar swaps a strategy tag while live readers
-  continue without taking a lock; readers re-check the tag after the
-  operation to detect a mid-flight migration and retry.
+  (`HandshakeHeader` documents the RCU/epoch double-check pattern; its
+  `enter_op`/`exit_op` bracket and the `MigrationGuard` in the
+  `migration` module are a building block that no shipped primitive
+  calls).
+- **Role**: a writer swaps a strategy tag while live readers continue
+  without taking a lock; a reader re-checks the tag after its
+  operation to detect a migration that ran during it, and retries.
 
 ### Seqlock
 
@@ -196,14 +218,14 @@ implementation against the source paper.
   (The pattern itself comes from the Linux kernel; Boehm's paper is
   the formal C++/Rust-style memory-model treatment.)
 - **Used in**:
-  [`crates/subetha-cxc/src/heartbeat.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/heartbeat.rs)
-  (`HeartbeatTable::snapshot`, the SeqLock-protected slot read),
-  [`crates/subetha-cxc/src/event_state_log.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/event_state_log.rs)
-  (the materialized state cell),
-  [`crates/subetha-cxc/src/owner_lease.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/owner_lease.rs)
-  (the SeqLock-protected payload cell),
-  and the per-slot writes in
-  [`crates/subetha-cxc/src/shared_broadcast_ring.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_broadcast_ring.rs).
+  [`crates/subetha-cxc/src/shared_btree_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_btree_map.rs)
+  and
+  [`crates/subetha-cxc/src/raw_btree_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/raw_btree_map.rs)
+  (the B-tree's version-checked reads), and
+  [`crates/subetha-cxc/src/shared_hash_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_hash_map.rs)
+  and
+  [`crates/subetha-cxc/src/raw_hash_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/raw_hash_map.rs)
+  (each 64-byte slot of a map whose entries are larger than 8 bytes).
 - **Role**: even-odd version counter around payload writes; multi-word
   reads detect torn updates and retry without locking writers.
 
@@ -215,7 +237,11 @@ implementation against the source paper.
   with Allowable Errors*, Communications of the ACM 13(7), July 1970.
   <https://doi.org/10.1145/362686.362692>
 - **Used in**:
-  [`crates/subetha-cxc/src/shared_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_bloom_filter.rs).
+  [`crates/subetha-cxc/src/shared_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_bloom_filter.rs),
+  [`crates/subetha-cxc/src/shared_blocked_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_blocked_bloom_filter.rs)
+  and
+  [`crates/subetha-pointers/src/bloom_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/bloom_pointer.rs)
+  (`Bloom64`, `BloomFine`).
 
 ### Bloom-filter double-hashing
 
@@ -223,9 +249,13 @@ implementation against the source paper.
   Same Performance: Building a Better Bloom Filter*, Random Structures
   and Algorithms 33(2), 2008 (preliminary version at ESA 2006).
   <https://doi.org/10.1002/rsa.20208>
-- **Used in**: same file as above. Two seeded FNV-1a hashes form a
-  linear-combination basis for the `k` independent indices the Bloom
-  filter needs, instead of paying `k` separate hash computations.
+- **Used in**:
+  [`crates/subetha-cxc/src/shared_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_bloom_filter.rs)
+  and
+  [`crates/subetha-cxc/src/shared_count_min_sketch.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_count_min_sketch.rs).
+  Two hashes form a linear-combination basis for the `k` independent
+  indices the filter needs, instead of paying `k` separate hash
+  computations.
 
 ### Count-Min Sketch
 
@@ -269,6 +299,25 @@ implementation against the source paper.
   [`crates/subetha-cxc/src/shared_hash_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_hash_map.rs)
   (`fnv1a_64`, the probe hash for the open-addressed table).
 
+### MurmurHash3's 64-bit finalizer and FxHash
+
+- **Source**: Austin Appleby, *SMHasher*, public domain, for `fmix64`.
+  <https://github.com/aappleby/smhasher>. The rotate-xor-multiply chain
+  follows FxHash, as in `rustc-hash`.
+  <https://github.com/rust-lang/rustc-hash>
+- **Used in**: `fmix64` in
+  [`crates/subetha-cxc/src/shared_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_bloom_filter.rs),
+  [`crates/subetha-cxc/src/shared_blocked_bloom_filter.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_blocked_bloom_filter.rs),
+  [`crates/subetha-cxc/src/shared_count_min_sketch.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_count_min_sketch.rs),
+  [`crates/subetha-cxc/src/shared_hyper_log_log.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_hyper_log_log.rs)
+  and
+  [`crates/subetha-pointers/src/bloom_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/bloom_pointer.rs),
+  whose `FxBloomHasher` is the FxHash-style chain.
+- **Role**: a multiply leaves a product's low bits depending only on the
+  key's low bits, and these structures slice their indices from fixed
+  bit positions, so the finalizer mixes every output bit from every
+  input bit first.
+
 ### Linear probing (open-addressed hash table)
 
 - **Source**: Donald E. Knuth, *The Art of Computer Programming, Volume
@@ -276,9 +325,26 @@ implementation against the source paper.
   the 1962-63 working notes that inform this section).
 - **Used in**:
   [`crates/subetha-cxc/src/shared_hash_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_hash_map.rs)
-  (each slot lives in its own cache line; the entire table is a flat
-  array in the MMF, so sequential probing dominates probe-variance on
-  speculative-prefetch CPUs).
+  and
+  [`crates/subetha-cxc/src/raw_hash_map.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/raw_hash_map.rs):
+  a map whose entries are larger than 8 bytes probes a flat array of
+  64-byte slots in the MMF, one slot to a cache line.
+
+### Purcell-Harris non-blocking open addressing
+
+- **Source**: Chris Purcell and Tim Harris, *Non-blocking hashtables
+  with open addressing*, University of Cambridge Computer Laboratory
+  Technical Report UCAM-CL-TR-639, 2005.
+  <https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-639.html>
+- **Used in**:
+  [`crates/subetha-cxc/src/w8_table.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/w8_table.rs)
+  (`W8Table`, the table behind the hash maps whose entries are at most
+  8 bytes).
+- **Role**: each 32-byte bucket keeps the probe bound of the keys homed
+  at it, so a lookup scans a key's home bucket out to that bound and a
+  removed key's slot is free at once, with no tombstone; a slot's head
+  word and entry word change together by one compare-and-swap, and no
+  operation waits on another.
 
 ## Operating-system primitives
 
@@ -286,8 +352,10 @@ implementation against the source paper.
 
 - **Source**: IEEE Std 1003.1-2024 (POSIX.1-2024).
   <https://pubs.opengroup.org/onlinepubs/9799919799/functions/mmap.html>
-- **Used by**: every `Shared*` type in `subetha-cxc`, through the
-  `memmap2` crate.
+- **Used by**: the file-backed `Shared*` types in `subetha-cxc`,
+  through the `memmap2` crate, and directly by
+  [`hugepages.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/hugepages.rs)
+  for huge-page mappings.
 - **Role**: multiple processes attach the same memory-mapped file and
   observe each other's atomic writes because the atomic operations
   touch physical pages regardless of which page table maps them.
@@ -295,15 +363,20 @@ implementation against the source paper.
 ### `CreateFileMapping` (Windows equivalent)
 
 - **Source**: Win32 API documentation.
-  <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createfilemappingw>
-- **Used by**: same set of types as above, on Windows targets.
+  <https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw>
+- **Used by**: the same types as above on Windows targets, through
+  `memmap2`, and directly by
+  [`large_pages.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/large_pages.rs)
+  and
+  [`fd_handoff.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/fd_handoff.rs).
 
 ### `memmap2` crate
 
 - **Source**: <https://crates.io/crates/memmap2>
 - **Role**: portable Rust wrapper over POSIX `mmap` and the Windows
-  `CreateFileMapping` + `MapViewOfFile` pair. Every cross-process
-  primitive in SubEtha goes through this crate.
+  `CreateFileMapping` + `MapViewOfFile` pair. The file-backed
+  cross-process primitives map through it; the huge-page, large-page
+  and fd hand-off mappings call the operating system directly.
 
 ## Distributed-system patterns
 
@@ -322,6 +395,186 @@ implementation against the source paper.
   `closure_id -> handler` map at startup and the wire carries
   `(closure_id, args_bytes)` records that any peer (including a
   failover target) can execute.
+
+### Path expressions
+
+- **Source**: R. H. Campbell and A. N. Habermann, *The specification of
+  process synchronization by path expressions*, Operating Systems,
+  Lecture Notes in Computer Science 16, 1974, pp. 89-102.
+  <https://doi.org/10.1007/BFb0029355>
+- **Used in**:
+  [`crates/subetha-cxc/src/ring_contract.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/ring_contract.rs)
+  (`RingContract`).
+- **Role**: a ring's legal operation envelope declared as one artifact,
+  which the rings enforce at attach time and a policy consults as a
+  feasible-region filter.
+
+## Clocks
+
+### Hybrid logical clock
+
+- **Source**: Sandeep S. Kulkarni, Murat Demirbas, Deepak Madappa,
+  Bharadwaj Avva and Marcelo Leone, *Logical Physical Clocks*, OPODIS
+  2014, pp. 17-32. <https://doi.org/10.1007/978-3-319-14472-6_2>
+- **Used in**:
+  [`crates/subetha-cxc/src/shared_fence_clock.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_fence_clock.rs)
+  (`SharedFenceClock`) and
+  [`crates/subetha-pointers/src/versioned_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/versioned_pointer.rs)
+  (`HybridLogicalClock`).
+- **Role**: a physical timestamp and a logical counter that breaks ties,
+  giving a total order that respects causality in two `u64`s.
+
+### Vector clocks
+
+- **Source**: Colin J. Fidge, *Timestamps in Message-Passing Systems
+  That Preserve the Partial Ordering*, 11th Australian Computer Science
+  Conference, 1988, and Friedemann Mattern, *Virtual Time and Global
+  States of Distributed Systems*, Parallel and Distributed Algorithms,
+  1989.
+- **Used in**:
+  [`crates/subetha-pointers/src/versioned_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/versioned_pointer.rs)
+  (`VectorClock`, `VectorClockPointer`).
+- **Role**: one counter per node, so two clocks can be told apart as
+  ordered or concurrent, which one timestamp cannot express.
+
+## Pointers and capabilities
+
+### Umbra strings
+
+- **Source**: Thomas Neumann and Michael Freitag, *Umbra: A Disk-Based
+  System with In-Memory Performance*, CIDR 2020.
+  <https://www.cidrdb.org/cidr2020/papers/p29-neumann-cidr20.pdf>
+- **Used in**:
+  [`crates/subetha-pointers/src/umbra_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/umbra_pointer.rs)
+  (`UmbraPointer`) and
+  [`crates/subetha-cxc/src/shared_umbra_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/shared_umbra_pointer.rs)
+  (`SharedUmbraPointer`).
+- **Role**: a 4-byte content prefix beside the pointer, so a comparison
+  that fails never reads the target.
+
+### CHERI capabilities
+
+- **Source**: Robert N. M. Watson et al., *CHERI: A Hybrid
+  Capability-System Architecture for Scalable Software
+  Compartmentalization*, IEEE Symposium on Security and Privacy, 2015.
+  <https://doi.org/10.1109/SP.2015.9>
+- **Used in**:
+  [`crates/subetha-pointers/src/adaptive_cheri_pointer.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/adaptive_cheri_pointer.rs)
+  (`ReadableCapability`, `WritableCapability`), and for the same
+  descriptor over a batch,
+  [`crates/subetha-pointers/src/adaptive_rasp_batch.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-pointers/src/adaptive_rasp_batch.rs)
+  (`RaspBatch`).
+- **Role**: the bounds and permissions model, checked here in software
+  on every target rather than by capability hardware.
+
+## Transport
+
+### Reed-Solomon erasure coding with a Cauchy matrix
+
+- **Source**: Irving S. Reed and Gustave Solomon, *Polynomial Codes Over
+  Certain Finite Fields*, Journal of the SIAM 8(2), 1960, pp. 300-304.
+  <https://doi.org/10.1137/0108018>. The Cauchy parity matrix follows
+  Johannes Blomer et al., *An XOR-Based Erasure-Resilient Coding
+  Scheme*, ICSI Technical Report TR-95-048, 1995.
+- **Used in**:
+  [`crates/subetha-cxc/src/fec.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/fec.rs).
+- **Role**: a block of K source packets ships with R parity packets, and
+  any K of the K + R reconstruct it with no retransmit round trip. Every
+  square submatrix of a Cauchy matrix is invertible, which is what gives
+  the code that property.
+
+### Sliding-window random linear code
+
+- **Source**: Vincent Roca and Belkacem Teibi, *Sliding Window Random
+  Linear Code (RLC) Forward Erasure Correction (FEC) Schemes for
+  FECFRAME*, RFC 8681, 2020. <https://www.rfc-editor.org/rfc/rfc8681>.
+  SubEtha's coefficients come from a fixed table of 64 constants rather
+  than that document's generator.
+- **Used in**:
+  [`crates/subetha-cxc/src/rlc_fec.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/rlc_fec.rs).
+- **Role**: repair symbols interleaved with the source symbols, so an
+  isolated loss is recovered from the next repair without waiting for a
+  block boundary.
+
+### BBR
+
+- **Source**: Neal Cardwell, Yuchung Cheng, C. Stephen Gunn, Soheil
+  Hassas Yeganeh and Van Jacobson, *BBR: Congestion-Based Congestion
+  Control*, ACM Queue 14(5), 2016, pp. 20-53.
+  <https://doi.org/10.1145/3012426.3022184>, with
+  [`draft-cardwell-iccrg-bbr-congestion-control`](https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control)
+  and
+  [`draft-cheng-iccrg-delivery-rate-estimation`](https://datatracker.ietf.org/doc/html/draft-cheng-iccrg-delivery-rate-estimation).
+- **Used in**:
+  [`crates/subetha-cxc/src/bbr.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/bbr.rs)
+  and
+  [`crates/subetha-cxc/src/path_model_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/path_model_sensor.rs).
+- **Role**: bottleneck bandwidth as a windowed maximum of the delivery
+  rate and propagation delay as a windowed minimum of the round-trip
+  time, which a queue moves in opposite directions.
+
+### Sprout's stochastic forecast
+
+- **Source**: Keith Winstein, Anirudh Sivaraman and Hari Balakrishnan,
+  *Stochastic Forecasts Achieve High Throughput and Low Delay over
+  Cellular Networks*, NSDI 2013.
+  <https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/winstein>.
+  The filter is R. E. Kalman, *A New Approach to Linear Filtering and
+  Prediction Problems*, Journal of Basic Engineering 82(1), 1960,
+  pp. 35-45. <https://doi.org/10.1115/1.3662552>
+- **Used in**:
+  [`crates/subetha-cxc/src/forecast_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/forecast_sensor.rs).
+- **Role**: a conservative lower bound on the rate the next tick will
+  deliver, so a sender can act ahead of a dip.
+
+### WBest
+
+- **Source**: Mingzhe Li, Mark Claypool and Robert Kinicki, *WBest: A
+  bandwidth estimation tool for IEEE 802.11 wireless networks*, IEEE
+  Conference on Local Computer Networks, 2008.
+  <https://doi.org/10.1109/LCN.2008.4664193>
+- **Used in**:
+  [`crates/subetha-cxc/src/wbest_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/wbest_sensor.rs).
+- **Role**: available bandwidth on a path whose last hop is wireless,
+  from packet pairs and then a packet train, with no flooding.
+
+### Loss differentiation
+
+- **Source**: Song Cen, Pamela C. Cosman and Geoffrey M. Voelker,
+  *End-to-end differentiation of congestion and wireless losses*,
+  IEEE/ACM Transactions on Networking 11(5), 2003, pp. 703-717.
+  <https://doi.org/10.1109/TNET.2003.818187>
+- **Used in**:
+  [`crates/subetha-cxc/src/loss_class_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/loss_class_sensor.rs).
+- **Role**: a hybrid of the paper's mBiaz and Spike algorithms, telling a
+  congestion drop from a random wireless one.
+
+### IETF specifications
+
+- [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000): QUIC's
+  variable-length integers in
+  [`control_frame.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/control_frame.rs)
+  and its anti-amplification factor in
+  [`sens_rlc.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/sens_rlc.rs).
+- [RFC 9265](https://www.rfc-editor.org/rfc/rfc9265): forward erasure
+  correction coding and congestion control, for the signal in
+  [`sens_rlc.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/sens_rlc.rs).
+- [RFC 8985](https://www.rfc-editor.org/rfc/rfc8985) (RACK-TLP) and
+  [RFC 2883](https://www.rfc-editor.org/rfc/rfc2883) (D-SACK): telling
+  reordering from loss in
+  [`reliable_udp.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/reliable_udp.rs).
+- [RFC 6817](https://www.rfc-editor.org/rfc/rfc6817): the LEDBAT
+  delay-based pacer in
+  [`udp_bridge.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/udp_bridge.rs).
+- [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298): the smoothed
+  round-trip time in
+  [`path_model_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/path_model_sensor.rs).
+- [RFC 3550](https://www.rfc-editor.org/rfc/rfc3550): interarrival jitter
+  in
+  [`temporal_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/temporal_sensor.rs).
+- [RFC 3168](https://www.rfc-editor.org/rfc/rfc3168): the ECN codepoint
+  in
+  [`path_sensor.rs`](https://github.com/Variably-Constant/SubEtha/blob/main/crates/subetha-cxc/src/path_sensor.rs).
 
 ## See also
 

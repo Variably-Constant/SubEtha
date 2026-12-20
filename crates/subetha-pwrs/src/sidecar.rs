@@ -44,7 +44,6 @@ pub(crate) fn scan_cadence(
     }
     match scan_interval_us.or(default_us) {
         None => Err(arg_err(format!("a managed {ring} needs -ScanIntervalUs; the library names no default"))),
-        Some(0) => Err(arg_err("ScanIntervalUs must be at least one microsecond")),
         Some(us) => Ok(Some(std::time::Duration::from_micros(us))),
     }
 }

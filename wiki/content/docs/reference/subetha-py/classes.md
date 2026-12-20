@@ -5,7 +5,7 @@ weight: 10
 
 # Every class, in full
 
-All 94 classes the extension exports, with every method,
+All 98 classes the extension exports, with every method,
 its full signature and what it answers. Generated from the type
 stub by `crates/subetha-py/tools/export_reference.py`; the stub is
 held against the compiled module by `tests/test_surface.py`, so a
@@ -25,11 +25,11 @@ Each description here is the opening paragraph of the method's
 doc comment. Many carry more than that, on what an answer means
 or what the call does not do, and `help()` shows all of it.
 
-All 728 methods carry a description.
+All 815 methods carry a description.
 
 ## Contents
 
-[`Adaptive`](#adaptive), [`AdaptiveQueue`](#adaptivequeue), [`Arena`](#arena), [`Atomic`](#atomic), [`BTreeMap`](#btreemap), [`BitVec`](#bitvec), [`BlockedBloomFilter`](#blockedbloomfilter), [`BloomFilter`](#bloomfilter), [`BroadcastRing`](#broadcastring), [`Capacity`](#capacity), [`CapacityRing`](#capacityring), [`CausalClock`](#causalclock), [`Cell`](#cell), [`Channel`](#channel), [`Clock`](#clock), [`Condvar`](#condvar), [`CountMinSketch`](#countminsketch), [`Deque`](#deque), [`EpochBarrier`](#epochbarrier), [`Epochs`](#epochs), [`FenceClock`](#fenceclock), [`FineBloom`](#finebloom), [`Forecast`](#forecast), [`FrameRegion`](#frameregion), [`Graph`](#graph), [`HandleTable`](#handletable), [`HashMap`](#hashmap), [`Heartbeat`](#heartbeat), [`Histogram`](#histogram), [`Hold`](#hold), [`HolderTable`](#holdertable), [`HyperLogLog`](#hyperloglog), [`InstanceStats`](#instancestats), [`KvMap`](#kvmap), [`LamportConsumer`](#lamportconsumer), [`LamportProducer`](#lamportproducer), [`LaneClaim`](#laneclaim), [`LanedMap`](#lanedmap), [`LanedPin`](#lanedpin), [`LazyValue`](#lazyvalue), [`LeaderElection`](#leaderelection), [`LeaseHold`](#leasehold), [`LinkedList`](#linkedlist), [`LocaleRing`](#localering), [`LossBursts`](#lossbursts), [`LossKind`](#losskind), [`LruCache`](#lrucache), [`MapPin`](#mappin), [`MpmcConsumer`](#mpmcconsumer), [`MpmcProducer`](#mpmcproducer), [`MpscConsumer`](#mpscconsumer), [`MpscProducer`](#mpscproducer), [`Notifier`](#notifier), [`NotifierSet`](#notifierset), [`OrderedReceiver`](#orderedreceiver), [`OwnerLease`](#ownerlease), [`PathChanges`](#pathchanges), [`Periodicity`](#periodicity), [`PermitHold`](#permithold), [`PubSub`](#pubsub), [`QosPolicy`](#qospolicy), [`QosSnapshot`](#qossnapshot), [`QuicBridgeClient`](#quicbridgeclient), [`QuicBridgeServer`](#quicbridgeserver), [`RWLock`](#rwlock), [`RateLimiter`](#ratelimiter), [`Region`](#region), [`Registration`](#registration), [`ReorderWindow`](#reorderwindow), [`Reservoir`](#reservoir), [`Ring`](#ring), [`RoundTripShape`](#roundtripshape), [`Semaphore`](#semaphore), [`SensReceiver`](#sensreceiver), [`SensSender`](#senssender), [`SharedArc`](#sharedarc), [`Slab`](#slab), [`SlabPin`](#slabpin), [`SpscRing`](#spscring), [`Stack`](#stack), [`Subscriber`](#subscriber), [`TcpBridgeClient`](#tcpbridgeclient), [`TcpBridgeServer`](#tcpbridgeserver), [`TimePointTile`](#timepointtile), [`Timing`](#timing), [`TinyBloom`](#tinybloom), [`TopologyMap`](#topologymap), [`Tower`](#tower), [`Universal`](#universal), [`Vec`](#vec), [`VersionChain`](#versionchain), [`VersionedMap`](#versionedmap), [`VersionedSlab`](#versionedslab), [`WorkQueue`](#workqueue)
+[`Adaptive`](#adaptive), [`AdaptiveQueue`](#adaptivequeue), [`Arena`](#arena), [`Atomic`](#atomic), [`AtomicBool`](#atomicbool), [`AtomicU32`](#atomicu32), [`BTreeMap`](#btreemap), [`BitVec`](#bitvec), [`BlockedBloomFilter`](#blockedbloomfilter), [`BloomFilter`](#bloomfilter), [`BroadcastRing`](#broadcastring), [`Capacity`](#capacity), [`CapacityRing`](#capacityring), [`CausalClock`](#causalclock), [`Cell`](#cell), [`Channel`](#channel), [`Clock`](#clock), [`Condvar`](#condvar), [`CountMinSketch`](#countminsketch), [`Deque`](#deque), [`EpochBarrier`](#epochbarrier), [`Epochs`](#epochs), [`FenceClock`](#fenceclock), [`FineBloom`](#finebloom), [`Forecast`](#forecast), [`ForkArena`](#forkarena), [`ForkHandle`](#forkhandle), [`ForkSnapshot`](#forksnapshot), [`FrameRegion`](#frameregion), [`Graph`](#graph), [`HandleTable`](#handletable), [`HashMap`](#hashmap), [`Heartbeat`](#heartbeat), [`Histogram`](#histogram), [`HolderTable`](#holdertable), [`HyperLogLog`](#hyperloglog), [`IndexPin`](#indexpin), [`IndexTicket`](#indexticket), [`InstanceStats`](#instancestats), [`KvMap`](#kvmap), [`LamportConsumer`](#lamportconsumer), [`LamportProducer`](#lamportproducer), [`LaneClaim`](#laneclaim), [`LanedMap`](#lanedmap), [`LanedPin`](#lanedpin), [`LazyValue`](#lazyvalue), [`LeaderElection`](#leaderelection), [`LinkedList`](#linkedlist), [`LocaleRing`](#localering), [`LossBursts`](#lossbursts), [`LossKind`](#losskind), [`LruCache`](#lrucache), [`MapPin`](#mappin), [`MpmcConsumer`](#mpmcconsumer), [`MpmcProducer`](#mpmcproducer), [`MpscConsumer`](#mpscconsumer), [`MpscProducer`](#mpscproducer), [`Notifier`](#notifier), [`NotifierSet`](#notifierset), [`OrderedReceiver`](#orderedreceiver), [`PathChanges`](#pathchanges), [`Periodicity`](#periodicity), [`PubSub`](#pubsub), [`QosPolicy`](#qospolicy), [`QosSnapshot`](#qossnapshot), [`QuicBridgeClient`](#quicbridgeclient), [`QuicBridgeServer`](#quicbridgeserver), [`RateLimiter`](#ratelimiter), [`Region`](#region), [`Registration`](#registration), [`ReorderWindow`](#reorderwindow), [`Reservoir`](#reservoir), [`Ring`](#ring), [`RoundTripShape`](#roundtripshape), [`SensReceiver`](#sensreceiver), [`SensSender`](#senssender), [`SharedArc`](#sharedarc), [`SharedForkHandle`](#sharedforkhandle), [`Slab`](#slab), [`SlabPin`](#slabpin), [`SpscRing`](#spscring), [`Stack`](#stack), [`Subscriber`](#subscriber), [`TcpBridgeClient`](#tcpbridgeclient), [`TcpBridgeServer`](#tcpbridgeserver), [`TimePointTile`](#timepointtile), [`Timing`](#timing), [`TinyBloom`](#tinybloom), [`TopologyMap`](#topologymap), [`Tower`](#tower), [`Universal`](#universal), [`Vec`](#vec), [`VersionChain`](#versionchain), [`VersionedIndex`](#versionedindex), [`VersionedMap`](#versionedmap), [`VersionedSlab`](#versionedslab), [`VyukovRing`](#vyukovring), [`WorkQueue`](#workqueue)
 
 ## Adaptive
 
@@ -64,7 +64,7 @@ All 728 methods carry a description.
 | `recv_many(self, max_items: int=256) -> list[bytes]` | method | Everything waiting, up to `max_items`, in one crossing. |
 | `send(self, item: bytes) -> bool` | method | Send one item, answering False when it is full. |
 | `send_for(self, item: bytes, timeout: float | None=None) -> bool` | method | Wait until the item can be sent, or until `timeout` seconds have passed. Answers False on a timeout. |
-| `send_many(self, items: Sequence[bytes]) -> int` | method | Send a run of items as one batch, which is also what tells the queue the traffic comes in batches and may be worth a different shape. |
+| `send_many(self, items: Sequence[bytes]) -> int` | method | Send a run of items as one batch without waiting, answering how many went in: it stops at the first item a full queue refuses. The run is also what tells the queue its traffic comes in batches and may be worth a different shape. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Whatever shape it changed into inside the block is the one it is still in afterward, and anything queued stays queued. |
 | `__init__(self, path: str, capacity: int=1024, senders: int=1, readers: int=1, ordering: str='per_producer', auto_order: float | None=None) -> None` | method | `capacity` is the number of items in flight, rounded up to a power of two. `senders` and `readers` are where it starts; what it becomes is decided by the traffic. |
@@ -107,10 +107,45 @@ All 728 methods carry a description.
 | `load(self, order: str='seq_cst') -> int` | method | Read the value. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str) -> Atomic` | staticmethod | Attach to an atomic that already exists, leaving its value alone. |
-| `store(self, value: int, order: str='seq_cst') -> None` | method | Write the value, discarding whatever was there without reading it. Use `swap` when the previous value matters, or `compare_exchange` when the write should land only if nobody else got there first. |
+| `reset(path: str, init: int=0) -> Atomic` | staticmethod | Make the file at `path` a fresh atomic holding `init`, whatever it held, for a caller that owns the path. On Windows this fails while any process still maps the file. |
+| `store(self, value: int, order: str='seq_cst') -> None` | method | Write the value, discarding whatever was there without reading it. Use `swap` when the previous value matters, or `compare_exchange` when the write should land only if nobody else got there first. `order` is `relaxed`, `release` or `seq_cst`; a store refuses `acquire` and `acq_rel` with a `ValueError`. |
 | `swap(self, value: int, order: str='seq_cst') -> int` | method | Put `value` in and answer what was there, in one step nothing else can get between. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The mapping goes when the last reference to this object goes, not at the end of the block, and the file outlives the process either way. |
+| `__init__(self, path: str, init: int=0) -> None` | method | Obtain the atomic at `path`, creating it holding `init` when the file does not exist and attaching to its live value when it does. |
+
+## AtomicBool
+
+| Method | Kind | What it does |
+|---|---|---|
+| `load(self, order: str='seq_cst') -> bool` | method | Read the flag. `order` is `relaxed`, `acquire` or `seq_cst`, as on `Atomic`. |
+| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
+| `open(path: str) -> AtomicBool` | staticmethod | Attach to a flag that already exists, leaving its value alone. |
+| `reset(path: str, init: bool=False) -> AtomicBool` | staticmethod | Make the file at `path` a fresh flag holding `init`, whatever it held, for a caller that owns the path. On Windows this fails while any process still maps the file. |
+| `store(self, value: bool, order: str='seq_cst') -> None` | method | Set the flag to `value`. `order` is `relaxed`, `release` or `seq_cst`. |
+| `swap(self, value: bool, order: str='seq_cst') -> bool` | method | Set the flag to `value` and answer what it was, in one step nothing else can get between: the caller that sees `False` come back is the one that set it. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The mapping goes when the last reference to this object goes, and the file outlives the process either way. |
+| `__init__(self, path: str, init: bool=False) -> None` | method | Obtain the flag at `path`, creating it holding `init` when the file does not exist and attaching to its live value when it does, so a racing peer never resets a flag another process already set. |
+
+## AtomicU32
+
+| Method | Kind | What it does |
+|---|---|---|
+| `compare_exchange(self, expected: int, new: int, order: str='seq_cst') -> int` | method | Put `new` in only if the value is still `expected`, and answer what was there either way; the answer being `expected` is how a caller knows it won. |
+| `fetch_add(self, value: int=1, order: str='seq_cst') -> int` | method | Add, and answer what the value was before. Adding past what a thirty-two bit number holds wraps round, as it does in Rust and in C. |
+| `fetch_and(self, value: int, order: str='seq_cst') -> int` | method | Clear every bit that is not set in `value`, and answer what the value was before. |
+| `fetch_or(self, value: int, order: str='seq_cst') -> int` | method | Set every bit that is set in `value`, and answer what the value was before. |
+| `fetch_sub(self, value: int=1, order: str='seq_cst') -> int` | method | Subtract, and answer what the value was before. Taking more than the value holds wraps round to the top. |
+| `fetch_xor(self, value: int, order: str='seq_cst') -> int` | method | Flip every bit that is set in `value`, and answer what the value was before. |
+| `load(self, order: str='seq_cst') -> int` | method | Read the value. `order` is `relaxed`, `acquire` or `seq_cst`, as on `Atomic`. |
+| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
+| `open(path: str) -> AtomicU32` | staticmethod | Attach to an atomic that already exists, leaving its value alone. |
+| `reset(path: str, init: int=0) -> AtomicU32` | staticmethod | Make the file at `path` a fresh 32-bit atomic holding `init`, whatever it held, for a caller that owns the path. On Windows this fails while any process still maps the file. |
+| `store(self, value: int, order: str='seq_cst') -> None` | method | Write the value, discarding whatever was there without reading it. `order` is `relaxed`, `release` or `seq_cst`. |
+| `swap(self, value: int, order: str='seq_cst') -> int` | method | Put `value` in and answer what was there, in one step nothing else can get between. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The mapping goes when the last reference to this object goes, and the file outlives the process either way. |
 | `__init__(self, path: str, init: int=0) -> None` | method | Obtain the atomic at `path`, creating it holding `init` when the file does not exist and attaching to its live value when it does. |
 
 ## BTreeMap
@@ -148,7 +183,7 @@ All 728 methods carry a description.
 | Method | Kind | What it does |
 |---|---|---|
 | `clear(self, index: int) -> bool` | method | Clear bit `index` and report what it was. |
-| `get(self, index: int) -> bool` | method | Whether bit `index` is set, without changing it. An index past the capacity is an `OSError`. |
+| `get(self, index: int) -> bool` | method | Whether bit `index` is set, without changing it. An index past the capacity is an `IndexError`. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str, capacity_bits: int) -> BitVec` | staticmethod | Attach to a bit vector that already exists, raising `OSError` when it does not. `capacity_bits` must be the one it was created with. |
 | `set(self, index: int) -> bool` | method | Set bit `index` and report what it was. |
@@ -222,7 +257,7 @@ All 728 methods carry a description.
 | `recv(self, consumer: int) -> bytes | None` | method | Read the next item for `consumer`, or `None` when it has caught up with the producer. |
 | `recv_many(self, consumer: int, max_items: int) -> list[bytes]` | method | Read up to `max_items` for `consumer` in one call. |
 | `register_consumer(self) -> int` | method | Take a consumer position. Every registered consumer sees every item published after it registered. |
-| `unregister_consumer(self, consumer: int) -> None` | method | Give up a consumer position, so the producer stops holding slots for it. |
+| `unregister_consumer(self, consumer: int) -> None` | method | Give up a consumer position, so the producer stops holding slots for it, and a producer waiting for room wakes. |
 | `wait_for_consumers(self, want: int, timeout: float=5.0) -> int` | method | Wait until `want` consumers have registered, and answer how many there are when the wait ends. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. A consumer position taken inside the block is still registered after it: give it up with `unregister_consumer` rather than relying on the block to do it. |
@@ -291,7 +326,7 @@ All 728 methods carry a description.
 | `count(self, node: int) -> int` | method | One participant's count. |
 | `happened_before(self, other: CausalClock) -> bool` | method | Whether this happened before the other, which is the same as `compare` answering `before`. |
 | `merge(self, other: CausalClock) -> CausalClock` | method | The clock a receiver should hold after taking `other` in: the higher of each count. |
-| `tick(self, node: int) -> CausalClock` | method | Step this participant's own count, which is what it does when something happens to it. |
+| `tick(self, node: int) -> CausalClock` | method | Step this participant's own count, which is what it does when something happens to it. Raises `OverflowError` when that count is already 2**64 - 1. |
 | `__init__(self) -> None` | method | All counts at zero. |
 
 ## Cell
@@ -303,10 +338,12 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
+| `compare_and_set(self, seen: int, value: bytes) -> tuple[bool, int]` | method | Replace the value only if the version is still `seen`, the version `load` answered. Answers `(True, version)` with the version this write made, or `(False, version)` with the version a write that landed first made, in which case `value` was never seen. |
 | `flush(self) -> None` | method | Ask the operating system to write the mapping back to its file, and wait for it. |
 | `get(self) -> bytes` | method | Read the value, always `value_size` bytes. |
+| `load(self) -> tuple[int, bytes]` | method | Read the value and the version that made it current, as `(version, value)`. |
 | `open(path: str, value_size: int) -> Cell` | staticmethod | Attach to a cell that already exists, raising `OSError` when it does not. `value_size` must be the one it was created with, because it is part of the layout rather than a hint. |
-| `set(self, value: bytes) -> None` | method | Replace the value and step `version`, so a reader watching that number sees this write happened. |
+| `set(self, value: bytes) -> int` | method | Replace the value, after any write that lands first, and answer the version this write made. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Nothing is flushed on the way out: call `flush` where durability matters. |
 | `__init__(self, path: str, value_size: int) -> None` | method | Obtain the cell at `path` holding `value_size` bytes, creating it when the file does not exist and attaching to the value already there when it does. |
@@ -339,8 +376,8 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `advance(self, physical: int) -> Clock` | method | The next reading given a new physical time. The count steps rather than resetting when the physical time has not moved. |
-| `merge(self, received: Clock, physical: int) -> Clock` | method | The reading a receiver should take, given what arrived and what its own clock says. Orders the received event after whatever caused it. |
+| `advance(self, physical: int) -> Clock` | method | The next reading given a new physical time. The count steps rather than resetting when the physical time has not moved. Raises `OverflowError` when the count would step from 2**64 - 1. |
+| `merge(self, received: Clock, physical: int) -> Clock` | method | The reading a receiver should take, given what arrived and what its own clock says. Orders the received event after whatever caused it. Raises `OverflowError` when the count the merge steps is already 2**64 - 1, which a received reading can carry. |
 | `now() -> Clock` | staticmethod | A reading taken now, in microseconds since the epoch, with the count at zero. |
 | `__init__(self, physical: int=0, logical: int=0) -> None` | method | A reading built from the two parts given, both defaulting to zero. |
 
@@ -383,9 +420,11 @@ All 728 methods carry a description.
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `approx_len` | `int` |
 | `capacity` | `int` |
 | `element_size` | `int` |
+| `tag` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
@@ -431,7 +470,7 @@ All 728 methods carry a description.
 | `dead_tickets(self) -> list[int]` | method | The epochs of tickets whose holders are gone, which is what makes a crashed reader stop holding reclamation up for ever. |
 | `free_dead_ticket(self, epoch: int) -> bool` | method | Free a ticket whose holder died. `True` when one was freed. |
 | `open(path: str, capacity: int) -> Epochs` | staticmethod | Attach to an epoch table that already exists, raising `OSError` when it does not. `capacity` must be the one it was created with. |
-| `publish_ticket(self, slot: int) -> None` | method | Give a ticket back. |
+| `publish_ticket(self, slot: int) -> None` | method | Give a ticket back. A slot past the capacity raises `IndexError`. |
 | `__init__(self, path: str, capacity: int) -> None` | method | Obtain the epoch table at `path` with room for `capacity` open tickets, creating it when the file does not exist. A capacity of zero is a `ValueError`. |
 
 ## FenceClock
@@ -443,14 +482,14 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `get_local(self, slot: int) -> tuple[int, int]` | method | This participant's current reading, without moving it. |
+| `get_local(self, slot: int) -> tuple[int, int]` | method | This participant's current reading, without moving it. A slot past the capacity raises `IndexError`. |
 | `global_fence(self) -> tuple[int, int]` | method | The latest reading across every live participant: every event any of them has recorded is at or before this. |
-| `merge(self, slot: int, physical_us: int, logical: int) -> tuple[int, int]` | method | Fold a reading received from elsewhere into this participant's clock, which is what makes the ordering hold across processes. |
+| `merge(self, slot: int, physical_us: int, logical: int) -> tuple[int, int]` | method | Fold a reading received from elsewhere into this participant's clock, which is what makes the ordering hold across processes. Raises `OverflowError`, with the clock left as it was, when the logical count the merge steps is already 2**64 - 1, which a received reading can carry, and `IndexError` for a slot past the capacity. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str, capacity: int) -> FenceClock` | staticmethod | Attach to a clock that already exists, raising `OSError` when it does not. `capacity` must be the one it was created with. |
 | `register(self, pid: int | None=None) -> int` | method | Take a participant slot. Every tick and merge names one. |
-| `tick(self, slot: int) -> tuple[int, int]` | method | Move this participant's clock on and return the new reading. |
-| `unregister(self, slot: int) -> None` | method | Give a participant slot back, so another process can take it. The readings it contributed stay in the shared clock: giving up the slot stops this participant advancing, it does not rewind what it already published. |
+| `tick(self, slot: int) -> tuple[int, int]` | method | Move this participant's clock on and return the new reading. Raises `OverflowError`, with the clock left as it was, when its logical count is already 2**64 - 1 and the shared clock has not moved past its physical part, and `IndexError` for a slot past the capacity. |
+| `unregister(self, slot: int) -> None` | method | Give a participant slot back, so another process can take it. The readings it contributed stay in the shared clock: giving up the slot stops this participant advancing, it does not rewind what it already published. A slot past the capacity raises `IndexError`. |
 | `__init__(self, path: str, capacity: int) -> None` | method | Obtain the clock at `path` with room for `capacity` participants, creating it when the file does not exist. A capacity of zero is a `ValueError`. |
 
 ## FineBloom
@@ -479,6 +518,75 @@ All 728 methods carry a description.
 |---|---|---|
 | `observe(self, bytes: int, seconds: float) -> None` | method | Feed one interval: how many bytes arrived and how long it was, in seconds. |
 | `__init__(self) -> None` | method | A forecast with nothing observed yet. It lives in this process and has no file behind it. Feed it whole intervals with `observe`, each one a byte count and how long it covered. |
+
+## ForkArena
+
+| Attribute | Type |
+|---|---|
+| `drop_failures` | `int` |
+| `element_size` | `int` |
+| `format` | `str | None` |
+| `path` | `str` |
+| `root_slots` | `int` |
+| `shared` | `bool` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `attach(self, slot: int) -> ForkSnapshot | None` | method | A reader of the snapshot published in root slot `slot`, or `None` when nothing is published there. A slot holding a shared handle is a `ValueError`: `attach_shared` takes one. |
+| `attach_shared(self, slot: int) -> SharedForkHandle | None` | method | A shared fork handle of this process on the shared handle published in root slot `slot`, or `None` when nothing is published there. A slot holding a snapshot is a `ValueError`: `attach` reads one. |
+| `handle(self) -> ForkHandle` | method | A new, empty fork handle with a record of its own. |
+| `in_use(self) -> tuple[int, int, int]` | method | The records, nodes and chunks in use right now. The counts walk the pools, so this is for watching what the arena retains, not a fast path. |
+| `open(path: str, element_size: int | None=None, alignment: int=1, *, format: str | None=None, shared: bool=False, chunk_bytes: int=4096, fanout: int=64, root_slots: int=8, max_records: int=65536, max_nodes: int=1048576, max_chunks: int=1048576, compact_percent: int=100) -> ForkArena` | staticmethod | Attach to the arena at `path`, which must exist: `FileNotFoundError` when it does not. The arguments are the constructor's. |
+| `reset(path: str, element_size: int | None=None, alignment: int=1, *, format: str | None=None, shared: bool=False, chunk_bytes: int=4096, fanout: int=64, root_slots: int=8, max_records: int=65536, max_nodes: int=1048576, max_chunks: int=1048576, compact_percent: int=100) -> ForkArena` | staticmethod | Make the arena at `path` afresh, removing whatever was there, for a caller that knows no other handle is using it. On Windows this fails while any process still maps the files. The arguments are the constructor's. |
+| `sweep(self) -> dict[str, int]` | method | Release what dead processes held, free what nothing live reaches, and free nodes and chunks whose owner record has gone, returning a dict of `dead_holders`, `walks_finished`, `unreachable` and `orphans`. |
+| `unlink(path: str) -> dict[str, int]` | staticmethod | Remove the arena's header file at `path` and its pools' files beside it, returning a dict of how many were `removed` and how many were `missing`; a refusal raises `OSError` naming the file. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The arena's files stay for every handle on them. |
+| `__init__(self, path: str, element_size: int | None=None, alignment: int=1, *, format: str | None=None, shared: bool=False, chunk_bytes: int=4096, fanout: int=64, root_slots: int=8, max_records: int=65536, max_nodes: int=1048576, max_chunks: int=1048576, compact_percent: int=100) -> None` | method | Obtain the arena at `path`: an empty one is made when none is there, and an existing one is attached with everything in it. A file laid out with another element size, alignment, chunk size, fanout, root slots, ceilings or `shared` raises `LayoutMismatch`. |
+
+## ForkHandle
+
+| Attribute | Type |
+|---|---|
+| `closed` | `bool` |
+| `element_size` | `int` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `close(self) -> None` | method | Release the handle's record now rather than when Python collects it. Calling it twice is harmless. |
+| `compact(self) -> None` | method | Copy what this handle reaches into nodes and chunks of a fresh record, so ancestors nothing else keeps are freed. A handle does this on its own at the arena's `compact_percent`. |
+| `fork(self) -> ForkHandle` | method | Split into two handles holding the same elements, by one 16-byte swap: nothing is copied until either writes, and neither sees what the other writes after this. |
+| `freeze(self) -> ForkSnapshot` | method | Stop writing: what this handle holds becomes a snapshot, which any process attaches to once it is published, and this handle is closed. |
+| `get(self, index: int) -> _ForkElement | None` | method | Element `index`, or `None` at or past the length. |
+| `merge(self, source: ForkHandle, start: int, end: int) -> None` | method | Take elements `start` up to `end` of `source`, another handle of the same arena, as this handle's own; both must hold `end` elements. |
+| `pop(self) -> _ForkElement | None` | method | Take the last element off and return it, or `None` when there is none. |
+| `push(self, value: _ForkElement) -> int | None` | method | Append `value`, returning its index, or `None` when the arena is full. |
+| `push_many(self, values: Sequence[_ForkElement]) -> int` | method | Append a run of values in one crossing, stopping when the arena is full, and return how many landed. |
+| `read_range(self, start: int, count: int) -> bytes` | method | The elements of the `count` positions from `start`, packed end to end into one bytes object, stopping at the length. One crossing and no Python object per element; under a format, `struct.iter_unpack` reads it. |
+| `set(self, index: int, value: _ForkElement) -> None` | method | Write `value` over element `index`, for this handle alone: what it shares with a fork is copied first. An index at or past the length is an `IndexError`. |
+| `share(self) -> SharedForkHandle` | method | Turn this handle into a shared one, which several threads and processes write at once, in an arena made with `shared=True`; this handle is closed. In an arena made without it this raises `ValueError` and the handle is kept. |
+| `truncate(self, len: int) -> None` | method | Keep the first `len` elements; a longer `len` changes nothing. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Close the handle, and let an exception through. |
+| `__len__(self) -> int` | method | Elements this handle holds. |
+
+## ForkSnapshot
+
+| Attribute | Type |
+|---|---|
+| `closed` | `bool` |
+| `element_size` | `int` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `close(self) -> None` | method | Release the snapshot's record now rather than when Python collects it. Calling it twice is harmless. |
+| `get(self, index: int) -> _ForkElement | None` | method | Element `index`, or `None` at or past the length. |
+| `publish(self, slot: int) -> None` | method | Publish this snapshot in root slot `slot`, where any process attaches to it. The slot holds it until the next publish there, past this object's close. |
+| `read_range(self, start: int, count: int) -> bytes` | method | The elements of the `count` positions from `start`, packed end to end into one bytes object, as `ForkHandle.read_range` reads them. |
+| `thaw(self) -> ForkHandle` | method | A writable fork handle starting from this snapshot, under a record of its own. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Close the snapshot, and let an exception through. |
+| `__len__(self) -> int` | method | Elements the snapshot holds. |
 
 ## FrameRegion
 
@@ -577,7 +685,7 @@ All 728 methods carry a description.
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The entries stay in the file for whoever attaches next. |
 | `__init__(self, path: str, capacity: int, key_size: int, value_size: int) -> None` | method | Obtain the map at `path` holding `capacity` entries of `key_size` and `value_size` bytes, creating it when the file does not exist. |
-| `__len__(self) -> int` | method | How many entries the map holds, which is not the capacity and does not count tombstones: a removed key stops being counted here while its marker still occupies a slot. Read `tombstones` for those. |
+| `__len__(self) -> int` | method | How many entries the map holds, which is not the capacity and does not count tombstones: a removed key stops being counted here while its marker still occupies a slot. Read `tombstones` for those. A map whose key and value take 8 bytes or fewer together leaves no marker. |
 
 ## Heartbeat
 
@@ -588,13 +696,13 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `beat(self, slot: int) -> None` | method | Say this slot is still alive. A slot that stops beating for longer than the grace period counts as dead. |
+| `beat(self, slot: int) -> None` | method | Say this slot is still alive. A slot that stops beating for longer than the grace period counts as dead. A slot past the capacity raises `IndexError`. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str, capacity: int) -> Heartbeat` | staticmethod | Attach to a heartbeat table that already exists, raising `OSError` when it does not. `capacity` must be the one it was created with. |
 | `register(self, pid: int | None=None) -> int` | method | Take a slot. A full table raises rather than answering `None`: it is a configuration that cannot serve this process, not an answer to a question. |
-| `snapshot(self, slot: int) -> dict[str, int] | None` | method | What a slot currently says about itself, or `None` when nothing holds it. |
+| `snapshot(self, slot: int) -> dict[str, int] | None` | method | What a slot currently says about itself, or `None` when nothing holds it. A slot past the capacity raises `IndexError`. |
 | `tick_global_epoch(self) -> int` | method | Step the global epoch and answer the new value, not the old one. |
-| `unregister(self, slot: int) -> None` | method | Give a slot back, so another process can register into it. |
+| `unregister(self, slot: int) -> None` | method | Give a slot back, so another process can register into it. A slot past the capacity raises `IndexError`. |
 | `__init__(self, path: str, capacity: int) -> None` | method | Obtain the heartbeat table at `path` with `capacity` slots, creating it when the file does not exist. A capacity of zero is a `ValueError`. |
 
 ## Histogram
@@ -608,25 +716,13 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `count(self, bucket: int) -> int` | method | How many values fell in one bucket, by its index. A bucket past `n_buckets` is an `OSError`. Use `counts` when you want them all: it costs one crossing rather than one per bucket. |
+| `count(self, bucket: int) -> int` | method | How many values fell in one bucket, by its index. A bucket past `n_buckets` is an `IndexError`. Use `counts` when you want them all: it costs one crossing rather than one per bucket. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str, boundaries: Sequence[int]) -> Histogram` | staticmethod | Attach to a histogram that already exists, raising `OSError` when it does not. `boundaries` must be the ones it was created with: they are the bucket edges written into the file, so a different list reads the counts against the wrong edges. |
 | `percentile(self, p: float) -> int` | method | The value at percentile `p`, from the bucket boundaries, so it is as precise as the buckets are. |
 | `record(self, value: int) -> int` | method | Record one value and return the bucket it fell in. |
 | `record_many(self, values: Sequence[int]) -> int` | method | Record a run of values in one crossing. |
 | `__init__(self, path: str, boundaries: Sequence[int]) -> None` | method | `boundaries` must rise and must not be empty, which is checked here so a bad one names itself. |
-
-## Hold
-
-| Attribute | Type |
-|---|---|
-| `held` | `bool` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `release(self) -> None` | method | Give the hold back now rather than at the end of a block. Calling it twice is harmless. |
-| `__enter__(self) -> Self` | method | Answer the same object, which is why a hold is normally taken as `with lock.write() as held:` rather than bound to a name. |
-| `__exit__(self, *args: object) -> bool` | method | Give the lock back, and let an exception through. |
 
 ## HolderTable
 
@@ -637,11 +733,11 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `claim(self, payload: int) -> int | None` | method | Take a slot and put `payload` in it, or `None` when every slot is taken. |
+| `claim(self, payload: int) -> int | None` | method | Take a slot and put `payload` in it, or `None` when every slot is taken. A payload of 0 or 2**64 - 1, the two states the table keeps for its own slots, raises `ValueError`. |
 | `open(path: str, capacity: int) -> HolderTable` | staticmethod | Attach to a holder table that already exists, raising `OSError` when it does not. `capacity` must be the one it was created with. |
-| `payload(self, slot: int) -> int | None` | method | What a slot holds, or `None` when nobody holds it. |
-| `publish(self, slot: int, payload: int) -> None` | method | Put a payload in a slot this caller already holds. |
-| `release(self, slot: int) -> None` | method | Give a slot back, so the next `claim` or `reserve` can hand it to somebody else. A process that exits without releasing leaves its slot held, and nothing here reclaims it. |
+| `payload(self, slot: int) -> int | None` | method | What a slot holds, or `None` when nobody holds it. A slot past the capacity raises `IndexError`. |
+| `publish(self, slot: int, payload: int) -> None` | method | Put a payload in a slot this caller already holds. A slot past the capacity raises `IndexError`, and a payload of 0 or 2**64 - 1 `ValueError`. |
+| `release(self, slot: int) -> None` | method | Give a slot back, so the next `claim` or `reserve` can hand it to somebody else. A process that exits without releasing leaves its slot held, and nothing here reclaims it. A slot past the capacity raises `IndexError`. |
 | `reserve(self) -> int | None` | method | Take a slot without publishing anything into it yet. |
 | `__init__(self, path: str, capacity: int) -> None` | method | Obtain the holder table at `path` with `capacity` slots, creating it when the file does not exist. A capacity of zero is a `ValueError`, because a table with no slots can serve nobody. |
 
@@ -662,6 +758,32 @@ All 728 methods carry a description.
 | `open(path: str, precision: int=14) -> HyperLogLog` | staticmethod | Attach to a counter that already exists, raising `OSError` when it does not. `precision` must be the one it was created with, because it sets how many registers the file holds. |
 | `reset(self) -> None` | method | Zero every register, so the counter is empty again and `estimate` answers nothing seen. Every process mapping the file sees it. |
 | `__init__(self, path: str, precision: int=14) -> None` | method | `precision` sets the trade between memory and accuracy: 4 is the smallest the format allows and 16 the largest. |
+
+## IndexPin
+
+| Attribute | Type |
+|---|---|
+| `epoch` | `int` |
+| `held` | `bool` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `release(self) -> None` | method | Give the pin back now rather than at the end of a block. Calling it twice is harmless. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Give the pin back, and let an exception through. |
+
+## IndexTicket
+
+| Attribute | Type |
+|---|---|
+| `epoch` | `int` |
+| `held` | `bool` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `publish(self) -> None` | method | Publish now rather than at the end of a block: every write under the ticket is seen by every pin taken from now on, all at once. Calling it twice is harmless. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Publish, and let an exception through. |
 
 ## InstanceStats
 
@@ -794,11 +916,10 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `claim(self, pid: int | None=None) -> bool` | method | Claim the right to compute the value. `True` means this caller won and must publish; `False` means someone else is doing it and this caller should wait. |
+| `claim(self, pid: int | None=None) -> bool` | method | Claim the right to compute the value. `True` means this caller won and must publish; `False` means a live process holds the claim or the value is already published, and this caller reads it with `get`. A claim whose process is gone is taken over by this call. |
 | `get(self) -> bytes | None` | method | The value, or `None` when nobody has published one yet. |
 | `open(path: str, value_bytes: int) -> LazyValue` | staticmethod | Attach to a lazy value that already exists, raising `OSError` when it does not. `value_bytes` must be the size it was created with. Attaching says nothing about whether anything has been published yet: `ready` answers that. |
 | `publish(self, value: bytes, pid: int | None=None) -> bool` | method | Publish the value this caller claimed. `False` means it was not this caller's to publish. |
-| `wait(self, timeout: float=30.0) -> bytes` | method | Wait for whoever claimed it to publish, up to `timeout` seconds. The interpreter is detached while waiting. |
 | `__init__(self, path: str, value_bytes: int) -> None` | method | Obtain the lazy value at `path` holding `value_bytes` bytes, creating it when the file does not exist. Zero bytes is a `ValueError`. |
 
 ## LeaderElection
@@ -820,38 +941,25 @@ All 728 methods carry a description.
 | `try_claim(self, pid: int | None=None, grace_epochs: int=3) -> bool` | method | Try to take the role. `True` means this process now holds it and must keep beating; `False` means someone else holds it and is still alive. |
 | `__init__(self, path: str) -> None` | method | Obtain the election at `path`, creating it when the file does not exist. Creating one claims nothing: `try_claim` is what takes the role. |
 
-## LeaseHold
-
-| Attribute | Type |
-|---|---|
-| `held` | `bool` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `beat(self) -> bool` | method | Say this process is still here, so the claim does not lapse during a long block. |
-| `read(self) -> bytes | None` | method | The value under the lease this hold has. |
-| `release(self) -> None` | method | Give the lease back now rather than at the end of a block. Calling it twice is harmless. |
-| `write(self, value: bytes) -> bool` | method | Write the value under the lease this hold has. |
-| `__enter__(self) -> Self` | method | Answer the same object, which is why a hold is normally taken as `with lease.acquire() as held:` rather than bound to a name. |
-| `__exit__(self, *args: object) -> bool` | method | Give the lease back, and let an exception through. |
-
 ## LinkedList
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `capacity` | `int` |
 | `element_size` | `int` |
+| `tag` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
-| `get(self, index: int) -> bytes` | method | Read the node at `index`. |
+| `get(self, index: int) -> bytes` | method | Read the node `handle` names. |
 | `open(path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> LinkedList` | staticmethod | Attach to a list that already exists, raising `OSError` when it does not. Every layout argument describes the file rather than asking anything of it, so all of them must match. |
 | `pop_back(self) -> bytes | None` | method | Take from the back, or `None` when the list is empty. |
 | `pop_front(self) -> bytes | None` | method | Take from the front, or `None` when the list is empty. |
-| `push_back(self, value: bytes) -> int` | method | Add at the back and return the index of the node holding it. |
-| `push_back_many(self, values: Sequence[bytes]) -> list[int]` | method | Add a run of values at the back in one crossing, and answer the node index of each, in order. |
-| `push_front(self, value: bytes) -> int` | method | Add at the front and return the index of the node holding it. |
-| `remove(self, index: int) -> bytes` | method | Unlink the node at `index` and return what it held. |
+| `push_back(self, value: bytes) -> int` | method | Add at the back and return the handle of the node holding it. |
+| `push_back_many(self, values: Sequence[bytes]) -> list[int]` | method | Add a run of values at the back in one crossing, and answer the node handle of each, in order. |
+| `push_front(self, value: bytes) -> int` | method | Add at the front and return the handle of the node holding it. |
+| `remove(self, index: int) -> bytes` | method | Unlink the node `handle` names and return what it held. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The nodes stay linked for whoever attaches next, and a node index taken inside the block is still valid after it. |
 | `__init__(self, path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> None` | method | Obtain the list at `path` with room for `capacity` nodes of `element_size` bytes, creating it when the file does not exist. |
@@ -881,6 +989,8 @@ All 728 methods carry a description.
 | `send(self, producer: int, item: bytes) -> bool` | method | Send one item from `producer` into whichever locale is live. `False` means the ring is full, which is an answer rather than a failure; an item too long for a slot raises. |
 | `send_many(self, producer: int, items: Sequence[bytes]) -> int` | method | Send a run of items from one producer, stopping at the first that will not fit, and answer how many landed. A count short of what was handed in means the rest were not sent and are still the caller's to hold. |
 | `set_ordering_mode(self, mode: str) -> None` | method | Set the ordering discipline on all three backings, so a migration does not change the discipline underneath a reader. |
+| `unregister_consumer(self, consumer: int) -> None` | method | Give back a consumer position, on all three backings. The rings the consumer owned pass to the consumers that remain, which wake if they are waiting, so their items go on being received; the id is handed out again. A position past the consumer table is ignored rather than raising. |
+| `unregister_producer(self, producer: int) -> None` | method | Give back a producer id `register_producer` returned, on all three backings. The id is handed out again; what the producer sent stays until a consumer receives it. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The ring stays in whichever locale it was migrated to, and a position taken inside the block is still registered. |
 | `__init__(self, path: str, capacity: int, max_producers: int=1, max_consumers: int=1, stamped: bool=False, managed: bool=False, scan_interval_us: int | None=None) -> None` | method | The capacity must be a power of two and at least two, which the ring arithmetic relies on. All three backings are built here, so a later migration has somewhere to go without allocating. |
@@ -928,7 +1038,7 @@ All 728 methods carry a description.
 | `get_and_touch(self, key: bytes) -> bytes | None` | method | Read and count it as use, which is what a cache client wants. |
 | `get_many(self, keys: Sequence[bytes]) -> list[bytes | None]` | method | Read a run of keys without disturbing the order. |
 | `open(path: str, capacity: int, key_size: int, value_size: int) -> LruCache` | staticmethod | Attach to a cache that already exists, raising `OSError` when it does not. The capacity and both widths must be the ones it was created with. |
-| `put(self, key: bytes, value: bytes) -> bool` | method | Put a key in at the most recent end, evicting the least recently used first if the cache is full. `True` means the key was already present and its value was replaced. |
+| `put(self, key: bytes, value: bytes) -> bool` | method | Put a key in, counted as used, evicting an entry first if the cache is full and the key is new. `True` means the key was already present and its value was replaced. |
 | `put_many(self, pairs: Sequence[tuple[bytes, bytes]]) -> int` | method | Put a run of pairs in, and answer how many. |
 | `remove(self, key: bytes) -> bytes | None` | method | Take a key out and answer the value it held, or `None` when it was not there. The freed room goes to the next `put`. |
 | `touch(self, key: bytes) -> bool` | method | Count a key as used without reading it. |
@@ -1042,31 +1152,6 @@ All 728 methods carry a description.
 | `flush_all(self) -> list[tuple[bytes, int]]` | method | Everything still held, in order, for a caller that would rather end a stream in one crossing than a loop of them. |
 | `recv(self) -> tuple[bytes, int] | None` | method | The next item and its stamp, or None while the window is still filling or nothing is waiting. |
 
-## OwnerLease
-
-| Attribute | Type |
-|---|---|
-| `max_value_bytes` | `int` |
-| `owner` | `int | None` |
-| `term` | `int` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `beat(self, pid: int | None=None) -> bool` | method | Say this process is still here, so its claim does not lapse. Answers False once it is no longer the owner. |
-| `flush(self) -> None` | method | Put the lease's file on the disk, and wait for it. |
-| `flush_async(self) -> None` | method | Ask for the lease's file to reach the disk without waiting. |
-| `held_by_me(self, pid: int | None=None) -> bool` | method | Whether this process holds it. |
-| `hold(self, grace_epochs: int=0, pid: int | None=None) -> LeaseHold` | method | Take the lease for the length of a block, giving it back when the block ends including on the way out of an exception. |
-| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
-| `open(path: str) -> OwnerLease` | staticmethod | Attach to a lease that already exists, failing if it does not. |
-| `read(self, pid: int | None=None) -> bytes | None` | method | The value, readable only by the process holding the lease. None when this process does not hold it. |
-| `release(self, pid: int | None=None) -> bool` | method | Give the lease back, answering False if this process did not hold it. |
-| `reset(path: str, value: bytes | None=None) -> OwnerLease` | staticmethod | Strip the lease at `path` back to no owner and this value. This throws away a claim another process may still believe it has, so it is for a lease known to be wedged rather than for ordinary use. |
-| `tick_epoch(self) -> int` | method | Step the epoch every holder measures the grace period in, and give back the epoch this reached. Nothing steps it on its own. |
-| `try_acquire(self, grace_epochs: int=0, pid: int | None=None) -> bool` | method | Take the lease, answering False when a process with a lower id holds it and has beaten within `grace_epochs`. |
-| `write(self, value: bytes, pid: int | None=None) -> bool` | method | Write the value, answering False when this process does not hold the lease. |
-| `__init__(self, path: str, value: bytes | None=None) -> None` | method | Take the lease at `path`, creating it with `value` when it is not there yet. Attaching to one that exists leaves its owner, its term and its value alone, and `value` is then unused. |
-
 ## PathChanges
 
 | Attribute | Type |
@@ -1091,18 +1176,6 @@ All 728 methods carry a description.
 |---|---|---|
 | `observe(self, delay_microseconds: float, at_microseconds: int) -> None` | method | Feed one delay, in microseconds, and when it was taken, also in microseconds. |
 | `__init__(self) -> None` | method | A sensor with nothing observed yet. It lives in this process and has no file behind it. Each `observe` needs both the delay and when it was taken, because a beat can only be found against time. |
-
-## PermitHold
-
-| Attribute | Type |
-|---|---|
-| `held` | `bool` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `release(self) -> None` | method | Give the permit back now rather than at the end of a block. Calling it twice is harmless, and `held` says whether it is still out. A genuine failure is raised rather than dropped: releasing more permits than the semaphore allows is a fault in the caller's bookkeeping, not a condition to ignore. |
-| `__enter__(self) -> Self` | method | Answer the same object, which is why a permit is normally taken as `with semaphore.acquire() as permit:` rather than bound to a name. |
-| `__exit__(self, *args: object) -> bool` | method | Give the permit back. A refusal here is reported rather than dropped: releasing more permits than the semaphore allows is a real fault in the caller's bookkeeping. |
 
 ## PubSub
 
@@ -1173,24 +1246,6 @@ All 728 methods carry a description.
 | `accept_one(self) -> int` | method | Take one connection, read it to its end, and answer how many items arrived. |
 | `__init__(self, ring: Ring, local: tuple[str, int], cert: bytes, key: bytes) -> None` | method | `ring` is the ring to put arriving items into, `local` the address to listen on, and `cert` and `key` the certificate and key this end proves itself with. A port of zero lets the system pick one, which `local_addr` then reports. |
 
-## RWLock
-
-| Attribute | Type |
-|---|---|
-| `readers` | `int` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
-| `open(path: str) -> RWLock` | staticmethod | Attach to a lock that already exists, raising `OSError` when it does not. Attaching takes nothing: `read` and `write` are what take a hold. |
-| `read(self) -> Hold` | method | Take the read hold, waiting for it. Other readers may hold it at the same time; a writer may not. |
-| `read_for(self, timeout: float) -> Hold | None` | method | Take the read hold, giving up after `timeout` seconds and answering None. |
-| `try_read(self) -> Hold | None` | method | Take the read hold if it is free, or answer `None`. Only a contended lock answers `None`; anything else raises, so a broken lock never reads as a busy one. |
-| `try_write(self) -> Hold | None` | method | Take the write hold if it is free, or answer `None`. |
-| `write(self) -> Hold` | method | Take the write hold, waiting for it. Nobody else holds it while this does. |
-| `write_for(self, timeout: float) -> Hold | None` | method | Take the write hold, giving up after `timeout` seconds and answering None. |
-| `__init__(self, path: str) -> None` | method | Obtain the lock at `path`, creating it when the file does not exist and attaching to the live one when it does. |
-
 ## RateLimiter
 
 | Attribute | Type |
@@ -1212,13 +1267,17 @@ All 728 methods carry a description.
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `capacity` | `int` |
+| `slot_size` | `int` |
+| `tag` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
 | `allocate(self, value: bytes) -> int` | method | Take a slot and write `value` into it, returning its index. |
 | `get(self, index: int) -> bytes` | method | Read slot `index`. |
 | `set(self, index: int, value: bytes) -> None` | method | Write slot `index`. |
+| `__buffer__(self, flags: int, /) -> memoryview` | method | Hand Python a view over the mapping itself. The region must outlive every view, which the export count enforces. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. A `memoryview` taken inside the block stays valid after it, because the view holds its own reference to the region and the export count is what keeps the mapping under it. |
 | `__init__(self, path: str, capacity: int, slot_size: int, alignment: int=1, tag: int=0) -> None` | method | Obtain the region at `path` holding `capacity` slots of `slot_size` bytes, creating it when the file does not exist. |
@@ -1300,18 +1359,25 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
+| `close(self) -> None` | method | End every wait through this handle, now and from here on: a wait that would sleep raises `OSError` instead, while one that finds its item or its room at once still takes it. Waits through other handles carry on. |
 | `is_empty(self) -> bool` | method | Whether the ring looked empty when asked. Read without stopping the producers, so it is a sighting rather than a promise: a send can land the instant after. Treat `None` from `recv` as the real answer, and use this for reporting. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this ring with the process's sidecar; see `Registration`. |
 | `open(path: str, capacity: int, max_producers: int=1, max_consumers: int=1, stamps: str | None=None, managed: bool=False, scan_interval_us: int | None=None) -> Ring` | staticmethod | Attach to a ring another holder created. `stamps` must be the kind it was created with; `managed` and `scan_interval_us` are this handle's own, as on the constructor. |
 | `ordered_receiver(self, consumer: int) -> OrderedReceiver` | method | A reader that hands items back in the order their senders made them, rather than the order they happened to arrive in. |
-| `recv(self, consumer: int) -> bytes | None` | method | Receive one item as `consumer`, or `None` when the ring is empty. |
-| `recv_frame(self, consumer: int) -> bytes | None` | method | Receive a framed payload, or `None` when there is none waiting. |
+| `recv(self, consumer: int) -> bytes | None` | method | Receive one item as `consumer`, or `None` when the ring is empty. A sender waiting for room wakes on it. |
+| `recv_any(self, consumer: int) -> tuple[bytes, str] | None` | method | Receive the next item as `consumer`, a plain item or a frame, as `(data, kind)` with `kind` one of "plain", "frame_inline" and "frame_offset"; `None` when the ring is empty. A plain item's data is its slot's payload, 63 bytes in a shape built of single-producer cores and 56 in the Vyukov shape; a frame's is the payload it was sent with. A sender waiting for room wakes on it. |
+| `recv_any_for(self, consumer: int, timeout: float | None=None) -> tuple[bytes, str] | None` | method | `recv_any`, waiting until an item arrives or `timeout` seconds have passed; None waits as long as it takes. Answers None on a timeout. |
+| `recv_buffer(self, consumer: int, max_items: int) -> tuple[bytes, int]` | method | Receive up to `max_items` into one buffer packed end to end, a slot's width each, and return it with how many it holds. Nothing is built per item. |
+| `recv_for(self, consumer: int, timeout: float | None=None) -> bytes | None` | method | Receive one item as `consumer`, waiting until one arrives or `timeout` seconds have passed; None waits as long as it takes. Answers None on a timeout. A send from any process wakes it, whichever surface sent. |
+| `recv_frame(self, consumer: int) -> bytes | None` | method | Receive a framed payload, or `None` when there is none waiting. A plain item next on the ring stays there and raises `NotAFrame`; `recv_any` takes it. |
 | `recv_many(self, consumer: int, max_items: int) -> list[bytes]` | method | Receive up to `max_items` in one crossing. |
 | `register_consumer(self) -> int` | method | Take a consumer id. Every receive names one. |
 | `register_producer(self) -> int` | method | Take a producer id. Every send names one. |
-| `send(self, producer: int, item: bytes) -> bool` | method | Send one item as `producer`. `False` means the ring was full. |
+| `send(self, producer: int, item: bytes) -> bool` | method | Send one item as `producer`. `False` means the ring was full. A receiver waiting on the ring, in this process or another and through any surface, wakes on it. |
 | `send_buffer(self, producer: int, data: bytes, item_len: int) -> int` | method | Send items packed end to end, `item_len` bytes each, with no Python object built per item. |
+| `send_for(self, producer: int, item: bytes, timeout: float | None=None) -> bool` | method | Send one item as `producer`, waiting for room until `timeout` seconds have passed; None waits as long as it takes. Answers False on a timeout. |
 | `send_frame(self, producer: int, payload: bytes) -> bool` | method | Send a payload longer than a slot, carried in frames. |
+| `send_frame_for(self, producer: int, payload: bytes, timeout: float | None=None) -> bool` | method | Send a payload longer than a slot, carried in frames, waiting for room until `timeout` seconds have passed; None waits as long as it takes. Answers False on a timeout. A receive from any process wakes it, whichever surface received, and `close` ends the wait. |
 | `send_many(self, producer: int, items: Sequence[bytes]) -> int` | method | Send a run of items, stopping at the first refusal. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Producer and consumer positions taken inside the block are still registered after it, and items still in the ring stay there for whoever attaches next. |
@@ -1330,23 +1396,6 @@ All 728 methods carry a description.
 | `observe(self, microseconds: float) -> None` | method | Feed one round trip, in microseconds. |
 | `observe_many(self, microseconds: Sequence[float]) -> int` | method | Feed a run of round trips in one crossing. |
 | `__init__(self) -> None` | method | A shape with nothing observed yet. It lives in this process and has no file behind it. Feed it with `observe` or `observe_many`, in microseconds, before asking it anything. |
-
-## Semaphore
-
-| Attribute | Type |
-|---|---|
-| `available` | `int` |
-| `max_permits` | `int` |
-| `waiters` | `int` |
-
-| Method | Kind | What it does |
-|---|---|---|
-| `acquire(self) -> PermitHold` | method | Take a permit, waiting for one. The interpreter is detached while this waits. |
-| `acquire_for(self, timeout: float) -> PermitHold | None` | method | Take a permit, giving up after `timeout` seconds and answering None. |
-| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
-| `open(path: str, max_permits: int) -> Semaphore` | staticmethod | Attach to a semaphore that already exists, raising `OSError` when it does not. `max_permits` must be the one it was created with, and attaching takes no permit: `acquire` is what does. |
-| `try_acquire(self) -> PermitHold | None` | method | Take a permit if one is free, or answer `None`. Only an exhausted semaphore answers `None`; anything else raises. |
-| `__init__(self, path: str, initial: int, max_permits: int | None=None) -> None` | method | The constructor asserts that the initial count fits the maximum, so that is refused here first rather than reaching Python as a panic. |
 
 ## SensReceiver
 
@@ -1393,29 +1442,52 @@ All 728 methods carry a description.
 |---|---|---|
 | `get(self) -> bytes` | method | The whole value. |
 | `open(path: str, value_bytes: int, max_holders: int=16, keep_on_last: bool=False) -> SharedArc` | staticmethod | Attach to a shared value that already exists, counting this process as another holder. |
-| `read_at(self, offset: int, length: int) -> bytes` | method | Part of the value, for a caller that wants a field rather than the whole of a large record. |
-| `write_at(self, offset: int, value: bytes) -> None` | method | Overwrite as many bytes as `value` carries, starting at `offset`. A range running past the end of the value is an `OSError` rather than a short write. The partner of `read_at`, for a caller that wants one field of a large record rather than all of it. |
+| `read_at(self, offset: int, length: int) -> bytes` | method | Part of the value, for a caller that wants a field rather than the whole of a large record. A range running past the end of the value is an `IndexError`. |
+| `write_at(self, offset: int, value: bytes) -> None` | method | Overwrite as many bytes as `value` carries, starting at `offset`. A range running past the end of the value is an `IndexError` rather than a short write. The partner of `read_at`, for a caller that wants one field of a large record rather than all of it. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without letting go of the value, and let an exception through. |
 | `__init__(self, path: str, value: bytes, max_holders: int=16, keep_on_last: bool=False) -> None` | method | The constructor asserts at least one holder, so that is refused here first. `keep_on_last` decides what happens when the last holder lets go: keep the file for a later process, or unlink it. |
+
+## SharedForkHandle
+
+| Attribute | Type |
+|---|---|
+| `closed` | `bool` |
+| `element_size` | `int` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `close(self) -> None` | method | Release the handle's record now rather than when Python collects it. Calling it twice is harmless. |
+| `compact(self) -> None` | method | Copy into the shared record what its ancestors own and it reaches, so ancestors nothing else holds are freed. Writers go on throughout. |
+| `fork(self) -> ForkHandle` | method | A fork handle holding what these elements held once every write in flight had finished; the shared handle goes on. |
+| `get(self, index: int) -> _ForkElement | None` | method | Element `index`, or `None` at or past the length, read without waiting on a writer. |
+| `publish(self, slot: int) -> None` | method | Publish the shared handle in root slot `slot`, where another process takes a handle on it with `ForkArena.attach_shared`. |
+| `push(self, value: _ForkElement) -> int | None` | method | Append `value`, returning its index, or `None` when the arena is full. |
+| `set(self, index: int, value: _ForkElement) -> None` | method | Write `value` over element `index`, for every handle on these elements. An index at or past the length is an `IndexError`. |
+| `share_again(self) -> SharedForkHandle` | method | Another shared fork handle on the same elements, under a record of its own, for another thread. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Close the handle, and let an exception through. |
+| `__len__(self) -> int` | method | Elements the shared handle holds. |
 
 ## Slab
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `capacity` | `int` |
 | `element_size` | `int` |
+| `tag` | `int` |
 | `writable` | `bool` |
 
 | Method | Kind | What it does |
 |---|---|---|
 | `flush(self) -> None` | method | Ask the operating system to write the mapping back to its file, and wait for it. Another process mapping the same file sees the slots without this; flushing is about surviving a machine that stops. |
-| `get(self, index: int) -> bytes` | method | Read slot `index`, always `element_size` bytes. A slot nobody has written to reads as zeros rather than raising, because it exists from creation. An index past the capacity is an `OSError`. |
+| `get(self, index: int) -> bytes` | method | Read slot `index`, always `element_size` bytes. A slot nobody has written to reads as zeros rather than raising, because it exists from creation. An index past the capacity is an `IndexError`. |
 | `open(path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> Slab` | staticmethod | Attach to a slab that already exists, able to write into it. Raises `OSError` when it is not there, and every layout argument must be the one it was created with. |
 | `open_read_only(path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> Slab` | staticmethod | Attach for reading only, so `set` and `write_range` raise and `writable` answers `False`. |
-| `read_range(self, start: int, count: int) -> bytes` | method | Read `count` slots from `start` packed end to end, one crossing and one object, each slot read through its seqlock. |
-| `set(self, index: int, value: bytes) -> None` | method | Overwrite slot `index`, stepping its seqlock either side so a reader racing this retries instead of seeing half of each value. An index past the capacity, or a slab opened read-only, is an `OSError`. |
-| `slot_version(self, index: int) -> int` | method | The seqlock counter for a slot. Even means nobody is writing; the same value twice means no write landed between the two reads. |
+| `read_range(self, start: int, count: int) -> bytes` | method | Read `count` slots from `start` packed end to end, one crossing and one object, each slot's read checked against its head. |
+| `set(self, index: int, value: bytes) -> None` | method | Overwrite slot `index`: the slot's other copy is filled and made current with one compare-and-swap, so a reader racing this retries instead of seeing half of each value. An index past the capacity is an `IndexError`, and a write to a slab opened read-only an `io.UnsupportedOperation`. |
+| `slot_version(self, index: int) -> int` | method | Twice the writes a slot has taken, plus one while a writer holds it. Even means nobody is writing; the same value twice means no write landed between the two reads. |
 | `write_range(self, start: int, data: bytes) -> int` | method | Write slots packed end to end from `start`. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Nothing is flushed on the way out: call `flush` where durability matters. |
@@ -1461,9 +1533,11 @@ All 728 methods carry a description.
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `approx_len` | `int` |
 | `capacity` | `int` |
 | `element_size` | `int` |
+| `tag` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
@@ -1548,7 +1622,7 @@ All 728 methods carry a description.
 
 | Method | Kind | What it does |
 |---|---|---|
-| `observe(self, sent: int, received: int) -> None` | method | Feed one item's send and receive times, in microseconds. The two clocks need not agree with each other. |
+| `observe(self, sent: int, received: int) -> None` | method | Feed one item's send and receive times, in microseconds. The two clocks need not agree with each other, and a send time may go back for an item that arrived out of order. A receive time earlier than the previous one raises `ValueError` and is not counted: it is the receiving clock stepping back, not the link. |
 | `__init__(self, window: int=64) -> None` | method | `window` is how many recent items the answers are taken over. |
 
 ## TinyBloom
@@ -1623,52 +1697,56 @@ All 728 methods carry a description.
 | Attribute | Type |
 |---|---|
 | `generation` | `int` |
-| `migrations` | `int` |
 | `op_counts` | `tuple[int, int]` |
 | `strategy` | `str` |
+| `version` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
-| `clear(self) -> None` | method | Take every value out, so the set is empty again. The storage strategy it had migrated to is kept rather than reset, and `migrations` goes on counting from where it was. |
+| `clear(self) -> None` | method | Take every value out, so the set is empty again. It keeps the way of storing itself it had, and `version` steps as for a migration. |
 | `contains(self, value: int) -> bool` | method | As `in`, spelled out. |
 | `contains_many(self, values: Sequence[int]) -> list[bool]` | method | Ask about a run of values in one crossing. |
-| `insert(self, value: int) -> None` | method | Add a value to the set. |
-| `insert_many(self, values: Sequence[int]) -> int` | method | Add a run of values in one crossing. |
-| `migrate_to(self, strategy: str) -> None` | method | Move the set to `list` or `map` by hand. Moving it to where it already is does nothing. |
+| `insert(self, value: int) -> bool` | method | Add a value, answering True when it was new and False when the set already held it. Of several holders adding one value at once, in any processes, exactly one is told it was new. |
+| `insert_many(self, values: Sequence[int]) -> int` | method | Add a run of values in one crossing, answering how many were new. |
+| `migrate_to(self, strategy: str) -> None` | method | Move the set to `list` or `map`, carrying every value across. Moving it to where it already is does nothing. When another holder moves the set first, that move is finished and this raises `OSError` naming the state that stands. |
 | `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
 | `open(path: str, capacity: int) -> Universal` | staticmethod | Attach to a set another holder made, with the capacity it was made with. |
-| `reset(path: str, capacity: int) -> Universal` | staticmethod | Empty the set and remake it at this capacity. |
+| `reset(path: str, capacity: int) -> Universal` | staticmethod | Remove every table at `path` and start an empty set at this capacity. For a caller that knows nobody else holds the set. |
 | `snapshot(self) -> list[int]` | method | Everything in the set, in one crossing. |
+| `unlink(path: str) -> dict[str, int]` | staticmethod | Remove every file of the set at `path`: its state file and each table, answering how many were removed and how many were not there. A removal the operating system refuses raises `OSError` whose `filename` is the first file refused. A holder still open keeps its mappings until it is dropped. |
 | `__contains__(self, value: int) -> bool` | method | Whether the value is in the set. Exact, not probabilistic: unlike the filters, a `True` here is a fact. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Whatever strategy it migrated to inside the block is the one it is still in afterward. |
-| `__init__(self, path: str, capacity: int) -> None` | method | The set lives in files beside the path given, one per way of storing it. |
+| `__init__(self, path: str, capacity: int) -> None` | method | The set lives in files beside the path given: a state file, and a table for each way of storing it. A new set starts empty as a list; one that exists is attached to as it stands. |
 | `__len__(self) -> int` | method | How many values the set holds. It can raise, unlike most `len` implementations, because reading the count means reading the mapping and that can fail. |
 
 ## Vec
 
 | Attribute | Type |
 |---|---|
+| `alignment` | `int` |
 | `capacity` | `int` |
 | `element_size` | `int` |
+| `tag` | `int` |
 | `writable` | `bool` |
+| `writers` | `int` |
 
 | Method | Kind | What it does |
 |---|---|---|
 | `clear(self) -> None` | method | Drop every element, so the length goes to zero. The capacity and the file are left as they are, and the space is reused by the next `push`. |
 | `flush(self) -> None` | method | Ask the operating system to write the mapping back to its file, and wait for it. Another process mapping the same file sees a write without this; flushing is about surviving a machine that stops. |
-| `get(self, index: int) -> bytes | None` | method | Read element `index`, or `None` when it is past what is live. |
-| `open(path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> Vec` | staticmethod | Attach to a vec that already exists, raising `OSError` when it does not. Every layout argument must be the one it was created with: they describe the file rather than asking anything of it. |
+| `get(self, index: int) -> bytes | None` | method | Read element `index`, or `None` when it is at or past the length or is a hole: a slot a pop took, or one a push has reserved and not yet written. |
+| `open(path: str, capacity: int, writers: int, element_size: int, alignment: int=1, tag: int=0) -> Vec` | staticmethod | Attach to a vec that already exists, raising `OSError` when it does not. The writer table and every layout argument must be the ones it was created with: they describe the file rather than asking anything of it. |
 | `pop(self) -> bytes | None` | method | Take the last element, or `None` when the vec is empty. |
 | `push(self, value: bytes) -> int | None` | method | Append one element, or `None` when the vec is full. |
 | `push_many(self, values: Sequence[bytes]) -> int` | method | Append a run of elements, stopping at the first refusal, and say how many landed. |
-| `read_range(self, start: int, count: int) -> bytes` | method | Read `count` elements from `start`, packed end to end into one object. Stops at the end of what is live. |
-| `set(self, index: int, value: bytes) -> None` | method | Overwrite element `index`, stepping its seqlock either side so a reader racing this retries instead of seeing half of each value. |
-| `write_range(self, start: int, data: bytes) -> int` | method | Write elements packed end to end into consecutive slots from `start`, and return how many landed. |
+| `read_range(self, start: int, count: int) -> bytes` | method | Read the elements of the `count` slots from `start`, packed end to end into one object, stopping at the length as this call finds it. |
+| `set(self, index: int, value: bytes) -> None` | method | Overwrite element `index` by one compare-and-swap on its slot, so a reader racing this retries instead of seeing half of each value. |
+| `write_range(self, start: int, data: bytes) -> int` | method | Write elements packed end to end into consecutive slots from `start`, and return how many landed, stopping at the first slot that holds no element: the length, or a hole below it. |
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. The elements stay where they are for whoever attaches next; `clear` is what empties a vec, not the end of a block. |
-| `__init__(self, path: str, capacity: int, element_size: int, alignment: int=1, tag: int=0) -> None` | method | Obtain the vec at `path` holding up to `capacity` elements of `element_size` bytes, creating it when the file does not exist and attaching to what is already there when it does. |
-| `__len__(self) -> int` | method | How many elements are live, which is not the capacity. A vec that has never been pushed to is empty, and `bool(vec)` is `False`. |
+| `__init__(self, path: str, capacity: int, writers: int, element_size: int, alignment: int=1, tag: int=0) -> None` | method | Obtain the vec at `path` holding up to `capacity` elements of `element_size` bytes, with a writer table of `writers` entries, creating it when the file does not exist and attaching to what is already there when it does. |
+| `__len__(self) -> int` | method | The vec's length, which is not the capacity: each slot below it holds an element or is a hole `get` answers `None` for, a slot a pop took or one a push has reserved and not yet written. A vec that has never been pushed to is empty, and `bool(vec)` is `False`. |
 
 ## VersionChain
 
@@ -1692,6 +1770,33 @@ All 728 methods carry a description.
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Every version written inside the block is still in the chain after it, and nothing is reclaimed on the way out. |
 | `__init__(self, path: str, capacity: int) -> None` | method | How many versions the chain holds at most. A value is at most 44 bytes. |
 | `__len__(self) -> int` | method | How many versions the chain holds, which is not the capacity and not the number of distinct values: one value written three times is three versions until something reclaims the older two. |
+
+## VersionedIndex
+
+| Attribute | Type |
+|---|---|
+| `now` | `int` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `begin(self) -> IndexTicket` | method | Take a ticket, reserving the epoch a statement's writes are stamped with. None of them is seen until it publishes. |
+| `changed_since(self, pin: IndexPin, since: int, low: int | None=None, high: int | None=None, own: IndexTicket | None=None) -> bool` | method | Whether any key from `low` to `high` gained a version after `since` from an epoch other than the one of `own`, a deletion included: what a statement validates for each range it read before it publishes. `pin` is held for the walk rather than read. |
+| `dead_tickets(self) -> list[int]` | method | The epochs of tickets whose holders are gone: statements that will never publish, each taken back with `void_epoch`. |
+| `free_dead_ticket(self, epoch: int) -> bool` | method | Release a dead holder's ticket once `void_epoch` has taken its epoch back. True when one was freed; a live holder's ticket is left alone. |
+| `get_at(self, key: int, pin: IndexPin, own: IndexTicket | None=None) -> int | None` | method | The value of `key` the statement reading at `pin` sees, or the one its own ticket `own` wrote; None when it sees none. |
+| `live_count(self) -> int` | method | The keys whose newest version holds a value. It walks every key. |
+| `open(path: str, epochs_path: str, max_pins: int=16) -> VersionedIndex` | staticmethod | Attach to an index another holder made, with the pin count it was made with. |
+| `pin(self) -> IndexPin` | method | Take a pin, fixing the epoch a statement reads at. A statement takes it before its ticket; give it back when the statement ends, or reclaiming cannot move past it. |
+| `range_at(self, pin: IndexPin, low: int | None=None, high: int | None=None, limit: int=1024, own: IndexTicket | None=None) -> tuple[list[tuple[int, int]], int | None]` | method | The entries the statement reading at `pin` sees from `low` to `high`, both inclusive and None for no bound there, those its own ticket `own` wrote included, in key order, and the last key examined when `limit` versions examined stopped the walk short of the end. The next page passes that key plus one as `low`; None in its place means the range is exhausted. A key's versions are never split across two pages, every page examines at least one key, and bounds that cross read as no rows. |
+| `sweep(self) -> int` | method | Drop every version superseded at or below the epoch table's reclaim horizon and every key whose newest version is a deletion at or below it, answering how many versions holding a value went. A held pin keeps the horizon where it is, so what it can still see stays. |
+| `unlink(path: str) -> dict[str, int]` | staticmethod | Remove every file of the index at `path`: its main file and each chunk file beside it, answering how many were removed and how many were not there. The epochs file stays, since other structures may stamp through it. A removal the operating system refuses raises `OSError` whose `filename` is the first file refused. |
+| `version_count(self) -> int` | method | The versions held, current and superseded, deletions included. It walks every key. |
+| `void(self, key: int, epoch: int) -> bool` | method | Take back what `epoch` wrote to `key`: its version goes and the one it superseded is current again. False when the key's newest version is not `epoch`'s: once a later version supersedes it, it is history a reader may already have seen, and it stays. |
+| `void_epoch(self, epoch: int) -> int` | method | Take back everything `epoch` wrote, key by key, from the write list of the ticket holding it, answering how many keys gave a version back. This is how a statement refused with `WriteConflict` takes back its own writes, and how the epoch of a dead ticket, which `dead_tickets` names, is taken back before `free_dead_ticket` releases its slot. |
+| `write(self, key: int, value: int | None, ticket: IndexTicket, pin: IndexPin) -> None` | method | Make `value` current for `key` in the statement holding `ticket`, whose snapshot is `pin`; a `value` of None deletes. A second write under the same ticket replaces its own version. Raises `WriteConflict` when the key's newest version was born after the pin by another epoch. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. A pin or ticket taken inside the block belongs in a `with` block of its own. |
+| `__init__(self, path: str, epochs_path: str, max_pins: int=16, chunk_bits: int=16) -> None` | method | Obtain the index at `path` with its epochs at `epochs_path`, making either that is absent and attaching to either that is present. `max_pins` is how many pins, and as many tickets, may be held at once. `chunk_bits` is the log2 of the slots each chunk file beside `path` holds, 4 to 20; an index is attached at the size it was made with. |
 
 ## VersionedMap
 
@@ -1742,6 +1847,38 @@ All 728 methods carry a description.
 | `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
 | `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. A `SlabPin` taken inside the block is not given back here: pin it in its own `with` block, or the epoch it holds keeps reclamation waiting. |
 | `__init__(self, path: str, capacity: int, epochs_path: str, max_pins: int=16) -> None` | method | `capacity` is how many slots there are and `max_pins` how many readers may hold a pin at once. The epochs live in their own file, which other structures may share. A value is at most 44 bytes. |
+
+## VyukovRing
+
+| Attribute | Type |
+|---|---|
+| `approx_len` | `int` |
+| `capacity` | `int` |
+| `payload_size` | `int` |
+
+| Method | Kind | What it does |
+|---|---|---|
+| `anon(capacity: int) -> VyukovRing` | staticmethod | A ring in memory this process alone maps, for threads. |
+| `close(self) -> None` | method | End every wait through this handle, now and from here on: a wait that would sleep raises `OSError` instead, while one that finds its item or its room at once still takes it. Waits through other handles carry on. |
+| `create_shm(name: str, capacity: int, namespace: str='session', container_sid: str | None=None, sddl: str | None=None) -> VyukovRing` | staticmethod | Make a ring in the named shared-memory region `name`, with its wakers in `{name}_cwaker` and `{name}_pwaker`. `namespace` is `"session"`, `"machine"` or `"appcontainer"`, which also takes `container_sid`; `sddl` is the regions' security descriptor. |
+| `flush(self) -> None` | method | Ask the operating system to write the mapping back to its file, and wait for it. Nothing to do for a ring in shared or private memory. |
+| `heal_stuck_slot(self, position: int) -> bool` | method | Publish the slot at `position` for a producer that died after claiming it. The next consumer drains whatever the slot held: what that producer wrote, else the item an earlier lap left there, or zeros on the slot's first lap. False when the slot was not stuck. Call it only once that producer is known to be dead: a live one racing it publishes the same slot, and the consumer then drains a write it never finished. |
+| `next_stuck_slot(self, start: int=0) -> int | None` | method | The first slot at or after `start` that a producer claimed and never published, which is what a producer that died mid-push leaves behind, or None. A watchdog calls this once it knows a producer is dead; the data path never does. |
+| `observe(self, policy: _Policy | None=None) -> Registration` | method | Register this object with the process's sidecar; see `Registration`. |
+| `open(path: str, capacity: int) -> VyukovRing` | staticmethod | Attach to a ring that already exists, raising `OSError` when it does not. `capacity` must be the one it was created with. |
+| `open_shm(name: str, capacity: int, namespace: str='session', container_sid: str | None=None, sddl: str | None=None) -> VyukovRing` | staticmethod | Attach to a ring another process made in the named shared-memory region `name`, in the namespace it was made in. |
+| `pop(self) -> bytes | None` | method | Take one item, or `None` when the ring is empty. |
+| `pop_for(self, timeout: float | None=None) -> bytes | None` | method | Take one item, waiting until one arrives or `timeout` seconds have passed; None waits as long as it takes. Answers None on a timeout. |
+| `pop_many(self, max_items: int) -> list[bytes]` | method | Take up to `max_items` in one call, stopping early when the ring runs out. |
+| `push(self, item: bytes) -> bool` | method | Push one item of at most `payload_size` bytes. `False` means the ring is full. |
+| `push_for(self, item: bytes, timeout: float | None=None) -> bool` | method | Push one item, waiting for room until `timeout` seconds have passed; None waits as long as it takes. Answers False on a timeout. |
+| `push_many(self, items: Sequence[bytes]) -> int` | method | Push a run of items, stopping at the first that will not fit, and answer how many landed. |
+| `stats(self) -> dict[str, int]` | method | The ring's counters: `capacity`, `producer_seq` (slots claimed so far), `consumer_seq` (slots drained so far), `approx_len`, and `waiters_full` (waits through this handle refused because every waiter slot was in use). |
+| `unlink(path: str) -> dict[str, int]` | staticmethod | Remove the ring file at `path` and its two waker files, answering how many were removed and how many were not there. A removal the operating system refuses raises `OSError` whose `filename` is the first file refused. |
+| `wake_all(self) -> None` | method | Wake every thread parked in a wait on this ring, in any process; each looks again and parks again unless it finds what it waited for. |
+| `__enter__(self) -> Self` | method | Answer the same object, so a `with` block can give it a name. |
+| `__exit__(self, *args: object) -> bool` | method | Leave the block without closing anything, and let an exception through. Items in the ring stay there for whoever attaches next. |
+| `__init__(self, path: str, capacity: int) -> None` | method | Obtain the ring at `path` holding `capacity` slots, creating it when the file does not exist and attaching to what is already there when it does. `capacity` is a power of two of at least 2. |
 
 ## WorkQueue
 

@@ -36,7 +36,7 @@ use std::sync::atomic::Ordering;
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::shared_btree_map::{BTreeError, BTreeHeader, B, MAX_TREE_DEPTH, NIL, T};
+use crate::shared_btree_map::{BTreeError, BTreeHeader, B, EXHAUSTED, MAX_TREE_DEPTH, NIL, T};
 
 /// Which end of a subtree an entry is wanted from.
 #[derive(Clone, Copy)]
@@ -47,7 +47,7 @@ enum Edge {
 
 /// Format tag: a raw map's file is never opened as a typed one, because
 /// the two order their keys differently.
-pub const RAW_BTREE_MAGIC: u64 = 0x5241_5742_5452_4545; // "RAWBTREE"
+pub const RAW_BTREE_MAGIC: u64 = 0x5241_5742_5452_4532; // "RAWBTRE2"
 
 /// Where a node keeps its parts, for keys and values of the given sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,13 +78,16 @@ pub fn raw_btree_file_size(capacity: usize, key_size: usize, value_size: usize) 
 }
 
 pub struct RawBTreeMap {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     key_size: usize,
     value_size: usize,
     geometry: NodeGeometry,
     tag: u64,
+    /// The bump cursor's limit, the capacity held below [`EXHAUSTED`], as
+    /// a take reads it.
+    bump: crate::bump::Limit,
 }
 
 unsafe impl Send for RawBTreeMap {}
@@ -130,7 +133,8 @@ impl RawBTreeMap {
             path.as_ref(),
             raw_btree_file_size(capacity, key_size, value_size),
             |ptr| unsafe { Self::init_region(ptr, capacity, key_size, value_size, tag) },
-            |ptr| unsafe { (*(ptr as *const BTreeHeader)).magic == RAW_BTREE_MAGIC },
+            |ptr| unsafe { (*(ptr as *const BTreeHeader)).magic },
+            RAW_BTREE_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, BTreeError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity, key_size, value_size, tag)
@@ -168,8 +172,13 @@ impl RawBTreeMap {
         Self::check_layout(key_size, value_size)?;
         let total = raw_btree_file_size(capacity, key_size, value_size);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < total {
-            return Err(BTreeError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(BTreeError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, capacity, key_size, value_size, tag)
@@ -204,22 +213,23 @@ impl RawBTreeMap {
         tag: u64,
     ) -> Result<Self, BTreeError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const BTreeHeader) };
-        if hdr.magic != RAW_BTREE_MAGIC
-            || hdr.capacity != capacity as u64
-            || hdr.key_size as usize != key_size
-            || hdr.value_size as usize != value_size
-            || hdr.layout_tag != tag
-        {
-            return Err(BTreeError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, RAW_BTREE_MAGIC),
+            ("capacity", hdr.capacity, capacity as u64),
+            ("key size", u64::from(hdr.key_size), key_size as u64),
+            ("value size", u64::from(hdr.value_size), value_size as u64),
+            ("layout tag", hdr.layout_tag, tag),
+        ])
+        .map_err(BTreeError::LayoutMismatch)?;
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             key_size,
             value_size,
             geometry: node_geometry(key_size, value_size),
             tag,
+            bump: crate::bump::Limit::new(capacity.min(EXHAUSTED as usize) as u64),
         })
     }
 
@@ -354,21 +364,26 @@ impl RawBTreeMap {
         Ok(())
     }
 
-    /// Allocate a node: the free list first, then the bump cursor. One
-    /// writer, so the free list needs no counter against reuse races.
+    /// Allocate a node: the free list first, then the bump cursor; `Full`
+    /// when the free list's head holds [`EXHAUSTED`], read with no locked
+    /// operation, or the cursor refused. One writer, so the free list needs
+    /// no counter against reuse races and the mark is a plain store.
     fn alloc_node(&self, leaf: bool) -> Result<u32, BTreeError> {
         let h = self.header();
         let free = h.free_head.load(Ordering::Acquire);
-        let idx = if free != NIL {
+        // Both tests compare with EXHAUSTED, so one compare's flags serve
+        // them; above it is NIL, the empty list.
+        let idx = if free < EXHAUSTED {
             let next = self.child(free, 0);
             h.free_head.store(next, Ordering::Release);
             free
+        } else if free == EXHAUSTED {
+            return Err(BTreeError::Full);
         } else {
-            let idx = h.node_count.fetch_add(1, Ordering::AcqRel);
-            if idx as usize >= self.capacity {
-                h.node_count.fetch_sub(1, Ordering::AcqRel);
+            let Some(idx) = crate::bump::take32(&h.node_count, &self.bump) else {
+                h.free_head.store(EXHAUSTED, Ordering::Release);
                 return Err(BTreeError::Full);
-            }
+            };
             idx
         };
         self.set_count(idx, 0);
@@ -1026,6 +1041,30 @@ mod tests {
         (map, path)
     }
 
+    /// An insert a raw map's bump cursor refuses a node puts the exhausted
+    /// mark in its free list's head; a later insert refuses from the mark
+    /// without moving the cursor, and clear takes the mark away.
+    #[test]
+    fn an_exhausted_raw_map_refuses_from_its_free_list_head() {
+        let path = tmp("exhausted");
+        let map = RawBTreeMap::create(&path, 4, 4, 4, 0).expect("the map is created");
+        let mut k = 0u32;
+        loop {
+            match map.insert(&key_of(k), &key_of(k), None) {
+                Ok(_) => k += 1,
+                Err(BTreeError::Full) => break,
+                Err(e) => panic!("insert {k}: {e:?}"),
+            }
+        }
+        let free = || map.header().free_head.load(Ordering::Acquire);
+        assert_eq!(free(), EXHAUSTED, "the refused insert left the mark");
+        assert!(matches!(map.insert(&key_of(k), &key_of(k), None), Err(BTreeError::Full)));
+        assert_eq!(map.node_count(), 4, "a refusal from the mark moves no counter");
+        map.clear();
+        assert_eq!(free(), NIL, "clear takes the mark away");
+        map.insert(&key_of(k), &key_of(k), None).expect("a cleared map takes a key");
+    }
+
     fn numbers(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u32> {
         entries
             .iter()
@@ -1109,9 +1148,9 @@ mod tests {
         assert_eq!(out, [2u8; 8]);
         assert!(map.contains_key(&key_of(1)).unwrap());
         assert!(!map.contains_key(&key_of(2)).unwrap());
-        assert_eq!(map.insert(&[0u8; 3], &[0u8; 8], Some(&mut previous)).unwrap_err(), BTreeError::InvalidConfig);
-        assert_eq!(map.insert(&key_of(1), &[0u8; 7], Some(&mut previous)).unwrap_err(), BTreeError::InvalidConfig);
-        assert_eq!(map.get(&key_of(1), &mut [0u8; 7]).unwrap_err(), BTreeError::InvalidConfig);
+        assert!(matches!(map.insert(&[0u8; 3], &[0u8; 8], Some(&mut previous)).unwrap_err(), BTreeError::InvalidConfig));
+        assert!(matches!(map.insert(&key_of(1), &[0u8; 7], Some(&mut previous)).unwrap_err(), BTreeError::InvalidConfig));
+        assert!(matches!(map.get(&key_of(1), &mut [0u8; 7]).unwrap_err(), BTreeError::InvalidConfig));
         // A caller that does not want the value it replaced says so.
         assert!(map.insert(&key_of(1), &[3u8; 8], None).unwrap(), "still a replacement");
         assert!(map.get(&key_of(1), &mut out).unwrap());
@@ -1167,10 +1206,23 @@ mod tests {
         let mut out = [0u8; 8];
         assert!(again.get(&key_of(42), &mut out).unwrap());
         assert_eq!(out, [9u8; 8]);
-        assert_eq!(RawBTreeMap::open(&path, 64, 4, 8, 8).unwrap_err(), BTreeError::LayoutMismatch);
-        assert_eq!(RawBTreeMap::open(&path, 64, 8, 8, 7).unwrap_err(), BTreeError::LayoutMismatch);
-        assert_eq!(RawBTreeMap::open(&path, 32, 4, 8, 7).unwrap_err(), BTreeError::LayoutMismatch);
-        assert_eq!(RawBTreeMap::create(&path, 64, 0, 8, 7).unwrap_err(), BTreeError::InvalidConfig);
+        assert!(matches!(
+            RawBTreeMap::open(&path, 64, 4, 8, 8).unwrap_err(),
+            BTreeError::LayoutMismatch(crate::layout::Mismatch { field: "layout tag", found: 7, wanted: 8 }),
+        ));
+        assert!(matches!(
+            RawBTreeMap::open(&path, 64, 8, 8, 7).unwrap_err(),
+            BTreeError::LayoutMismatch(m) if m == crate::layout::Mismatch::new(
+                "length",
+                raw_btree_file_size(64, 4, 8) as u64,
+                raw_btree_file_size(64, 8, 8) as u64,
+            ),
+        ));
+        assert!(matches!(
+            RawBTreeMap::open(&path, 32, 4, 8, 7).unwrap_err(),
+            BTreeError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 64, wanted: 32 }),
+        ));
+        assert!(matches!(RawBTreeMap::create(&path, 64, 0, 8, 7).unwrap_err(), BTreeError::InvalidConfig));
     }
 
     #[test]
@@ -1182,9 +1234,11 @@ mod tests {
             map.insert(&key_of(n), &n.to_be_bytes(), Some(&mut previous)).unwrap();
         }
         assert_eq!(map.len(), B);
-        assert_eq!(
-            map.insert(&key_of(B as u32), &[0u8; 4], Some(&mut previous)).unwrap_err(),
-            BTreeError::Full,
+        assert!(
+            matches!(
+                map.insert(&key_of(B as u32), &[0u8; 4], Some(&mut previous)).unwrap_err(),
+                BTreeError::Full
+            ),
             "the root is full and there is no node for the split"
         );
     }

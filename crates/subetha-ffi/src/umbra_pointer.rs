@@ -75,10 +75,12 @@ fn code_for(e: RawUmbraError) -> i32 {
         RawUmbraError::Region(RegionError::InvalidPtr) => {
             fail(SUBETHA_E_INVALID_ARGUMENT, "the pointer names no live slot")
         }
-        RawUmbraError::Region(RegionError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the region was built with a different element size",
-        ),
+        RawUmbraError::Region(e @ RegionError::LayoutMismatch(_)) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string())
+        }
+        RawUmbraError::Region(RegionError::InvalidArgument(what)) => {
+            fail(SUBETHA_E_INVALID_ARGUMENT, what)
+        }
         RawUmbraError::Region(RegionError::IoError(k)) => {
             fail(SUBETHA_E_RING_IO, format!("the region could not be reached: {k:?}"))
         }

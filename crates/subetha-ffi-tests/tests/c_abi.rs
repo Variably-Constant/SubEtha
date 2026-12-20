@@ -17,7 +17,8 @@ use subetha_ffi::{
     subetha_arena_ref_offset, subetha_arena_ref_pack, subetha_arena_stats, subetha_arena_unlink,
     subetha_broadcast_create, subetha_broadcast_push_wait, subetha_broadcast_read_stats, subetha_broadcast_stats,
     subetha_broadcast_unlink, subetha_capacity_create, subetha_capacity_push_wait, subetha_capacity_register_producer,
-    subetha_capacity_unlink, subetha_deque_create, subetha_deque_push_wait, subetha_deque_unlink, subetha_element_layout,
+    subetha_capacity_unlink, subetha_channel_create, subetha_channel_send_wait, subetha_channel_unlink,
+    subetha_deque_create, subetha_deque_push_wait, subetha_deque_unlink, subetha_element_layout,
     subetha_hashmap_create, subetha_hashmap_get, subetha_hashmap_insert, subetha_hashmap_read_stats, subetha_hashmap_stats,
     subetha_hashmap_unlink,
     subetha_notifier_drain, subetha_notifier_native, subetha_notifier_wait, subetha_ring_notifier,
@@ -34,16 +35,14 @@ use subetha_ffi::{
     SUBETHA_E_RING_FULL, SUBETHA_FRAME_NO_BLOCK,
     subetha_epochs_advance, subetha_epochs_create, subetha_epochs_now, subetha_epochs_read_stats,
     subetha_epochs_reclaim_horizon, subetha_epochs_stats, subetha_epochs_unlink,
-    subetha_rwlock_create, subetha_rwlock_read_stats, subetha_rwlock_stats, subetha_rwlock_unlink,
-    subetha_rwlock_unlock, subetha_rwlock_write,
-    subetha_atomic_u32_compare_exchange, subetha_atomic_u32_create, subetha_atomic_u32_fetch_add,
-    subetha_atomic_u32_fetch_sub, subetha_atomic_u32_load, subetha_atomic_u32_store,
+    subetha_epochs_begin, subetha_epochs_dead_tickets, subetha_epochs_free_dead_ticket, subetha_epochs_pin,
+    subetha_pin_epoch, subetha_pin_release, subetha_ticket_publish, subetha_versioned_index_create,
+    subetha_versioned_index_get, subetha_versioned_index_live_count, subetha_versioned_index_unlink,
+    subetha_versioned_index_void_epoch, subetha_versioned_index_write,
+    subetha_atomic_u32_create, subetha_atomic_u32_fetch_add, subetha_atomic_u32_load, subetha_atomic_u32_store,
     subetha_condvar_create, subetha_condvar_generation, subetha_condvar_notify_all,
     subetha_condvar_read_stats, subetha_condvar_stats, subetha_condvar_unlink, subetha_condvar_wait,
-    subetha_current_pid, subetha_owner_lease_create, subetha_owner_lease_read,
-    subetha_owner_lease_read_stats, subetha_owner_lease_release, subetha_owner_lease_stats,
-    subetha_owner_lease_tick_epoch, subetha_owner_lease_try_acquire, subetha_owner_lease_unlink,
-    SUBETHA_LEASE_NO_OWNER,
+    subetha_current_pid,
     subetha_epoch_barrier_create, subetha_epoch_barrier_live_peers, subetha_epoch_barrier_unlink,
     subetha_epoch_barrier_wait_timeout,
     subetha_shared_arc_create, subetha_shared_arc_read, subetha_shared_arc_strong_count,
@@ -58,8 +57,6 @@ use subetha_ffi::{
     subetha_leader_create, subetha_leader_read_stats, subetha_leader_stats, subetha_leader_tick_epoch,
     subetha_leader_try_claim, subetha_leader_unlink,
     SUBETHA_HEARTBEAT_EMPTY_PID, SUBETHA_LEADER_NONE,
-    subetha_semaphore_acquire, subetha_semaphore_create, subetha_semaphore_read_stats,
-    subetha_semaphore_release, subetha_semaphore_stats, subetha_semaphore_unlink,
     subetha_atomic_bool_create, subetha_atomic_bool_load_explicit, subetha_atomic_u64_create,
     subetha_atomic_u64_fetch_add_explicit, subetha_atomic_u64_load, subetha_atomic_unlink,
     SUBETHA_ORDER_ACQUIRE, SUBETHA_ORDER_RELAXED,
@@ -68,6 +65,9 @@ use subetha_ffi::{
     subetha_slab_create, subetha_slab_get, subetha_slab_set, subetha_slab_slot_version, subetha_slab_unlink,
     subetha_vec_create, subetha_vec_get, subetha_vec_push_back, subetha_vec_read_stats, subetha_vec_stats,
     subetha_vec_unlink,
+    subetha_fork_arena_attach, subetha_fork_arena_config, subetha_fork_arena_config_default, subetha_fork_arena_create,
+    subetha_fork_arena_handle, subetha_fork_arena_unlink, subetha_fork_handle_freeze, subetha_fork_handle_push_many,
+    subetha_fork_snapshot_len, subetha_fork_snapshot_publish, subetha_fork_snapshot_read_range, SUBETHA_HANDLE_NONE,
     subetha_handle, subetha_handle_destroy, subetha_init, subetha_locale_ring_create,
     subetha_locale_ring_migrate, subetha_locale_ring_push_wait, subetha_locale_ring_register_producer,
     subetha_locale_ring_unlink, subetha_mpmc_create_grid, SUBETHA_LOCALE_FILE,
@@ -81,16 +81,16 @@ use subetha_ffi::{
 };
 use subetha_ffi_tests::{
     subetha_ctest_peer, subetha_ctest_peer_arena, subetha_ctest_peer_atomic, subetha_ctest_peer_broadcast,
-    subetha_ctest_peer_btree, subetha_ctest_peer_capacity, subetha_ctest_peer_cell, subetha_ctest_peer_deque,
+    subetha_ctest_peer_btree, subetha_ctest_peer_capacity, subetha_ctest_peer_cell, subetha_ctest_peer_channel,
+    subetha_ctest_peer_deque,
     subetha_ctest_peer_epochs, subetha_ctest_peer_frame_region, subetha_ctest_peer_list,
     subetha_ctest_peer_condvar, subetha_ctest_peer_epoch_barrier, subetha_ctest_peer_fence_clock,
-    subetha_ctest_peer_fleet, subetha_ctest_peer_owner_lease, subetha_ctest_peer_rwlock,
-    subetha_ctest_peer_semaphore, subetha_ctest_peer_shared_arc, subetha_ctest_peer_waker,
+    subetha_ctest_peer_fleet, subetha_ctest_peer_shared_arc, subetha_ctest_peer_waker,
     subetha_ctest_peer_hashmap, subetha_ctest_peer_locale, subetha_ctest_peer_mpmc, subetha_ctest_peer_mpsc,
     subetha_ctest_peer_notify,
     subetha_ctest_peer_pubsub, subetha_ctest_peer_region, subetha_ctest_peer_slab, subetha_ctest_peer_spsc,
-    subetha_ctest_peer_stack, subetha_ctest_peer_vec, subetha_ctest_peer_vyukov,
-    subetha_ctest_run, subetha_ctest_wait_native,
+    subetha_ctest_peer_fork_arena, subetha_ctest_peer_stack, subetha_ctest_peer_vec, subetha_ctest_peer_versioned_index,
+    subetha_ctest_peer_vyukov, subetha_ctest_run, subetha_ctest_wait_native,
 };
 
 /// The layout the vec and slab exchanges share with the C peers: a
@@ -148,11 +148,13 @@ fn peer_role() {
         "capacity" => unsafe { subetha_ctest_peer_capacity(c_prefix.as_ptr(), PEER_ITEMS) },
         "locale" => unsafe { subetha_ctest_peer_locale(c_prefix.as_ptr(), PEER_ITEMS) },
         "stack" => unsafe { subetha_ctest_peer_stack(c_prefix.as_ptr(), PEER_ITEMS) },
+        "channel" => unsafe { subetha_ctest_peer_channel(c_prefix.as_ptr(), PEER_ITEMS) },
         "deque" => unsafe { subetha_ctest_peer_deque(c_prefix.as_ptr(), PEER_ITEMS) },
         "notify" => unsafe { subetha_ctest_peer_notify(c_prefix.as_ptr(), PEER_ITEMS) },
         "hashmap" => unsafe { subetha_ctest_peer_hashmap(c_prefix.as_ptr(), PEER_ITEMS) },
         "arena" => unsafe { subetha_ctest_peer_arena(c_prefix.as_ptr(), PEER_ITEMS) },
         "vec" => unsafe { subetha_ctest_peer_vec(c_prefix.as_ptr(), PEER_ITEMS) },
+        "fork" => unsafe { subetha_ctest_peer_fork_arena(c_prefix.as_ptr(), PEER_ITEMS) },
         "slab" => unsafe { subetha_ctest_peer_slab(c_prefix.as_ptr(), PEER_ITEMS) },
         "region" => unsafe { subetha_ctest_peer_region(c_prefix.as_ptr(), PEER_ITEMS) },
         "atomic" => unsafe { subetha_ctest_peer_atomic(c_prefix.as_ptr(), PEER_ITEMS) },
@@ -161,15 +163,13 @@ fn peer_role() {
         "cell" => unsafe { subetha_ctest_peer_cell(c_prefix.as_ptr(), CELL_ROUNDS) },
         "frames" => unsafe { subetha_ctest_peer_frame_region(c_prefix.as_ptr(), PEER_ITEMS) },
         "epochs" => unsafe { subetha_ctest_peer_epochs(c_prefix.as_ptr(), PEER_ITEMS) },
-        "rwlock" => unsafe { subetha_ctest_peer_rwlock(c_prefix.as_ptr(), LOCK_ROUNDS) },
-        "semaphore" => unsafe { subetha_ctest_peer_semaphore(c_prefix.as_ptr(), SEMAPHORE_ROUNDS) },
         "condvar" => unsafe { subetha_ctest_peer_condvar(c_prefix.as_ptr(), CONDVAR_ROUNDS) },
-        "lease" => unsafe { subetha_ctest_peer_owner_lease(c_prefix.as_ptr(), LEASE_MARK) },
         "fleet" => unsafe { subetha_ctest_peer_fleet(c_prefix.as_ptr(), FLEET_IN_FLIGHT) },
         "barrier" => unsafe { subetha_ctest_peer_epoch_barrier(c_prefix.as_ptr(), BARRIER_ROUNDS) },
         "fence" => unsafe { subetha_ctest_peer_fence_clock(c_prefix.as_ptr(), FENCE_ROUNDS) },
         "arc" => unsafe { subetha_ctest_peer_shared_arc(c_prefix.as_ptr(), ARC_BYTES) },
         "waker" => unsafe { subetha_ctest_peer_waker(c_prefix.as_ptr(), WAKER_ROUNDS) },
+        "vindex" => unsafe { subetha_ctest_peer_versioned_index(c_prefix.as_ptr(), VINDEX_KEYS) },
         other => panic!("SUBETHA_FFI_PEER_KIND {other} names no peer"),
     };
     let rc = subetha_shutdown();
@@ -223,11 +223,13 @@ fn the_c_suite_passes_and_c_peers_cross_a_process_boundary_for_every_family() {
     capacity_exchange();
     locale_exchange();
     stack_exchange();
+    channel_exchange();
     deque_exchange();
     notifier_exchange();
     hashmap_exchange();
     arena_exchange();
     vec_exchange();
+    fork_arena_exchange();
     slab_exchange();
     region_exchange();
     atomic_exchange();
@@ -236,16 +238,119 @@ fn the_c_suite_passes_and_c_peers_cross_a_process_boundary_for_every_family() {
     cell_exchange();
     frame_region_exchange();
     epochs_exchange();
-    rwlock_exchange();
     epoch_barrier_exchange();
     fence_clock_exchange();
     shared_arc_exchange();
     waker_exchange();
-    semaphore_exchange();
     condvar_exchange();
-    owner_lease_exchange();
     fleet_recovery_exchange();
+    versioned_index_exchange();
     assert_eq!(subetha_shutdown(), SUBETHA_OK);
+}
+
+/// Keys the dying index writer stamps before it goes.
+const VINDEX_KEYS: u32 = 20;
+
+/// A writer that dies mid-statement leaves its ticket open, which only a
+/// second process can show: within one, the holder is alive by
+/// construction. A C peer writes `VINDEX_KEYS` keys under a ticket and
+/// exits without publishing it. This process then finds the epoch among
+/// the dead tickets, sees none of what it stamped, takes it back whole,
+/// frees the slot, and writes on past it.
+fn versioned_index_exchange() {
+    let path = scratch_prefix("vindex");
+    let c_path = c_string(&path);
+    let epochs_path = format!("{path}.epochs");
+    let c_epochs = c_string(&epochs_path);
+    let mut epochs: subetha_handle = 0;
+    let mut index: subetha_handle = 0;
+    assert_eq!(unsafe { subetha_epochs_create(c_epochs.as_ptr(), 4, SUBETHA_MODE_STRICT, &mut epochs) }, SUBETHA_OK);
+    assert_eq!(
+        unsafe { subetha_versioned_index_create(c_path.as_ptr(), epochs, 8, 8, 6, SUBETHA_MODE_STRICT, &mut index) },
+        SUBETHA_OK
+    );
+    let statement = |key: u64, value: u64| {
+        let (mut pin, mut ticket) = (0u64, 0u64);
+        assert_eq!(unsafe { subetha_epochs_pin(epochs, &mut pin) }, SUBETHA_OK);
+        assert_eq!(unsafe { subetha_epochs_begin(epochs, &mut ticket) }, SUBETHA_OK);
+        let (k, v) = (key.to_be_bytes(), value.to_be_bytes());
+        assert_eq!(
+            unsafe {
+                subetha_versioned_index_write(index, epochs, ticket, pin, k.as_ptr(), 8, v.as_ptr(), 8, std::ptr::null_mut())
+            },
+            SUBETHA_OK
+        );
+        assert_eq!(subetha_ticket_publish(epochs, ticket), SUBETHA_OK);
+        assert_eq!(subetha_pin_release(epochs, pin), SUBETHA_OK);
+    };
+    let read = |key: u64, pin: u64| -> Option<u64> {
+        let k = key.to_be_bytes();
+        let mut out = [0u8; 8];
+        let mut len = 0usize;
+        match unsafe {
+            subetha_versioned_index_get(index, epochs, 0, pin, k.as_ptr(), 8, out.as_mut_ptr(), out.len(), &mut len)
+        } {
+            SUBETHA_OK => Some(u64::from_be_bytes(out)),
+            SUBETHA_E_MAP_KEY_ABSENT => None,
+            other => panic!("reading key {key} answered {other}"),
+        }
+    };
+    statement(1, 10);
+
+    let child = spawn_peer("vindex", &path);
+    wait_for(child, "vindex");
+
+    // The peer is gone and its ticket with it: a compound write that will
+    // never publish, which every pin sits below.
+    let mut dead = [0u64; 4];
+    let mut count = 0usize;
+    assert_eq!(unsafe { subetha_epochs_dead_tickets(epochs, dead.as_mut_ptr(), dead.len(), &mut count) }, SUBETHA_OK);
+    assert_eq!(count, 1, "the peer left one ticket open");
+    let epoch = dead[0];
+    let (mut pin, mut pinned) = (0u64, 0u64);
+    assert_eq!(unsafe { subetha_epochs_pin(epochs, &mut pin) }, SUBETHA_OK);
+    assert_eq!(unsafe { subetha_pin_epoch(epochs, pin, &mut pinned) }, SUBETHA_OK);
+    assert!(pinned < epoch, "a pin sits below the dead ticket");
+    assert_eq!(read(2, pin), None, "nothing the dead writer stamped is seen");
+    assert_eq!(read(1, pin), Some(10), "the key it rewrote reads as it was");
+    assert_eq!(subetha_pin_release(epochs, pin), SUBETHA_OK);
+
+    // Taken back key by key from its write list, then its slot freed.
+    let mut voided = 0u64;
+    assert_eq!(unsafe { subetha_versioned_index_void_epoch(index, epoch, &mut voided) }, SUBETHA_OK);
+    assert_eq!(voided, u64::from(VINDEX_KEYS), "every key the dead writer stamped is taken back");
+    let mut freed = false;
+    assert_eq!(unsafe { subetha_epochs_free_dead_ticket(epochs, epoch, &mut freed) }, SUBETHA_OK);
+    assert!(freed, "the dead ticket's slot goes back");
+
+    // Past the dead epoch, still nothing of it shows.
+    statement(50, 500);
+    assert_eq!(unsafe { subetha_epochs_pin(epochs, &mut pin) }, SUBETHA_OK);
+    assert_eq!(unsafe { subetha_pin_epoch(epochs, pin, &mut pinned) }, SUBETHA_OK);
+    assert!(pinned > epoch, "the dead epoch is in the past");
+    assert_eq!(read(2, pin), None);
+    assert_eq!(read(1, pin), Some(10));
+    assert_eq!(read(50, pin), Some(500));
+    assert_eq!(subetha_pin_release(epochs, pin), SUBETHA_OK);
+    let mut live = 0u64;
+    assert_eq!(unsafe { subetha_versioned_index_live_count(index, &mut live) }, SUBETHA_OK);
+    assert_eq!(live, 2, "keys 1 and 50");
+
+    assert_eq!(subetha_handle_destroy(index), SUBETHA_OK);
+    assert_eq!(subetha_handle_destroy(epochs), SUBETHA_OK);
+    let mut report = subetha_unlink_report::default();
+    assert_eq!(unsafe { subetha_versioned_index_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert!(
+        report.removed >= 5 && report.missing == 0 && report.failed == 0,
+        "the main file and a first chunk of each pool: removed {} missing {} failed {}",
+        report.removed,
+        report.missing,
+        report.failed
+    );
+    assert_eq!(unsafe { subetha_versioned_index_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert_eq!((report.removed, report.missing), (0, 1), "nothing named after the index is left");
+    assert_eq!(unsafe { subetha_epochs_unlink(c_epochs.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert_eq!(report.removed, 1, "the epoch table's file");
 }
 
 /// Rounds of the cell handshake: enough that a value has to cross the
@@ -264,13 +369,13 @@ fn cell_exchange() {
     let child = spawn_peer("cell", &path);
     let mut out = [0u8; 8];
     let mut len = 0usize;
-    let mut version = 0u32;
+    let mut version = 0u64;
     for round in 0..CELL_ROUNDS {
         let sent = u64::from(round).wrapping_mul(0x0101_0101_0101_0101).to_le_bytes();
         assert_eq!(unsafe { subetha_cell_set(cell, sent.as_ptr(), sent.len()) }, SUBETHA_OK);
-        // A write is two version steps, so a round of two writes is four,
-        // and the peer's reply lands on the fourth of this round's.
-        let want = (round + 1) * 4;
+        // A write moves the generation by one, so a round of two writes is
+        // two, and the peer's reply lands on the second of this round's.
+        let want = u64::from(round + 1) * 2;
         loop {
             assert_eq!(unsafe { subetha_cell_version(cell, &mut version) }, SUBETHA_OK);
             if version >= want {
@@ -288,7 +393,7 @@ fn cell_exchange() {
     let mut stats = subetha_cell_stats::default();
     assert_eq!(unsafe { subetha_cell_read_stats(cell, &mut stats) }, SUBETHA_OK);
     assert_eq!(stats.value_size, 8);
-    assert_eq!(stats.version, u64::from(CELL_ROUNDS) * 4, "both sides wrote once per round");
+    assert_eq!(stats.version, u64::from(CELL_ROUNDS) * 2, "both sides wrote once per round");
     assert_eq!(subetha_handle_destroy(cell), SUBETHA_OK);
     let mut report = subetha_unlink_report::default();
     assert_eq!(unsafe { subetha_cell_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
@@ -367,7 +472,7 @@ fn list_exchange() {
     assert_eq!(rc, SUBETHA_OK);
     for i in 0..PEER_ITEMS {
         let value = map_key(i);
-        let mut index = 0u32;
+        let mut index = 0u64;
         let rc = unsafe { subetha_list_push_back(list, value.as_ptr(), value.len(), &mut index) };
         assert_eq!(rc, SUBETHA_OK, "list push {i} failed");
     }
@@ -375,7 +480,7 @@ fn list_exchange() {
     wait_for(child, "list");
     let mut out = [0u8; 16];
     let mut len = 0usize;
-    let mut at = 0u32;
+    let mut at = 0u64;
     assert_eq!(unsafe { subetha_list_first(list, &mut at) }, SUBETHA_OK);
     for i in PEER_ITEMS..2 * PEER_ITEMS {
         assert_ne!(at, SUBETHA_LIST_HEAD_INDEX, "the peer left a node for index {i}");
@@ -525,82 +630,6 @@ fn fleet_recovery_exchange() {
     assert_eq!(report.removed, 1, "the election's file");
 }
 
-/// The byte the lease peer leaves in the payload before it exits, so this
-/// process can tell what a dead holder wrote from what was there before.
-const LEASE_MARK: u32 = 0xAB;
-
-/// A lease exists for the case a lock cannot survive: a holder that dies
-/// still holding it. A C peer takes the lease under its own process id,
-/// writes a payload, and exits without releasing. Nothing beats for it
-/// after that, so ticking the epoch past the grace window is what lets
-/// this process take it back - and the payload the dead holder wrote is
-/// still there when it does.
-///
-/// A second process is the only way to show this. Within one process the
-/// holder is alive by construction, so the grace window never has a dead
-/// holder to expire under.
-fn owner_lease_exchange() {
-    let path = scratch_prefix("lease");
-    let c_path = c_string(&path);
-    let mut lease: subetha_handle = 0;
-    let initial = [0u8; 8];
-    let rc = unsafe {
-        subetha_owner_lease_create(c_path.as_ptr(), initial.as_ptr(), initial.len(), 8, SUBETHA_MODE_STRICT, &mut lease)
-    };
-    assert_eq!(rc, SUBETHA_OK);
-
-    let child = spawn_peer("lease", &path);
-    wait_for(child, "lease");
-
-    // The peer is gone and its lease is not released. Its process id is
-    // recorded, and it is not this one.
-    let mut stats = subetha_owner_lease_stats::default();
-    assert_eq!(unsafe { subetha_owner_lease_read_stats(lease, &mut stats) }, SUBETHA_OK);
-    let mut mine = 0u32;
-    assert_eq!(unsafe { subetha_current_pid(&mut mine) }, SUBETHA_OK);
-    assert_ne!(stats.owner_pid, SUBETHA_LEASE_NO_OWNER, "the peer left the lease held");
-    assert_ne!(stats.owner_pid, mine, "and it was held by the peer, not by this process");
-    assert_eq!(stats.lease_term, 1, "the peer took it once");
-
-    // A pid above the dead holder's cannot take it while the heartbeat
-    // still looks fresh, however many times it asks.
-    let above = stats.owner_pid.saturating_add(1);
-    let mut got = true;
-    for _ in 0..4 {
-        assert_eq!(unsafe { subetha_owner_lease_try_acquire(lease, above, 2, &mut got) }, SUBETHA_OK);
-        assert!(!got, "a fresh-looking heartbeat holds the lease against a higher pid");
-    }
-
-    // Ticking the epoch past the grace window is what marks the dead
-    // holder gone.
-    let mut epoch = 0u64;
-    for _ in 0..3 {
-        assert_eq!(unsafe { subetha_owner_lease_tick_epoch(lease, &mut epoch) }, SUBETHA_OK);
-    }
-    assert_eq!(epoch, 3);
-    assert_eq!(unsafe { subetha_owner_lease_try_acquire(lease, above, 2, &mut got) }, SUBETHA_OK);
-    assert!(got, "past the grace window the dead holder is displaced");
-    assert_eq!(unsafe { subetha_owner_lease_read_stats(lease, &mut stats) }, SUBETHA_OK);
-    assert_eq!(stats.owner_pid, above);
-    assert_eq!(stats.lease_term, 2, "the lease changed hands once more");
-
-    // What the dead holder wrote is still there.
-    let mut out = [0u8; 8];
-    let mut len = 0usize;
-    let rc = unsafe { subetha_owner_lease_read(lease, above, out.as_mut_ptr(), out.len(), &mut len) };
-    assert_eq!(rc, SUBETHA_OK);
-    assert_eq!(len, 8);
-    assert_eq!(out, [LEASE_MARK as u8; 8], "the payload survived the holder that wrote it");
-
-    let mut released = false;
-    assert_eq!(unsafe { subetha_owner_lease_release(lease, above, &mut released) }, SUBETHA_OK);
-    assert!(released);
-    assert_eq!(subetha_handle_destroy(lease), SUBETHA_OK);
-    let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_owner_lease_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the lease's file");
-}
-
 /// Rounds of the condvar ping-pong. Enough that a lost notify has many
 /// chances to show up as a hang rather than passing by luck.
 const CONDVAR_ROUNDS: u32 = 200;
@@ -668,149 +697,6 @@ fn condvar_exchange() {
     assert_eq!(report.removed, 2, "the condvar's two files");
     assert_eq!(unsafe { subetha_atomic_unlink(c_turn.as_ptr(), &mut report) }, SUBETHA_OK);
     assert_eq!(report.removed, 1, "the counter's file");
-}
-
-/// How long a side waits at a rendezvous for the other to arrive. Long
-/// enough for a process spawn on a host under load, short enough that a
-/// peer that died fails the test rather than hanging it.
-const MEET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Wait at `counter` until both sides have reached it.
-///
-/// A peer starts a process spawn away, so the side that spawned it is
-/// already running while the peer is still loading. Work that is evidence
-/// of two processes acting at the same time has to begin after both are
-/// there, or the host's scheduling decides the result.
-fn meet_at(counter: subetha_handle, who: &str) {
-    let mut arrived = 0u32;
-    assert_eq!(unsafe { subetha_atomic_u32_fetch_add(counter, 1, &mut arrived) }, SUBETHA_OK);
-    let began = std::time::Instant::now();
-    loop {
-        let mut here = 0u32;
-        assert_eq!(unsafe { subetha_atomic_u32_load(counter, &mut here) }, SUBETHA_OK);
-        if here >= 2 {
-            return;
-        }
-        assert!(began.elapsed() < MEET_TIMEOUT, "{who} did not reach the rendezvous within {MEET_TIMEOUT:?}");
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
-
-/// Permits the semaphore exchange runs with, and rounds each side takes.
-/// Two permits against two processes is the smallest shape where the
-/// bound and the overlap are both observable.
-const SEMAPHORE_PERMITS: u32 = 2;
-const SEMAPHORE_ROUNDS: u32 = 200;
-
-/// Limiting how many processes work at once is what a semaphore is for,
-/// and a single process cannot show it. Both this process and a C peer
-/// take a permit `SEMAPHORE_ROUNDS` times, count themselves in and out of
-/// a shared holder count, and raise a shared peak while holding one.
-///
-/// A peak above `SEMAPHORE_PERMITS` means the semaphore let more
-/// processes in than it has permits. A peak of exactly `SEMAPHORE_PERMITS`
-/// is also what proves the two ran at the same time, so the bound is
-/// evidence rather than an artifact of them never overlapping.
-///
-/// The two sides meet at a shared count before either takes a permit,
-/// because the overlap is what the peak is evidence of. Each side holds a
-/// permit for nearly its whole loop, so two sides that are both running
-/// overlap almost at once; a side that has not started cannot overlap at
-/// all, and a peer whose process spawn lands after this side's rounds are
-/// over leaves a peak of one against a semaphore that behaved correctly.
-fn semaphore_exchange() {
-    let path = scratch_prefix("sem");
-    let c_path = c_string(&path);
-    let live_path = format!("{path}.live");
-    let peak_path = format!("{path}.peak");
-    let ready_path = format!("{path}.ready");
-    let c_live = c_string(&live_path);
-    let c_peak = c_string(&peak_path);
-    let c_ready = c_string(&ready_path);
-    let mut sem: subetha_handle = 0;
-    let mut live: subetha_handle = 0;
-    let mut peak: subetha_handle = 0;
-    let mut ready: subetha_handle = 0;
-    let rc = unsafe {
-        subetha_semaphore_create(c_path.as_ptr(), SEMAPHORE_PERMITS, SEMAPHORE_PERMITS, SUBETHA_MODE_STRICT, &mut sem)
-    };
-    assert_eq!(rc, SUBETHA_OK);
-    assert_eq!(unsafe { subetha_atomic_u32_create(c_live.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut live) }, SUBETHA_OK);
-    assert_eq!(unsafe { subetha_atomic_u32_create(c_peak.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut peak) }, SUBETHA_OK);
-    assert_eq!(unsafe { subetha_atomic_u32_create(c_ready.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut ready) }, SUBETHA_OK);
-
-    // Raise the peak to `value` if it stands above it. A load then a
-    // store loses a raise from the other process; this retries on
-    // whatever the swap found instead.
-    let raise = |value: u32| {
-        let mut current = 0u32;
-        assert_eq!(unsafe { subetha_atomic_u32_load(peak, &mut current) }, SUBETHA_OK);
-        while value > current {
-            let mut swapped = false;
-            let rc = unsafe { subetha_atomic_u32_compare_exchange(peak, current, value, &mut current, &mut swapped) };
-            assert_eq!(rc, SUBETHA_OK);
-            if swapped {
-                return;
-            }
-        }
-    };
-
-    let child = spawn_peer("semaphore", &path);
-    meet_at(ready, "the semaphore peer");
-    for round in 0..SEMAPHORE_ROUNDS {
-        let mut permit = 0u64;
-        let rc = unsafe { subetha_semaphore_acquire(sem, 30_000, &mut permit) };
-        assert_eq!(rc, SUBETHA_OK, "round {round}: no permit was taken");
-        let mut before = 0u32;
-        assert_eq!(unsafe { subetha_atomic_u32_fetch_add(live, 1, &mut before) }, SUBETHA_OK);
-        let inside = before + 1;
-        assert!(
-            inside <= SEMAPHORE_PERMITS,
-            "round {round}: {inside} processes were inside a semaphore of {SEMAPHORE_PERMITS}",
-        );
-        raise(inside);
-        // Held long enough that the peer has a real chance to be inside
-        // at the same moment.
-        std::thread::sleep(std::time::Duration::from_micros(200));
-        let mut after = 0u32;
-        assert_eq!(unsafe { subetha_atomic_u32_fetch_sub(live, 1, &mut after) }, SUBETHA_OK);
-        assert_eq!(subetha_semaphore_release(sem, permit), SUBETHA_OK, "round {round}: the permit did not go back");
-    }
-    wait_for(child, "semaphore");
-
-    let mut highest = 0u32;
-    assert_eq!(unsafe { subetha_atomic_u32_load(peak, &mut highest) }, SUBETHA_OK);
-    assert!(
-        highest <= SEMAPHORE_PERMITS,
-        "the semaphore let {highest} processes in at once against {SEMAPHORE_PERMITS} permits",
-    );
-    assert_eq!(
-        highest, SEMAPHORE_PERMITS,
-        "both processes were inside at once at some point, so the bound above is evidence",
-    );
-    let mut remaining = 0u32;
-    assert_eq!(unsafe { subetha_atomic_u32_load(live, &mut remaining) }, SUBETHA_OK);
-    assert_eq!(remaining, 0, "every holder counted itself back out");
-
-    let mut stats = subetha_semaphore_stats::default();
-    assert_eq!(unsafe { subetha_semaphore_read_stats(sem, &mut stats) }, SUBETHA_OK);
-    assert_eq!(stats.available, SEMAPHORE_PERMITS, "every permit came back");
-    assert_eq!(stats.waiters, 0);
-    assert_eq!(stats.release_overflows, 0);
-
-    assert_eq!(subetha_handle_destroy(ready), SUBETHA_OK);
-    assert_eq!(subetha_handle_destroy(peak), SUBETHA_OK);
-    assert_eq!(subetha_handle_destroy(live), SUBETHA_OK);
-    assert_eq!(subetha_handle_destroy(sem), SUBETHA_OK);
-    let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_semaphore_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 3, "the semaphore's three files");
-    assert_eq!(unsafe { subetha_atomic_unlink(c_live.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the holder count's file");
-    assert_eq!(unsafe { subetha_atomic_unlink(c_peak.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the peak's file");
-    assert_eq!(unsafe { subetha_atomic_unlink(c_ready.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the rendezvous count's file");
 }
 
 /// Rounds the two sides park and wake each other for.
@@ -1196,82 +1082,6 @@ fn epoch_barrier_exchange() {
     assert_eq!(unsafe { subetha_atomic_unlink(c_count.as_ptr(), &mut report) }, SUBETHA_OK);
 }
 
-/// Rounds each side takes under the lock. Enough that an overlap has many
-/// chances to happen, and small enough that the run stays quick with a
-/// microsecond of hold time in each.
-const LOCK_ROUNDS: u32 = 400;
-
-/// Mutual exclusion is the one thing a lock is for, and a single process
-/// cannot show it. Both this process and a C peer take the write hold
-/// `LOCK_ROUNDS` times and increment a shared counter under each one. The
-/// increment is a read, a pause and a write, so any pair that overlaps
-/// loses an update: a total of exactly twice `LOCK_ROUNDS` is the
-/// evidence that the two never held it at the same moment.
-///
-/// The two sides meet before the rounds for the same reason the semaphore
-/// exchange does, in the other direction: two sides that never run at the
-/// same time keep the count whatever the lock does, so without the
-/// rendezvous a total of twice `LOCK_ROUNDS` can mean the lock excluded
-/// them or can mean they never met.
-fn rwlock_exchange() {
-    let path = scratch_prefix("rwlock");
-    let c_path = c_string(&path);
-    let count_path = format!("{path}.count");
-    let ready_path = format!("{path}.ready");
-    let c_count = c_string(&count_path);
-    let c_ready = c_string(&ready_path);
-    let mut lock: subetha_handle = 0;
-    let mut cell: subetha_handle = 0;
-    let mut ready: subetha_handle = 0;
-    assert_eq!(unsafe { subetha_rwlock_create(c_path.as_ptr(), SUBETHA_MODE_STRICT, &mut lock) }, SUBETHA_OK);
-    assert_eq!(unsafe { subetha_cell_create(c_count.as_ptr(), 8, SUBETHA_MODE_STRICT, &mut cell) }, SUBETHA_OK);
-    assert_eq!(unsafe { subetha_atomic_u32_create(c_ready.as_ptr(), 0, SUBETHA_MODE_STRICT, &mut ready) }, SUBETHA_OK);
-
-    let child = spawn_peer("rwlock", &path);
-    meet_at(ready, "the rwlock peer");
-    let mut out = [0u8; 8];
-    let mut len = 0usize;
-    for round in 0..LOCK_ROUNDS {
-        let mut hold = 0u64;
-        let rc = unsafe { subetha_rwlock_write(lock, 30_000, &mut hold) };
-        assert_eq!(rc, SUBETHA_OK, "round {round}: the write hold was not taken");
-        assert_eq!(unsafe { subetha_cell_get(cell, out.as_mut_ptr(), out.len(), &mut len) }, SUBETHA_OK);
-        assert_eq!(len, 8);
-        let seen = u64::from_le_bytes(out);
-        // The pause is what makes an overlapping pair lose an update, so
-        // the counter is evidence about the lock rather than about how
-        // fast the two processes happen to run.
-        std::thread::sleep(std::time::Duration::from_micros(1));
-        let bytes = (seen + 1).to_le_bytes();
-        assert_eq!(unsafe { subetha_cell_set(cell, bytes.as_ptr(), bytes.len()) }, SUBETHA_OK);
-        assert_eq!(subetha_rwlock_unlock(lock, hold), SUBETHA_OK, "round {round}: the hold did not release");
-    }
-    wait_for(child, "rwlock");
-
-    assert_eq!(unsafe { subetha_cell_get(cell, out.as_mut_ptr(), out.len(), &mut len) }, SUBETHA_OK);
-    assert_eq!(
-        u64::from_le_bytes(out),
-        u64::from(LOCK_ROUNDS) * 2,
-        "every increment from both processes landed, so the two never held the lock at once",
-    );
-    let mut stats = subetha_rwlock_stats::default();
-    assert_eq!(unsafe { subetha_rwlock_read_stats(lock, &mut stats) }, SUBETHA_OK);
-    assert!(!stats.has_writer, "every hold was released");
-    assert_eq!(stats.readers, 0);
-    assert_eq!(stats.timeouts, 0, "no acquire waited out its thirty seconds");
-
-    assert_eq!(subetha_handle_destroy(ready), SUBETHA_OK);
-    assert_eq!(subetha_handle_destroy(cell), SUBETHA_OK);
-    assert_eq!(subetha_handle_destroy(lock), SUBETHA_OK);
-    let mut report = subetha_unlink_report::default();
-    assert_eq!(unsafe { subetha_rwlock_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the lock's file");
-    assert_eq!(unsafe { subetha_cell_unlink(c_count.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the counter's file");
-    assert_eq!(unsafe { subetha_atomic_unlink(c_ready.as_ptr(), &mut report) }, SUBETHA_OK);
-    assert_eq!(report.removed, 1, "the rendezvous count's file");
-}
-
 /// The two properties an epoch table exists for are the ones a single
 /// process cannot show: a pin held in a second process holds the reclaim
 /// horizon this one computes, and a ticket open in a second process holds
@@ -1445,7 +1255,7 @@ fn vec_exchange() {
     let path = scratch_prefix("vec");
     let c_path = c_string(&path);
     let mut vec: subetha_handle = 0;
-    let rc = unsafe { subetha_vec_create(c_path.as_ptr(), 2 * PEER_ITEMS, &INDEX_LAYOUT, SUBETHA_MODE_STRICT, &mut vec) };
+    let rc = unsafe { subetha_vec_create(c_path.as_ptr(), 2 * PEER_ITEMS, 4, &INDEX_LAYOUT, SUBETHA_MODE_STRICT, &mut vec) };
     assert_eq!(rc, SUBETHA_OK);
     for i in 0..PEER_ITEMS {
         let element = map_key(i);
@@ -1471,6 +1281,47 @@ fn vec_exchange() {
     let mut report = subetha_unlink_report::default();
     assert_eq!(unsafe { subetha_vec_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
     assert_eq!(report.removed, 1, "the vec file");
+}
+
+/// This process pushes indexed eight-byte elements into a forkable arena,
+/// freezes them and publishes the snapshot in root slot 0; a C peer opens
+/// the arena, checks them, thaws the snapshot, pushes its own and publishes
+/// that in root slot 1, which this process attaches to and reads whole.
+fn fork_arena_exchange() {
+    let path = scratch_prefix("fork-arena");
+    let c_path = c_string(&path);
+    let mut config = subetha_fork_arena_config::default();
+    assert_eq!(unsafe { subetha_fork_arena_config_default(8, 8, &mut config) }, SUBETHA_OK);
+    let mut arena: subetha_handle = 0;
+    let rc = unsafe { subetha_fork_arena_create(c_path.as_ptr(), &config, SUBETHA_MODE_STRICT, &mut arena) };
+    assert_eq!(rc, SUBETHA_OK);
+    let mut handle: subetha_handle = 0;
+    assert_eq!(unsafe { subetha_fork_arena_handle(arena, &mut handle) }, SUBETHA_OK);
+    let words: Vec<u64> = (0..u64::from(PEER_ITEMS)).collect();
+    let mut done = 0usize;
+    let rc = unsafe { subetha_fork_handle_push_many(handle, words.as_ptr().cast(), 8, 8, words.len(), &mut done) };
+    assert_eq!((rc, done), (SUBETHA_OK, words.len()));
+    let mut frozen: subetha_handle = 0;
+    assert_eq!(unsafe { subetha_fork_handle_freeze(handle, &mut frozen) }, SUBETHA_OK);
+    assert_eq!(subetha_fork_snapshot_publish(frozen, 0), SUBETHA_OK);
+    let child = spawn_peer("fork", &path);
+    wait_for(child, "fork");
+    let mut reader: subetha_handle = 0;
+    assert_eq!(unsafe { subetha_fork_arena_attach(arena, 1, &mut reader) }, SUBETHA_OK);
+    assert_ne!(reader, SUBETHA_HANDLE_NONE, "the peer published its snapshot");
+    let mut len = 0u64;
+    assert_eq!(unsafe { subetha_fork_snapshot_len(reader, &mut len) }, SUBETHA_OK);
+    assert_eq!(len, u64::from(2 * PEER_ITEMS));
+    let mut read = vec![0u64; 2 * PEER_ITEMS as usize];
+    let rc = unsafe { subetha_fork_snapshot_read_range(reader, 0, read.as_mut_ptr().cast(), 8, read.len(), &mut done) };
+    assert_eq!((rc, done), (SUBETHA_OK, read.len()));
+    assert!(read.iter().enumerate().all(|(i, v)| *v == i as u64), "every element holds its index");
+    for h in [reader, frozen, handle, arena] {
+        assert_eq!(subetha_handle_destroy(h), SUBETHA_OK);
+    }
+    let mut report = subetha_unlink_report::default();
+    assert_eq!(unsafe { subetha_fork_arena_unlink(c_path.as_ptr(), &mut report) }, SUBETHA_OK);
+    assert!(report.removed >= 4, "the header and the pools' files, {} removed", report.removed);
 }
 
 /// This process writes indexed records into the first half of a
@@ -1670,6 +1521,32 @@ fn stack_exchange() {
     let rc = unsafe { subetha_stack_unlink(c_path.as_ptr(), &mut report) };
     assert_eq!(rc, SUBETHA_OK, "unlink refused {} removal(s)", report.failed);
     assert_eq!(report.removed, 3, "the stack file and its two wakers");
+}
+
+/// This process sends each index as a decimal string through a channel; a
+/// C peer opens it and receives every one, in order and at its own length,
+/// which a ring's whole-slot pop would not keep. Capacity 64 against 500
+/// items: the sender waits for the peer to make room.
+fn channel_exchange() {
+    let path = scratch_prefix("channel");
+    let c_path = c_string(&path);
+    let mut channel: subetha_handle = 0;
+    let rc = unsafe { subetha_channel_create(c_path.as_ptr(), 64, 1, 1, SUBETHA_MODE_STRICT, &mut channel) };
+    assert_eq!(rc, SUBETHA_OK);
+
+    let child = spawn_peer("channel", &path);
+    for i in 0..PEER_ITEMS {
+        let item = i.to_string();
+        let rc = unsafe { subetha_channel_send_wait(channel, item.as_ptr(), item.len(), PEER_WAIT_MS) };
+        assert_eq!(rc, SUBETHA_OK, "channel send {i} failed");
+    }
+    wait_for(child, "channel");
+
+    assert_eq!(subetha_handle_destroy(channel), SUBETHA_OK);
+    let mut report = subetha_unlink_report::default();
+    let rc = unsafe { subetha_channel_unlink(c_path.as_ptr(), &mut report) };
+    assert_eq!(rc, SUBETHA_OK, "unlink refused {} removal(s)", report.failed);
+    assert_eq!(report.removed, 3, "the channel file and its two wakers");
 }
 
 /// This process owns a file-backed deque and pushes indexed elements; a C

@@ -94,6 +94,54 @@ pub(crate) unsafe fn run_push_many(
     unsafe { batch_result(done, refusal, out_done) }
 }
 
+/// Hand each item of a strided array to `push` until one is refused, item
+/// `i` being `lens[i]` bytes, for a structure whose items keep their own
+/// lengths. A length past `stride` would run into the next item, so it is
+/// refused as an argument, naming the item.
+///
+/// # Safety
+/// `items` addresses `count * stride` readable bytes and `lens` `count`
+/// readable lengths; `out_done` is null or a valid pointer.
+pub(crate) unsafe fn run_push_many_lens(
+    items: *const u8,
+    stride: usize,
+    lens: *const usize,
+    count: usize,
+    out_done: *mut usize,
+    mut push: impl FnMut(&[u8]) -> i32,
+) -> i32 {
+    if let Err(code) = batch_arguments(items.is_null(), stride, 0, count, out_done.is_null()) {
+        return code;
+    }
+    if count != 0 && lens.is_null() {
+        return fail(SUBETHA_E_INVALID_ARGUMENT, "lens is null with a non-zero count");
+    }
+    let mut done = 0usize;
+    let mut refusal = None;
+    while done < count {
+        // SAFETY: the caller guarantees `count` lengths at `lens`.
+        let len = unsafe { *lens.add(done) };
+        if len > stride {
+            refusal = Some(fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                format!("item {done} is {len} bytes, past the stride of {stride}"),
+            ));
+            break;
+        }
+        // SAFETY: the caller guarantees the array spans this item.
+        let payload = unsafe { std::slice::from_raw_parts(items.add(done * stride), len) };
+        match push(payload) {
+            SUBETHA_OK => done += 1,
+            code => {
+                refusal = Some(code);
+                break;
+            }
+        }
+    }
+    // SAFETY: `batch_arguments` refused a null `out_done`.
+    unsafe { batch_result(done, refusal, out_done) }
+}
+
 /// Fill each slot of a strided array from `pop` until one is refused.
 /// `pop` reports `SUBETHA_OK` or the code for its refusal, and `item` is
 /// the least a slot may be.
@@ -186,6 +234,63 @@ pub(crate) unsafe fn run_push_many_reporting(
     let mut done = 0usize;
     let mut refusal = None;
     while done < count {
+        // SAFETY: the caller guarantees the array spans this item.
+        let payload = unsafe { std::slice::from_raw_parts(items.add(done * stride), len) };
+        match push(payload) {
+            Ok(word) => {
+                // SAFETY: `done` is below `count`, which the caller
+                // guarantees is writable at `out_words`.
+                unsafe { *out_words.add(done) = word };
+                done += 1;
+            }
+            Err(code) => {
+                refusal = Some(code);
+                break;
+            }
+        }
+    }
+    // SAFETY: `batch_arguments` refused a null `out_done`.
+    unsafe { batch_result(done, refusal, out_done) }
+}
+
+/// [`run_push_many_reporting`] for items that keep their own lengths, item
+/// `i` being `lens[i]` bytes, as [`run_push_many_lens`] reads them. A
+/// length past `stride` is refused as an argument, naming the item.
+///
+/// # Safety
+/// `items` addresses `count * stride` readable bytes, `lens` `count`
+/// readable lengths and `out_words` `count` writable `uint64_t`s;
+/// `out_done` is null or a valid pointer.
+pub(crate) unsafe fn run_push_many_lens_reporting(
+    items: *const u8,
+    stride: usize,
+    lens: *const usize,
+    count: usize,
+    out_words: *mut u64,
+    out_done: *mut usize,
+    mut push: impl FnMut(&[u8]) -> Result<u64, i32>,
+) -> i32 {
+    if let Err(code) = batch_arguments(items.is_null(), stride, 0, count, out_done.is_null()) {
+        return code;
+    }
+    if count != 0 && lens.is_null() {
+        return fail(SUBETHA_E_INVALID_ARGUMENT, "lens is null with a non-zero count");
+    }
+    if count != 0 && out_words.is_null() {
+        return fail(SUBETHA_E_INVALID_ARGUMENT, "out_words is null with a non-zero count");
+    }
+    let mut done = 0usize;
+    let mut refusal = None;
+    while done < count {
+        // SAFETY: the caller guarantees `count` lengths at `lens`.
+        let len = unsafe { *lens.add(done) };
+        if len > stride {
+            refusal = Some(fail(
+                SUBETHA_E_INVALID_ARGUMENT,
+                format!("item {done} is {len} bytes, past the stride of {stride}"),
+            ));
+            break;
+        }
         // SAFETY: the caller guarantees the array spans this item.
         let payload = unsafe { std::slice::from_raw_parts(items.add(done * stride), len) };
         match push(payload) {

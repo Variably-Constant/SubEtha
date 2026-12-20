@@ -56,6 +56,33 @@ pub enum RawTileError {
     Tile(TileError),
 }
 
+impl std::fmt::Display for RawTileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize { expected, found } => {
+                write!(f, "the payload is {found} bytes where the tile holds {expected}")
+            }
+            Self::BadPayloadSize { asked, max } => {
+                write!(f, "a payload size of {asked} bytes is zero or above the {max}-byte slot")
+            }
+            Self::ZeroVersion => write!(f, "version 0 means no value and cannot be published"),
+            Self::Full => write!(f, "every lane is taken"),
+            Self::Tile(e) => write!(f, "tile: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RawTileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Tile(e) => Some(e),
+            Self::WrongSize { .. } | Self::BadPayloadSize { .. } | Self::ZeroVersion | Self::Full => {
+                None
+            }
+        }
+    }
+}
+
 impl From<TileError> for RawTileError {
     fn from(e: TileError) -> Self {
         Self::Tile(e)
@@ -63,7 +90,7 @@ impl From<TileError> for RawTileError {
 }
 
 pub struct RawTimePointTile {
-    _file: std::fs::File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     payload_size: usize,
 }
@@ -78,14 +105,14 @@ impl RawTimePointTile {
             .write(true)
             .create(create)
             .open(path)
-            .map_err(|e| RawTileError::Tile(TileError::IoError(e.kind())))?;
+            .map_err(|e| RawTileError::Tile(TileError::IoError(e)))?;
         file.set_len(tile_file_size() as u64)
-            .map_err(|e| RawTileError::Tile(TileError::IoError(e.kind())))?;
+            .map_err(|e| RawTileError::Tile(TileError::IoError(e)))?;
         // SAFETY: the file is sized to the tile layout above, and every
         // access below stays inside it.
         let mmap = unsafe { MmapMut::map_mut(&file) }
-            .map_err(|e| RawTileError::Tile(TileError::IoError(e.kind())))?;
-        Ok(Self { _file: file, mmap, payload_size })
+            .map_err(|e| RawTileError::Tile(TileError::IoError(e)))?;
+        Ok(Self { _file: crate::region_file::MappedFile::kept(file), mmap, payload_size })
     }
 
     /// Create the tile at `path`, or attach to one already there.
@@ -120,7 +147,11 @@ impl RawTimePointTile {
             // No magic means this file was never a tile, which is the
             // same class of mistake as a shape disagreement: the bytes
             // are not what the caller believes they are.
-            return Err(RawTileError::Tile(TileError::LayoutMismatch));
+            return Err(RawTileError::Tile(TileError::LayoutMismatch(crate::layout::Mismatch::new(
+                "magic",
+                header.magic,
+                TIME_POINT_MAGIC,
+            ))));
         }
         if header.payload_size as usize != payload_size {
             return Err(RawTileError::BadPayloadSize {
@@ -171,7 +202,7 @@ impl RawTimePointTile {
         self.header().occupied.load(Ordering::Acquire) == ((1u32 << TILE_CAP) - 1)
     }
 
-    /// Publish `value` at `version`, answering the lane it took.
+    /// Publish `value` at `version`, returning the lane it took.
     ///
     /// The payload is written before the version, and the version with a
     /// release, so a reader that sees the version sees the whole payload.
@@ -297,7 +328,7 @@ impl RawTimePointTile {
     pub fn flush(&self) -> Result<(), RawTileError> {
         self.mmap
             .flush()
-            .map_err(|e| RawTileError::Tile(TileError::IoError(e.kind())))
+            .map_err(|e| RawTileError::Tile(TileError::IoError(e)))
     }
 }
 

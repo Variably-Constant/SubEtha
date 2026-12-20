@@ -22,7 +22,7 @@ its peers to move with it.
 | **Protocol** | ring / deque | `AdaptiveIpc` family `migrate_to` | Which operation family the substrate exposes |
 | **Shape** | SPSC / MPSC / MPMC / Vyukov | `AdaptiveRing::morph_to` | Concurrency pattern within the ring family |
 | **Capacity** | pow2 slot count | `CapacityAdaptiveRing::morph_capacity_to` | How many slots the buffer holds |
-| **Ordering** | per-producer FIFO / global FIFO | ordered-switch flag (`auto_order` / `QosPolicy::GlobalFifo`) | Delivery-order guarantee on stamped rings |
+| **Ordering** | per-producer FIFO / global FIFO | ordered-switch flag (`auto_order` / `qos_policy::Ordering::GlobalFifo`) | Delivery-order guarantee on stamped rings |
 
 Four of the five (locale, protocol, shape, capacity) are pinned-handoff
 morphs: each owns a typed pin handle and a `pin_generation` that bumps on
@@ -43,25 +43,25 @@ covers a strict subset:
 | `SharedRingMpsc` | anon, file | ring | MPSC |
 | `SharedRingMpmc` | anon, file | ring | MPMC |
 | `SharedRing` | anon, file | ring | Vyukov |
-| `SharedDeque<T>` | anon, file | deque | WorkStealing |
-| `SharedHashMap` | anon, file | hashmap | KeyValue |
-| `AdaptiveRing` | anon, file | ring | morphs across all 4 ring shapes |
+| `SharedDeque<T>` | file | deque | WorkStealing |
+| `SharedHashMap` | file | hashmap | KeyValue |
+| `AdaptiveRing` | anon, file, shmfs | ring | morphs across all 4 ring shapes |
 | `AdaptiveIpc<T>` | file | morphs across ring + deque | ring backing is itself `AdaptiveRing` so the shape axis is composed in by default; deque path is fixed at WorkStealing |
 | `LocaleAdaptiveRing` | morphs anon / file / shmfs | ring | carries the **locale** axis; holds one `AdaptiveRing` per locale |
 | `CapacityAdaptiveRing` | anon, file, shmfs | ring | carries the **capacity** axis; swaps the active backing in a `SwapCell` for a new pow2 slot count, old backing on a stale list |
 | `AdaptiveRing` + `with_ordering_stamps` | anon, file, shmfs | ring | carries the **ordering** axis; MMF-resident switch flips per-producer FIFO to global FIFO |
-| QUIC bridge | bridges two anon-locale rings | ring (transparent) | preserves endpoint shape |
+| QUIC bridge | bridges an `AdaptiveRing` on each host | ring (transparent) | preserves endpoint shape |
 
-`AdaptiveRing` carries the **shape** axis at fixed (locale=anon,
-protocol=ring). `AdaptiveIpc` carries the **protocol** axis at fixed
+`AdaptiveRing` carries the **shape** axis at a fixed locale, the one it
+was built in, and protocol=ring. `AdaptiveIpc` carries the **protocol** axis at fixed
 (locale=file-MMF), with the shape axis composed in through its
 `AdaptiveRing` backing. `LocaleAdaptiveRing` carries the **locale**
 axis, holding one `AdaptiveRing` per locale and migrating the bytes
 between them. `CapacityAdaptiveRing` carries the **capacity** axis,
 swapping the active backing for a larger or smaller pow2 slot count.
 Stamped rings carry the **ordering** axis through the switch above. And
-QUIC is a **locale** bridge at the far end: it takes two anon-locale
-endpoints and shifts the byte path from same-host to wire.
+QUIC is a **locale** bridge at the far end: it takes an `AdaptiveRing`
+on each host and shifts the byte path from same-host to wire.
 
 ## The bridging mechanism: pinned handoff with MMF-resident generation
 
@@ -121,13 +121,13 @@ The architectural payoff: pins compose. A pin at one axis level
 drops down to a pin at a finer axis level.
 
 ```
-   PinnedIpc<T>      (locale axis, fixed at this MMF endpoint)
+   PinnedIpc<'_, T>  (protocol axis, fixed at this endpoint's family)
        |
-       | .as_ring() -> &SharedRing
+       | .as_ring() -> Option<&AdaptiveRing>
        v
-   &SharedRing       (protocol axis pinned to "ring")
+   &AdaptiveRing     (the ring family's backing)
        |
-       | (when SharedRing is wrapped in an AdaptiveRing)
+       | .pin_current_shape()
        v
    PinnedRing<'_>    (shape axis, fixed at e.g. MPMC)
        |
@@ -173,9 +173,8 @@ part).
 
 ## QUIC's place on the locale axis
 
-The QUIC bridge is a **locale adapter**: it takes a pair of
-endpoints at locale=anon-mem (SharedRing on each host) and ferries
-bytes between them using QUIC streams over UDP.
+The QUIC bridge is a **locale adapter**: it takes an `AdaptiveRing` on
+each host and ferries bytes between them using QUIC streams over UDP.
 
 ```
    host A                                    host B
@@ -185,7 +184,7 @@ bytes between them using QUIC streams over UDP.
       v                                         |
    AdaptiveIpc<T> (file-MMF)                 AdaptiveIpc<T> (file-MMF)
       |                                         ^
-      | PinnedIpc::as_ring() -> &SharedRing     |
+      | PinnedIpc::as_ring() -> &AdaptiveRing   |
       v                                         |
    QUIC bridge client                        QUIC bridge server
    (pulls from local ring,                   (writes to local ring,
@@ -199,7 +198,7 @@ bytes between them using QUIC streams over UDP.
 The bridge consumes the pinned-handoff protocol from both
 endpoints. It does not add a third pin level; it operates at the
 locale-axis level and is transparent to the protocol + shape axes
-underneath. Application code on either host sees a `SharedRing`
+underneath. Application code on either host sees an `AdaptiveRing`
 that happens to be paired across the wire.
 
 The example at `examples/quic_bridge_e2e.rs` runs both endpoints
@@ -216,9 +215,9 @@ boundaries, not per op.
 
 | Axis | Morph cost | Per-op cost when stable | Notes |
 |---|---|---|---|
-| Shape (SPSC <-> MPSC <-> MPMC) | items in flight x per-op transfer cost (microseconds) | 1.06-1.09x native (measured on `AdaptiveRing`) | All shapes share the SpscRingCore primitive; transfer is byte copy through one buffer. |
-| Protocol (ring <-> deque) | items in flight x per-op transfer cost; protocols pre-allocated so no syscall | within noise of native (measured on `AdaptiveIpc`) | Different primitives need a marshal/unmarshal step at the morph boundary because slot layout differs. |
-| Locale (anon <-> file <-> ssd <-> remote) | mmap remap + page eviction; potential network round-trip for remote | depends on locale (anon = native, file = native, ssd = first-touch latency, remote = QUIC RTT) | Asymmetric for remote: the receiving side must run the bridge server before the locale-shift completes on the sending side. |
+| Shape (SPSC <-> MPSC <-> MPMC <-> Vyukov) | a `pin_generation` bump, one read-modify-write of the walked set and one Release store of the shape tag; no item moves | pinned: native; unpinned: one shape-tag load and a match per call | Every shape's backing is pre-allocated, and a consumer walks every shape the ring has used, so a morph allocates nothing and strands nothing. |
+| Protocol (ring <-> deque) | a `pin_generation` bump and one Release store of the control word; no item moves | pinned: within noise of native (7.1 ns against 7.0 above); unpinned: the 21.0 ns path above | Both backings are pre-allocated, so no syscall, and `recv` drains both, so an item sent before the flip is still delivered. |
+| Locale (anon <-> file <-> shmfs <-> remote) | items in flight copied from the old locale's backing into the new one; a network round-trip for remote | depends on locale (anon, file and shmfs = native, remote = QUIC RTT) | Asymmetric for remote: the receiving side must run the bridge server before the locale-shift completes on the sending side. |
 | Capacity (grow / shrink pow2) | one `SwapCell` compare-and-set of the ring state + push the old backing to a stale list; no data copy | pinned: native; unpinned: one `SwapCell` load + stale-list walk + inner dispatch per call | The old backing stays readable on the stale list until the consumer drains it, so in-flight items survive the capacity morph. |
 | Ordering (per-producer <-> global FIFO) | one store on the MMF-resident switch flag; the ring backing does not change | per-producer: native pop; global FIFO: a k-way min-stamp merge over the ring heads at each pop | Retroactive: stamps written at push time order the in-flight backlog the moment the merge turns on. No drain, no re-send. |
 

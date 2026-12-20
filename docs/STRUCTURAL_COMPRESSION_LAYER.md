@@ -1,6 +1,7 @@
 # Structural Compression Layer (throughput axis)
 
-Sens-O-Matic's loss axis (adaptive Cauchy-RS FEC, the segment tower,
+Sens-O-Matic's loss axis (adaptive FEC that switches between a
+sliding-window RLC and a block Cauchy-RS code, the segment tower,
 interleaving, the four sensors with fusion, ARQ, bad-FCS salvage) is the
 subject of [`SENS_O_MATIC_PERFORMANCE.md`](SENS_O_MATIC_PERFORMANCE.md)
 and is built and cross-host-validated. This document covers the
@@ -151,7 +152,7 @@ byte-exact against the `--compress 0` baseline. (Because each
 one `CompressedSender` per shard - is equally available.) This is the run
 that produced the cross-host 34% / 1.47x figures above.
 
-## Honest limits
+## Limits
 
 - Structural compression only removes the slack a known schema exposes.
   High-entropy payloads (already-compressed or encrypted content) measure

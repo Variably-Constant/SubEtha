@@ -35,7 +35,7 @@ use subetha_cxc::versioned_btree_map::{VersionedBTreeMap, VersionedError};
 
 use crate::error::{
     fail, SUBETHA_E_BUFFER_TOO_SMALL, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_MAP_KEY_ABSENT,
-    SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WOULD_BLOCK,
+    SUBETHA_E_IO, SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WOULD_BLOCK,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_VERSIONED_MAP};
@@ -256,15 +256,13 @@ fn code_for(e: VersionedError) -> i32 {
             "the key's tombstone is still reachable by a pin, so it cannot be re-inserted yet",
         ),
         VersionedError::Full => fail(
-            SUBETHA_E_RING_IO,
+            SUBETHA_E_IO,
             "the tree is full and no entry is dead enough to reclaim",
         ),
-        VersionedError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the map on disk was built with other sizes",
-        ),
-        VersionedError::Epochs(e) => fail(SUBETHA_E_RING_IO, format!("epoch table: {e}")),
-        VersionedError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        e @ VersionedError::LayoutMismatch(_) => fail(SUBETHA_E_RING_LAYOUT_MISMATCH, e.to_string()),
+        e @ VersionedError::InvalidConfig => fail(SUBETHA_E_INVALID_ARGUMENT, e.to_string()),
+        VersionedError::Epochs(e) => fail(SUBETHA_E_IO, format!("epoch table: {e}")),
+        VersionedError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -431,7 +429,7 @@ pub unsafe extern "C" fn subetha_versioned_map_create_default(
 }
 
 /// Attach to the map and epoch table another process created; both files
-/// must exist. `SUBETHA_E_RING_IO` names an absent one.
+/// must exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `tree_path` and `epochs_path` are NUL-terminated UTF-8 strings; `out`
@@ -679,7 +677,7 @@ pub unsafe extern "C" fn subetha_versioned_map_range(
 }
 
 /// Drop every tombstone no pin can reach, reporting how many went through
-/// `out_freed` when that is not null. `SUBETHA_E_RING_IO` when none could
+/// `out_freed` when that is not null. `SUBETHA_E_IO` when none could
 /// go, which is what a full tree reports.
 ///
 /// # Safety

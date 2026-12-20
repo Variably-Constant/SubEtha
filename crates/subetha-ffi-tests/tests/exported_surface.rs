@@ -81,11 +81,14 @@ use subetha_ffi::{
     subetha_atomic_u64_store_explicit, subetha_atomic_u64_swap, subetha_atomic_u64_swap_explicit,
     subetha_borrow_registry_len, subetha_epochs_create, subetha_epochs_live_pins,
     subetha_epochs_open_tickets, subetha_lazy_claim, subetha_lazy_create, subetha_lazy_flush,
-    subetha_lazy_open, subetha_lazy_publish, subetha_lazy_read_stats, subetha_lazy_reclaim,
-    subetha_lazy_stats, subetha_lazy_try_get, subetha_lazy_unlink, subetha_lazy_wait,
-    subetha_unlink_report, subetha_versioned_map_create_default, subetha_versioned_map_flush,
-    subetha_versioned_map_get, subetha_versioned_map_pin_epoch, subetha_versioned_map_read_stats,
-    subetha_versioned_map_stats, subetha_versioned_map_void_epoch,
+    subetha_lazy_open, subetha_lazy_publish, subetha_lazy_read_stats, subetha_lazy_stats,
+    subetha_lazy_try_get, subetha_lazy_unlink, subetha_unlink_report, subetha_versioned_map_create,
+    subetha_versioned_map_create_default,
+    subetha_versioned_map_flush, subetha_versioned_map_get, subetha_versioned_map_insert,
+    subetha_versioned_map_open, subetha_versioned_map_pin_epoch, subetha_versioned_map_range,
+    subetha_versioned_map_read_stats, subetha_versioned_map_remove, subetha_versioned_map_stats,
+    subetha_versioned_map_sweep, subetha_versioned_map_void_epoch, subetha_atomic_u32_fetch_sub,
+    SUBETHA_E_IO, SUBETHA_E_MAP_KEY_ABSENT,
     subetha_pubsub_create, subetha_pubsub_wake_all, subetha_ring_options, subetha_ring_create, subetha_ring_wake_all,
     subetha_vyukov_create, subetha_vyukov_wake_all, subetha_waker_create, subetha_waker_reset,
     subetha_waker_wake_one_up_to,
@@ -440,24 +443,26 @@ fn a_rate_limiter_hands_out_its_capacity_and_then_refuses() {
     let path = scratch("rate");
     let mut handle: subetha_handle = 0;
     assert_eq!(
-        unsafe { subetha_rate_limiter_create(path.as_ptr(), 2, 1, MODE_STRICT, &mut handle) },
+        unsafe { subetha_rate_limiter_create(path.as_ptr(), 1000, 1, MODE_STRICT, &mut handle) },
         SUBETHA_OK
     );
 
     let mut available = 0u32;
     assert_eq!(unsafe { subetha_rate_limiter_available(handle, &mut available) }, SUBETHA_OK);
-    assert_eq!(available, 2, "a fresh limiter holds its whole capacity");
+    assert_eq!(available, 1000, "a fresh limiter holds its whole capacity");
 
-    assert_eq!(subetha_rate_limiter_try_acquire(handle, 2), SUBETHA_OK);
-    // The third token is not there, and a refusal is an answer rather than a fault.
-    assert_ne!(subetha_rate_limiter_try_acquire(handle, 1), SUBETHA_OK);
+    assert_eq!(subetha_rate_limiter_try_acquire(handle, 1000), SUBETHA_OK);
+    // The bucket is empty, and at one token a second it cannot hold a
+    // thousand again while this test runs, however slowly it runs. A
+    // refusal is an answer rather than a fault.
+    assert_ne!(subetha_rate_limiter_try_acquire(handle, 1000), SUBETHA_OK);
 
     // Waiting with no time to wait in refuses the same way.
-    assert_ne!(subetha_rate_limiter_acquire_wait(handle, 1, 0), SUBETHA_OK);
+    assert_ne!(subetha_rate_limiter_acquire_wait(handle, 1000, 0), SUBETHA_OK);
 
     assert_eq!(subetha_rate_limiter_reset(handle), SUBETHA_OK);
     assert_eq!(unsafe { subetha_rate_limiter_available(handle, &mut available) }, SUBETHA_OK);
-    assert_eq!(available, 2, "a reset limiter is full again");
+    assert_eq!(available, 1000, "a reset limiter is full again");
 
     let mut stats = subetha_rate_limiter_stats::default();
     assert_eq!(unsafe { subetha_rate_limiter_read_stats(handle, &mut stats) }, SUBETHA_OK);
@@ -467,7 +472,7 @@ fn a_rate_limiter_hands_out_its_capacity_and_then_refuses() {
 
     let mut reader: subetha_handle = 0;
     assert_eq!(
-        unsafe { subetha_rate_limiter_open(path.as_ptr(), 2, 1, MODE_STRICT, &mut reader) },
+        unsafe { subetha_rate_limiter_open(path.as_ptr(), 1000, 1, MODE_STRICT, &mut reader) },
         SUBETHA_OK
     );
 }
@@ -1013,6 +1018,10 @@ fn a_32_bit_atomic_carries_the_explicit_orderings_too() {
     let mut now = 0u32;
     assert_eq!(unsafe { subetha_atomic_u32_load(handle, &mut now) }, SUBETHA_OK);
     assert_eq!(now, 99, "the swap landed on what it was given");
+    assert_eq!(unsafe { subetha_atomic_u32_fetch_sub(handle, 9, &mut prev) }, SUBETHA_OK);
+    assert_eq!(prev, 99, "fetch_sub answers the value before it");
+    assert_eq!(unsafe { subetha_atomic_u32_load(handle, &mut now) }, SUBETHA_OK);
+    assert_eq!(now, 90);
 }
 
 #[test]
@@ -1073,15 +1082,10 @@ fn a_lazy_value_is_published_once_by_whoever_claims_it() {
     );
     assert_eq!(&buf[..len], &value[..], "what was published is what is read");
 
-    // A wait on a value already there returns it rather than parking.
-    assert_eq!(
-        unsafe { subetha_lazy_wait(handle, 1_000, buf.as_mut_ptr(), buf.len(), &mut len) },
-        SUBETHA_OK
-    );
-    assert_eq!(&buf[..len], &value[..]);
-
-    let mut freed = false;
-    assert_eq!(unsafe { subetha_lazy_reclaim(handle, &mut freed) }, SUBETHA_OK);
+    // A published value is never claimed again.
+    let mut again = true;
+    assert_eq!(unsafe { subetha_lazy_claim(handle, pid, &mut again) }, SUBETHA_OK);
+    assert!(!again, "a claim after the value is published is refused");
 
     let mut stats = subetha_lazy_stats::default();
     assert_eq!(unsafe { subetha_lazy_read_stats(handle, &mut stats) }, SUBETHA_OK);
@@ -1136,6 +1140,97 @@ fn a_versioned_map_reads_a_key_and_reports_the_epoch_a_pin_would_take() {
     assert_eq!(touched, 0, "nothing was written at an epoch nothing used");
 
     assert_eq!(subetha_versioned_map_flush(handle), SUBETHA_OK);
+}
+
+#[test]
+fn a_versioned_map_of_chosen_sizes_lists_in_key_order_and_sweeps_what_it_removed() {
+    ensure_init();
+    let tree = scratch("vmap-sized");
+    let epochs = scratch("vmap-sized-epochs");
+    let mut writer: subetha_handle = 0;
+    assert_eq!(
+        unsafe {
+            subetha_versioned_map_create(tree.as_ptr(), 64, 8, 8, epochs.as_ptr(), 4, MODE_STRICT, &mut writer)
+        },
+        SUBETHA_OK
+    );
+    // Keys order as unsigned bytes, so big-endian integers list in numeric
+    // order whatever order they went in.
+    for k in [3u64, 1, 2] {
+        let (key, value) = (k.to_be_bytes(), (k * 100).to_le_bytes());
+        assert_eq!(
+            unsafe { subetha_versioned_map_insert(writer, key.as_ptr(), key.len(), value.as_ptr(), value.len()) },
+            SUBETHA_OK
+        );
+    }
+
+    let mut reader: subetha_handle = 0;
+    assert_eq!(
+        unsafe {
+            subetha_versioned_map_open(tree.as_ptr(), 64, 8, 8, epochs.as_ptr(), 4, MODE_STRICT, &mut reader)
+        },
+        SUBETHA_OK
+    );
+    let listed = |handle: subetha_handle| -> Vec<(u64, u64)> {
+        let mut page = [0u8; 4 * 16];
+        let (mut len, mut count) = (0usize, 0usize);
+        assert_eq!(
+            unsafe {
+                subetha_versioned_map_range(
+                    handle,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    16,
+                    page.as_mut_ptr(),
+                    page.len(),
+                    &mut len,
+                    &mut count,
+                )
+            },
+            SUBETHA_OK
+        );
+        assert_eq!(len, count * 16, "each entry is its key then its value");
+        page[..len]
+            .chunks(16)
+            .map(|e| {
+                (
+                    u64::from_be_bytes(e[..8].try_into().expect("eight key bytes")),
+                    u64::from_le_bytes(e[8..].try_into().expect("eight value bytes")),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(listed(reader), [(1, 100), (2, 200), (3, 300)], "an attached handle lists every entry in key order");
+
+    let two = 2u64.to_be_bytes();
+    let mut previous = [0u8; 8];
+    let mut previous_len = 0usize;
+    assert_eq!(
+        unsafe {
+            subetha_versioned_map_remove(
+                writer, two.as_ptr(), two.len(), previous.as_mut_ptr(), previous.len(), &mut previous_len,
+            )
+        },
+        SUBETHA_OK
+    );
+    assert_eq!((u64::from_le_bytes(previous), previous_len), (200, 8), "a remove hands back what was current");
+    assert_eq!(listed(reader), [(1, 100), (3, 300)]);
+    assert_eq!(
+        unsafe {
+            subetha_versioned_map_remove(
+                writer, two.as_ptr(), two.len(), previous.as_mut_ptr(), previous.len(), &mut previous_len,
+            )
+        },
+        SUBETHA_E_MAP_KEY_ABSENT,
+        "a key already removed is not removed again"
+    );
+
+    // No pin is held, so the tombstone the remove left can be reclaimed, and
+    // a second sweep finds nothing to free.
+    let mut freed = 0u64;
+    assert_eq!(unsafe { subetha_versioned_map_sweep(writer, &mut freed) }, SUBETHA_OK);
+    assert_eq!(freed, 1);
+    assert_eq!(unsafe { subetha_versioned_map_sweep(writer, &mut freed) }, SUBETHA_E_IO);
 }
 
 #[test]
@@ -1243,8 +1338,8 @@ fn a_cache_touches_what_it_reads_and_answers_what_it_removed() {
     );
     assert!(!replaced, "the key was not there before, so nothing was replaced");
 
-    // Reading through get_and_touch makes the key the most recent, which
-    // is what keeps it from being the next one evicted.
+    // Reading through get_and_touch marks the key, which is what has
+    // eviction pass it once.
     let mut out = [0u8; 4];
     let mut found = false;
     assert_eq!(

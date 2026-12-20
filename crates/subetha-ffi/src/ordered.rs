@@ -7,16 +7,16 @@
 //! flipped to the strict merge and delivered directly. The window holds
 //! items while the stream runs; `flush` drains it at the end.
 //!
-//! One receiver serves one consumer id of one ring. A wait parks on the
-//! ring's consumer waker, as the ring's own pop does.
+//! One receiver serves one consumer id of one ring, and pops through the
+//! ring's waiting handle: a wait parks on the ring's consumer waker, and
+//! each pop wakes a producer waiting for room, as the ring's own pop does.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::Mutex;
-use subetha_cxc::adaptive_ring::AdaptiveRing;
-use subetha_cxc::cross_process_waker::CrossProcessWaker;
+use subetha_cxc::blocking_adaptive_ring::BlockingAdaptiveRing;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::ordering::{OrderingMode, StampKind, STAMPED_PAYLOAD_BYTES};
 use subetha_cxc::reorder::{ReorderBuffer, DEFAULT_CAP, DEFAULT_FLOOR, REORDER_PRODUCER_CAP};
 use subetha_cxc::shared_ring::RingError;
@@ -60,10 +60,10 @@ enum Strategy {
 }
 
 pub(crate) struct OrderedObject {
-    ring: Arc<AdaptiveRing>,
-    waker: Arc<CrossProcessWaker>,
+    /// The ring's waiting handle, shared with the ring's own object.
+    blocking: Arc<BlockingAdaptiveRing>,
     consumer_id: usize,
-    strategy: Mutex<Strategy>,
+    strategy: Claim<Strategy>,
     mode_refusals: AtomicU64,
     mode: u32,
     waiting: Waiting,
@@ -72,7 +72,8 @@ pub(crate) struct OrderedObject {
 impl OrderedObject {
     /// Pick the strategy for the ring's stamp source and set the ring's
     /// merge mode to match; a flip the ring refuses is counted.
-    fn new(ring: Arc<AdaptiveRing>, waker: Arc<CrossProcessWaker>, consumer_id: usize, mode: u32) -> Self {
+    fn new(blocking: Arc<BlockingAdaptiveRing>, consumer_id: usize, mode: u32) -> Self {
+        let ring = blocking.ring();
         let mode_refusals = AtomicU64::new(0);
         let producers = ring.published_producers().max(ring.max_producers());
         let strategy = match ring.stamp_kind() {
@@ -93,10 +94,9 @@ impl OrderedObject {
             _ => Strategy::Direct,
         };
         Self {
-            ring,
-            waker,
+            blocking,
             consumer_id,
-            strategy: Mutex::new(strategy),
+            strategy: Claim::new(strategy),
             mode_refusals,
             mode,
             waiting: Waiting::new(),
@@ -106,7 +106,7 @@ impl OrderedObject {
     /// Wake this receiver's parked wait so a destroy can proceed.
     pub(crate) fn interrupt(&self) {
         self.waiting.close();
-        self.waker.wake_all();
+        self.blocking.consumer_waker().wake_all();
     }
 
     /// The next in-order item. Under the reorder strategy the ring is
@@ -114,13 +114,14 @@ impl OrderedObject {
     /// ring is empty, so `SUBETHA_E_RING_EMPTY` means the ring has nothing
     /// more right now; what the window still holds comes out of `flush`.
     fn try_next(&self, out: &mut [u8]) -> Result<(usize, u64), i32> {
-        let mut strategy = self.strategy.lock();
+        let ring = self.blocking.ring();
+        let mut strategy = self.strategy.claim();
         match &mut *strategy {
             Strategy::Reorder(buffer) => {
-                let producers = self.ring.published_producers();
+                let producers = ring.published_producers();
                 if producers > buffer.window() {
                     if producers > REORDER_PRODUCER_CAP
-                        && self.ring.set_ordering_mode(OrderingMode::MergeStrict).is_err()
+                        && ring.set_ordering_mode(OrderingMode::MergeStrict).is_err()
                     {
                         self.mode_refusals.fetch_add(1, Ordering::Relaxed);
                     }
@@ -128,7 +129,7 @@ impl OrderedObject {
                 }
                 let mut scratch = [0u8; STAMPED_PAYLOAD_BYTES];
                 loop {
-                    match self.ring.try_recv_with_stamp(self.consumer_id, &mut scratch) {
+                    match self.blocking.try_recv_with_stamp(self.consumer_id, &mut scratch) {
                         Ok((n, stamp)) => {
                             buffer.push(stamp, &scratch[..n]);
                             match buffer.try_take(out) {
@@ -147,20 +148,20 @@ impl OrderedObject {
                 }
             }
             Strategy::Strict | Strategy::Direct => {
-                self.ring.try_recv_with_stamp(self.consumer_id, out).map_err(ring_code)
+                self.blocking.try_recv_with_stamp(self.consumer_id, out).map_err(ring_code)
             }
         }
     }
 
     fn next_wait(&self, out: &mut [u8], deadline: Option<Instant>) -> Result<(usize, u64), i32> {
-        wait_until(&self.waiting, &self.waker, deadline, SUBETHA_E_RING_EMPTY, || self.try_next(out))
+        wait_until(&self.waiting, self.blocking.consumer_waker(), deadline, SUBETHA_E_RING_EMPTY, || self.try_next(out))
     }
 
     /// One buffered item in order, or `SUBETHA_E_RING_EMPTY` once the
     /// window is drained; nothing is ever buffered outside the reorder
     /// strategy.
     fn flush(&self, out: &mut [u8]) -> Result<(usize, u64), i32> {
-        let mut strategy = self.strategy.lock();
+        let mut strategy = self.strategy.claim();
         match &mut *strategy {
             Strategy::Reorder(buffer) => match buffer.flush_one(out) {
                 Some((stamp, len)) => Ok((len, stamp)),
@@ -171,7 +172,7 @@ impl OrderedObject {
     }
 
     fn stats(&self) -> subetha_ordered_stats {
-        let strategy = self.strategy.lock();
+        let strategy = self.strategy.claim();
         let (kind, window, buffered, corrections) = match &*strategy {
             Strategy::Reorder(buffer) => (SUBETHA_ORDERED_REORDER, buffer.window() as u32, buffer.len() as u32, buffer.corrections()),
             Strategy::Strict => (SUBETHA_ORDERED_STRICT, 0, 0, 0),
@@ -215,7 +216,7 @@ pub unsafe extern "C" fn subetha_ring_ordered_receiver(ring: subetha_handle, con
         if r.ring.stamp_kind().is_none() {
             return crate::error::SUBETHA_E_RING_NOT_STAMPED;
         }
-        let object = OrderedObject::new(Arc::clone(&r.ring), Arc::clone(&r.consumer_waker), consumer_id as usize, mode);
+        let object = OrderedObject::new(Arc::clone(&r.blocking), consumer_id as usize, mode);
         unsafe { issue(Object::Ordered(object), out) }
     })
 }
@@ -345,6 +346,13 @@ pub unsafe extern "C" fn subetha_ordered_read_stats(handle: subetha_handle, out:
 mod tests {
     use super::*;
     use crate::runtime::SUBETHA_MODE_STRICT;
+    use std::time::Duration;
+    use subetha_cxc::adaptive_ring::AdaptiveRing;
+
+    /// `ring`'s waiting handle, as a ring object holds one.
+    fn waiting(ring: &Arc<AdaptiveRing>) -> Arc<BlockingAdaptiveRing> {
+        Arc::new(BlockingAdaptiveRing::anon(Arc::clone(ring), 4).expect("the ring's wakers"))
+    }
 
     /// Every item a receiver yields, streaming then flushing, with the
     /// stamps checked monotone along the way.
@@ -389,11 +397,10 @@ mod tests {
                 .with_ordering_stamps_kind(StampKind::SharedCounter)
                 .unwrap(),
         );
-        let waker = Arc::new(CrossProcessWaker::create_anon(4).unwrap());
         let p0 = ring.register_producer().unwrap();
         let p1 = ring.register_producer().unwrap();
         let cid = ring.register_consumer().unwrap();
-        let receiver = OrderedObject::new(Arc::clone(&ring), waker, cid, SUBETHA_MODE_STRICT);
+        let receiver = OrderedObject::new(waiting(&ring), cid, SUBETHA_MODE_STRICT);
         assert_eq!(receiver.stats().strategy, SUBETHA_ORDERED_REORDER);
         assert_eq!(ring.ordering_mode(), Some(OrderingMode::MergeByStamp));
         for i in 0..20u8 {
@@ -413,10 +420,47 @@ mod tests {
                 .with_ordering_stamps_kind(StampKind::Monotonic)
                 .unwrap(),
         );
-        let waker = Arc::new(CrossProcessWaker::create_anon(4).unwrap());
         let cid = ring.register_consumer().unwrap();
-        let receiver = OrderedObject::new(Arc::clone(&ring), waker, cid, SUBETHA_MODE_STRICT);
+        let receiver = OrderedObject::new(waiting(&ring), cid, SUBETHA_MODE_STRICT);
         assert_eq!(receiver.stats().strategy, SUBETHA_ORDERED_DIRECT);
         assert!(drain(&receiver).is_empty());
+    }
+
+    /// A producer parked for room, as `subetha_ring_push_wait` parks, wakes
+    /// on the receiver's pop rather than at its timeout.
+    #[test]
+    fn a_receivers_pop_wakes_a_producer_waiting_for_room() {
+        let ring = Arc::new(
+            AdaptiveRing::create_anon(1, 1, 8)
+                .unwrap()
+                .with_ordering_stamps_kind(StampKind::SharedCounter)
+                .unwrap(),
+        );
+        let blocking = waiting(&ring);
+        loop {
+            match blocking.try_send(0, b"x") {
+                Ok(()) => {}
+                Err(RingError::Full) => break,
+                Err(e) => panic!("filling the ring: {e}"),
+            }
+        }
+        let blocked = Arc::clone(&blocking);
+        let sender = std::thread::spawn(move || {
+            let began = Instant::now();
+            let sent = blocked.send_blocking(0, b"late", Some(Duration::from_secs(20)));
+            (sent, began.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let receiver = OrderedObject::new(Arc::clone(&blocking), 0, SUBETHA_MODE_STRICT);
+        let mut out = [0u8; SUBETHA_RING_SLOT_BYTES];
+        // The reorder window may hold every item it took off the ring, so
+        // the call can answer empty; the items left the ring either way.
+        match receiver.try_next(&mut out) {
+            Ok(_) | Err(SUBETHA_E_RING_EMPTY) => {}
+            Err(code) => panic!("the receiver's pop failed with {code}"),
+        }
+        let (sent, waited) = sender.join().expect("the sender thread");
+        sent.expect("the woken send lands in the freed slot");
+        assert!(waited < Duration::from_secs(10), "woken by the receiver's pop, not by the timeout: {waited:?}");
     }
 }

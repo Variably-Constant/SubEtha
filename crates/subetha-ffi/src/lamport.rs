@@ -10,7 +10,7 @@
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::UnlinkReport;
 use subetha_cxc::shared_ring::{Consumer, Producer, RingError, SharedRingSpsc};
 
@@ -47,12 +47,12 @@ pub struct subetha_lamport_consumer_stats {
 }
 
 pub(crate) struct LamportProducerObject {
-    producer: Mutex<Producer>,
+    producer: Claim<Producer>,
     mode: u32,
 }
 
 pub(crate) struct LamportConsumerObject {
-    consumer: Mutex<Consumer>,
+    consumer: Claim<Consumer>,
     mode: u32,
 }
 
@@ -91,7 +91,7 @@ unsafe fn issue_pair(pair: Result<(Producer, Consumer), RingError>, mode: u32, o
     };
     let rc = unsafe {
         issue(
-            Object::LamportProducer(LamportProducerObject { producer: Mutex::new(producer), mode }),
+            Object::LamportProducer(LamportProducerObject { producer: Claim::new(producer), mode }),
             out_producer,
         )
     };
@@ -100,7 +100,7 @@ unsafe fn issue_pair(pair: Result<(Producer, Consumer), RingError>, mode: u32, o
     }
     unsafe {
         issue(
-            Object::LamportConsumer(LamportConsumerObject { consumer: Mutex::new(consumer), mode }),
+            Object::LamportConsumer(LamportConsumerObject { consumer: Claim::new(consumer), mode }),
             out_consumer,
         )
     }
@@ -213,7 +213,7 @@ pub unsafe extern "C" fn subetha_lamport_try_push(handle: subetha_handle, data: 
             Ok(p) => p,
             Err(code) => return code,
         };
-        match p.producer.lock().try_push(payload) {
+        match p.producer.claim().try_push(payload) {
             Ok(()) => SUBETHA_OK,
             Err(e) => ring_code(e),
         }
@@ -240,7 +240,7 @@ pub unsafe extern "C" fn subetha_lamport_try_push_many(
         if len > SUBETHA_RING_SLOT_BYTES {
             return fail(SUBETHA_E_RING_PAYLOAD_TOO_LARGE, format!("{len} bytes exceed the {SUBETHA_RING_SLOT_BYTES}-byte slot"));
         }
-        let producer = p.producer.lock();
+        let producer = p.producer.claim();
         // SAFETY: the caller guarantees the array and the count word.
         unsafe {
             run_push_many(items, stride, len, count, out_done, |payload| match producer.try_push(payload) {
@@ -267,7 +267,7 @@ pub unsafe extern "C" fn subetha_lamport_try_pop_many(
     out_done: *mut usize,
 ) -> i32 {
     with_consumer(handle, |c| {
-        let consumer = c.consumer.lock();
+        let consumer = c.consumer.claim();
         // SAFETY: the caller guarantees the array and the count word.
         unsafe {
             run_pop_many(out, stride, SUBETHA_RING_SLOT_BYTES, count, out_done, |buf| match consumer.try_pop(buf) {
@@ -291,7 +291,7 @@ pub unsafe extern "C" fn subetha_lamport_try_pop(handle: subetha_handle, out: *m
             Ok(b) => b,
             Err(code) => return code,
         };
-        match c.consumer.lock().try_pop(buf) {
+        match c.consumer.claim().try_pop(buf) {
             Ok(n) => {
                 // SAFETY: checked non-null; the caller guarantees it is writable.
                 unsafe { *out_len = n };
@@ -312,7 +312,7 @@ pub unsafe extern "C" fn subetha_lamport_producer_read_stats(handle: subetha_han
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
         }
-        let producer = p.producer.lock();
+        let producer = p.producer.claim();
         let stats = subetha_lamport_producer_stats {
             mode: p.mode,
             capacity: producer.capacity() as u64,
@@ -334,7 +334,7 @@ pub unsafe extern "C" fn subetha_lamport_consumer_read_stats(handle: subetha_han
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
         }
-        let consumer = c.consumer.lock();
+        let consumer = c.consumer.claim();
         let stats = subetha_lamport_consumer_stats {
             mode: c.mode,
             capacity: consumer.capacity() as u64,

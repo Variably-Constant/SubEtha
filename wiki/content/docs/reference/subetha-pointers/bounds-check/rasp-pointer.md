@@ -25,8 +25,8 @@ GPR-to-SIMD domain crossings. The packed-quadword compare
 > at ~0.17 ns per pointer with AVX-512 and ~0.26 ns with AVX2** on
 > an AMD Ryzen 9 7900X - 2.46x and 1.63x faster than a plain native
 > bounds-checked slice read (~0.43 ns on the same host), and 5.7x
-> and 3.8x faster than the auto-vectorized scalar path (~0.98 ns).
-> Full capability validation for less than an ordinary checked read.
+> and 3.8x faster than the crate's scalar path (~0.98 ns). Full
+> capability validation for less than an ordinary checked read.
 
 **Constraints (read first):**
 
@@ -48,8 +48,8 @@ GPR-to-SIMD domain crossings. The packed-quadword compare
   capability silicon.
 - **Length capped at `u32::MAX` bytes (4 GB).** Larger regions
   return `Err(LayoutTooWide)` from constructors.
-- **Capacity capped at `u32::MAX - 1` entries.** The
-  `RaspBatchIndex` is a 4-byte u32; the top value is reserved.
+- **Capacity capped at `u32::MAX` entries.** The `RaspBatchIndex`
+  is a 4-byte u32, and the top value is never handed out.
 - **SIMD batch path is runtime-dispatched (AVX-512 -> AVX2 ->
   scalar).** The safe `count_valid()` / `check_read_all()` entries
   detect the widest available ISA at runtime: they prefer the
@@ -99,7 +99,6 @@ pub struct RaspBatch<T> {
 `RaspBatchIndex<T>` is the 4-byte position-independent reference:
 
 ```rust
-#[repr(transparent)]
 pub struct RaspBatchIndex<T> {
     idx: u32,
     _phantom: PhantomData<T>,
@@ -123,16 +122,12 @@ fields from each one into SIMD lanes via `_mm256_set_epi64x`,
 which compiles to GPR-to-SIMD moves (vmovq + vpinsrq), and each
 move pays a domain-crossing penalty.
 
-This crate ships only the SoA layout. An AoS layout's AVX2 batch
-path measured *slower* than its own scalar loop, because packing
-the fields into SIMD lanes (GPR-to-SIMD moves) dominated. The SoA
-layout loads 4 ptrs / bases / lengths / perms via single
-`vmovdqu` instructions per chunk: zero GPR-to-SIMD crossings, and
-the `vpcmpgtq` packed-quadword compares run at design speed. The
-reproducible in-repo comparison is the SoA scalar-vs-AVX2 result
-in [Benchmark results](#benchmark-results) (0.98 ns scalar vs
-0.26 ns AVX2); the removed AoS variants have no bench in the
-crate.
+This crate ships only the SoA layout, which loads 4 ptrs / bases /
+lengths / perms via single `vmovdqu` instructions per chunk: zero
+GPR-to-SIMD crossings. The measured comparison is the SoA
+scalar-vs-AVX2 result in [Benchmark results](#benchmark-results)
+(0.98 ns scalar vs 0.26 ns AVX2); no AoS variant is in the crate to
+compare against.
 
 ## Memory layout
 
@@ -169,8 +164,8 @@ For a chunk of 4 consecutive entries starting at offset `c`:
 flowchart TD
     Start([validate chunk c]) --> Load["VMOVDQU ymm0, ptrs[c..c+4]<br/>VMOVDQU ymm1, bases[c..c+4]<br/>VMOVDQU xmm2, lengths[c..c+4]<br/>VMOVDQU xmm3, perms[c..c+4]"]
     Load --> Compute["VPMOVZXDQ ymm2 - widen lengths to 4 u64<br/>VPADDQ ymm4, ymm1, ymm2 - region_end<br/>VPADDQ ymm5, ymm0, sizeof_T - access_end"]
-    Compute --> Compare["VPCMPGTQ ymm6, ymm1, ymm0 - base gt ptr<br/>VPCMPGTQ ymm7, ymm5, ymm4 - access_end gt region_end"]
-    Compare --> Mask["VMOVMSKPD r0, ymm6 - 4-bit OOB-lower mask<br/>VMOVMSKPD r1, ymm7 - 4-bit OOB-upper mask<br/>VMOVMSKPS r2, xmm3 - 4-bit sealed mask<br/>VPCMPEQD + VMOVMSKPS - 4-bit no-read mask"]
+    Compute --> Compare["VPXOR the sign bit into base, ptr, access_end and region_end<br/>VPCMPGTQ ymm6 - base gt ptr<br/>VPCMPGTQ ymm7 - access_end gt region_end"]
+    Compare --> Mask["VMOVMSKPD r0, ymm6 - 4-bit OOB-lower mask<br/>VMOVMSKPD r1, ymm7 - 4-bit OOB-upper mask<br/>VMOVMSKPS r2, xmm3 - 4-bit sealed mask<br/>VPAND + VPCMPEQD + VMOVMSKPS - 4-bit no-read mask"]
     Mask --> Out([Per-lane result: any_fail bit set means Err])
 
     classDef startend fill:#0e7490,stroke:#0e7490,color:#ffffff
@@ -185,10 +180,12 @@ flowchart TD
     class Mask mask
 ```
 
-Twelve SIMD instructions validate 4 pointers. Three instructions
-per pointer. The same workload in scalar takes ~12 instructions
-per pointer (one MOV per field, two CMP + branch for bounds, MOV
-+ AND + TEST for perms).
+Nineteen vector operations validate 4 pointers, just under five per
+pointer: four loads, one widen, two adds, four sign flips, two
+compares, one `VPAND`, one `VPCMPEQD` and four mask moves. The
+AVX-512F path spends no sign flips, since `VPCMPUQ` compares unsigned
+and writes a mask register. The scalar path loads, compares and
+branches for one entry at a time.
 
 ## Permission model
 
@@ -199,7 +196,7 @@ The `perms: u32` field encodes:
 | 0 | Read |
 | 1 | Write |
 | 2 | Execute |
-| 3..30 | Reserved (must be 0) |
+| 3..30 | Unused |
 | 31 | Sealed (cooperative) |
 
 `RaspPermission` enum constants for OR-composition:
@@ -285,8 +282,8 @@ for s in &storages {
     indices.push(idx);
 }
 
-// Validate all 1024 in one call. AVX2 path processes 4 per
-// iteration; scalar fallback on non-AVX2 hosts.
+// Validate all 1024 in one call: 8 per iteration with AVX-512F, 4
+// with AVX2, one at a time on a host with neither.
 let valid_count = batch.count_valid();
 assert_eq!(valid_count, 1024);
 
@@ -336,8 +333,7 @@ faster than the AVX2 path** and **~2.5x faster than the native
 bounds-checked read** on the same host; the AVX2 path is ~1.6x
 faster than the native read. The SoA paths walk one contiguous
 buffer where the native floor reaches 10 000 separate allocations.
-The scalar path, which the compiler auto-vectorizes, is ~2.3x
-slower than the native read.
+The scalar path is ~2.3x slower than the native read.
 
 ### Why each result lands where it does
 
@@ -346,57 +342,33 @@ slower than the native read.
 
 The SoA path validates 10 000 pointers via 2 500 SIMD chunks.
 Each chunk loads 4 ptrs (32 B), 4 bases (32 B), 4 lengths
-(16 B), 4 perms (16 B) - **96 contiguous bytes**, which is 1.5
-cache lines. The prefetcher recognizes the sequential pattern
-and pre-fetches the next chunk while the current one validates,
-so most loads hit L1 already-resident memory.
+(16 B), 4 perms (16 B): 96 bytes, each field from its own contiguous
+array, so all four are walked in address order.
 
 The SoA layout's win over the scalar path comes from
 **storage density + lane parallelism**: 24 bytes per RASP entry
 (8 ptr + 8 base + 4 length + 4 perms) packed contiguously, four
 lanes validated per compare. At 24 bytes per entry, 10 000
-entries fit in ~240 KB (about an L2 cache). Against the plain
-native checked read (~0.43 ns), which reaches each of its 10 000
-elements through its own allocation, the AVX2 path is 1.63x
+entries take ~240 KB, inside this CPU's 1 MB L2 cache. Against the
+plain native checked read (~0.43 ns), which reaches each of its
+10 000 elements through its own allocation, the AVX2 path is 1.63x
 faster on this CPU.
 
 </details>
 
 <details>
-<summary><b>count_valid_scalar at 0.98 ns: compiler auto-vectorization is genuinely good</b></summary>
+<summary><b>count_valid_scalar at 0.98 ns: one entry at a time</b></summary>
 
-The scalar path is a tight `for i in 0..n` loop over the four
-`Vec`s. LLVM unrolls 4-wide and auto-vectorizes the bounds
-arithmetic into the same `vpcmpgtq` instructions the hand-rolled
-AVX2 path uses, but with simpler mask handling and no
-`#[target_feature]` ABI boundary. The gap from the 0.98 ns scalar
-path to the 0.26 ns AVX2 path comes from:
+The scalar path is a `for i in 0..n` loop over the four `Vec`s, built
+here for the x86-64 baseline, and its compiled form uses no vector
+instruction: per entry it indexes each `Vec` with a bounds check and
+branches on the sealed bit, the read bit and both bounds. The AVX2
+path checks four entries per pass and stays in mask-bit form, adding
+only the count.
 
-- The auto-vectorizer must respect every IR-level abstraction
-  (Vec indexing bounds checks, Option unwrap, Result construction)
-  while the hand-rolled path elides them.
-- The scalar loop computes per-element results as `Result<(),
-  RaspError>` enum values; the SIMD path stays in mask-bit form
-  and only materializes the count.
-
-For workloads that already need per-index results,
-`check_read_all_avx2` (which does materialize the Vec) costs
-more than `count_valid_avx2`; the architectural lesson is that
-the cheapest answer is "the smallest answer the caller needs".
-
-</details>
-
-<details>
-<summary><b>Why a structure-of-arrays layout</b></summary>
-
-A per-pointer record (array-of-structures) puts one pointer's
-fields together, so batch validation has to pack 4 pointers' fields
-into SIMD lanes via `_mm256_set_epi64x`, which compiles to 12+
-GPR-to-SIMD `vmovq` instructions per chunk - each paying
-domain-crossing latency. The SoA layout loads each field for 4
-pointers with one `vmovdqu`. The reproducible evidence for the SoA
-layout is the scalar-vs-AVX2 comparison in
-[Benchmark results](#benchmark-results).
+For workloads that need per-index results, `check_read_all_avx2`
+writes a `Result` per entry into a `Vec`, which `count_valid_avx2`
+does not.
 
 </details>
 
@@ -444,21 +416,6 @@ on the benchmark host.
 
 </details>
 
-<details>
-<summary><b>Pattern 3: untrusted IPC payload validation</b></summary>
-
-A producer process writes data into a shared memory region and
-hands the consumer indices into a `RaspBatch<u8>` of accessible
-byte ranges. The consumer:
-
-1. Receives the indices + a sealed batch (`perms` bit 31 set).
-2. Validates the seal context out of band.
-3. Re-pushes entries with sealed bit cleared.
-4. Calls `count_valid` to confirm all entries pass bounds checks.
-5. Uses `read_at` per index for actual access.
-
-</details>
-
 ## Known limitations (verified)
 
 1. **In-process only.** Raw machine addresses in `ptrs` / `bases`
@@ -481,7 +438,7 @@ byte ranges. The consumer:
 6. **Length cap is `u32::MAX`** (4 GB per entry). Larger regions
    return `Err(LayoutTooWide)`.
 
-7. **Entry-count cap is `u32::MAX - 1`** (about 4.3 billion).
+7. **Entry-count cap is `u32::MAX`** (about 4.3 billion).
    `push_*` returns `Err(LayoutTooWide)` when full.
 
 8. **SIMD path is runtime-dispatched (AVX-512 -> AVX2 -> scalar).**
@@ -494,7 +451,7 @@ byte ranges. The consumer:
 9. **Every path compares addresses unsigned.** The AVX2 path flips
    the sign bit of both operands before `VPCMPGTQ`, and the AVX-512
    path uses the unsigned `VPCMPUQ`, so scalar, AVX2 and AVX-512 give
-   the same answer for every entry the batch accepts, bit 63 set or
+   the same result for every entry the batch accepts, bit 63 set or
    not. `tests/soundness.rs` checks entries whose base and pointer
    straddle 2^63.
 

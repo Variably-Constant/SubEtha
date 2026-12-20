@@ -50,16 +50,37 @@ pub struct NotifyRecord {
 
 const _: () = assert!(std::mem::size_of::<NotifyRecord>() == 64);
 
+/// Why a notifier or its record could not be created, opened or removed.
 #[derive(Debug)]
 pub enum NotifyError {
-    Io(io::ErrorKind, String),
+    /// The operating system refused an operation on the record or a
+    /// notifier; the error carries its code and message.
+    Io(io::Error),
     /// The record exists with another magic.
-    LayoutMismatch,
+    LayoutMismatch(crate::layout::Mismatch),
+}
+
+impl std::fmt::Display for NotifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io: {e}"),
+            Self::LayoutMismatch(m) => write!(f, "a notify record of another shape: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for NotifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<io::Error> for NotifyError {
     fn from(e: io::Error) -> Self {
-        Self::Io(e.kind(), e.to_string())
+        Self::Io(e)
     }
 }
 
@@ -77,22 +98,31 @@ pub enum NotifyPlace {
 }
 
 impl NotifyPlace {
-    /// The name of notifier `index`. A shared-memory ring's notifiers on
-    /// Windows are named in the object directory of its namespace, which
-    /// for an AppContainer is the OS's answer and can fail.
-    fn native_name(&self, index: u32) -> io::Result<String> {
+    /// The name of notifier `index`, for a set holding `record`. A
+    /// shared-memory ring's notifiers on Windows are named in the object
+    /// directory of its namespace, which for an AppContainer is the OS's
+    /// answer and can fail.
+    fn native_name(&self, record: &NotifyRecordHandle, index: u32) -> io::Result<String> {
         match self {
-            NotifyPlace::File(base) => Ok(native_name_for_path(base, index)),
+            NotifyPlace::File(base) => native_name_for_file(base, record, index),
             NotifyPlace::Shm { name, namespace, .. } => native_name_for_shm(name, *namespace, index),
         }
     }
 }
 
-/// Windows names live in the object namespace: a file path is hashed
-/// into one, a shared-memory name is prefixed like the ring's regions.
+/// Windows names live in the object namespace: a file-backed ring's
+/// notifiers are named from its record file's identity, so every path
+/// that reaches the file names the same events; a shared-memory name is
+/// prefixed like the ring's regions.
 #[cfg(windows)]
-fn native_name_for_path(base: &Path, index: u32) -> String {
-    format!("Local\\subetha_notify_{:016x}_{index}", fnv(base.to_string_lossy().as_bytes()))
+fn native_name_for_file(_base: &Path, record: &NotifyRecordHandle, index: u32) -> io::Result<String> {
+    match &record.backing {
+        RecordBacking::File { identity, .. } => Ok(format!("Local\\subetha_notify_{identity}_{index}")),
+        RecordBacking::Shm { .. } | RecordBacking::Anon(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a file-backed ring's notifiers are named from a file-backed record",
+        )),
+    }
 }
 
 #[cfg(windows)]
@@ -105,7 +135,13 @@ fn native_name_for_shm(name: &str, namespace: ShmNamespace, index: u32) -> io::R
 /// Unix notifiers are FIFOs on the filesystem: beside a file-backed ring,
 /// and under the temp directory for a shared-memory ring.
 #[cfg(unix)]
-fn native_name_for_path(base: &Path, index: u32) -> String {
+fn native_name_for_file(base: &Path, _record: &NotifyRecordHandle, index: u32) -> io::Result<String> {
+    Ok(fifo_path(base, index))
+}
+
+/// The FIFO of notifier `index` beside the ring under `base`.
+#[cfg(unix)]
+fn fifo_path(base: &Path, index: u32) -> String {
     let mut p = base.as_os_str().to_owned();
     p.push(format!(".notify.{index}"));
     p.to_string_lossy().into_owned()
@@ -120,20 +156,17 @@ fn native_name_for_shm(name: &str, _namespace: ShmNamespace, index: u32) -> io::
         .into_owned())
 }
 
-#[cfg(windows)]
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 /// The record's backing: a file, a shared-memory region, or this
 /// process's memory.
 enum RecordBacking {
-    File { _file: std::fs::File, mmap: memmap2::MmapMut },
+    /// On Windows `identity` is the file's identity, which names the
+    /// notifiers' events.
+    File {
+        _file: crate::region_file::MappedFile,
+        mmap: memmap2::MmapMut,
+        #[cfg(windows)]
+        identity: String,
+    },
     /// The region and the start of its mapping, which is stable for the
     /// region's life.
     Shm { _shm: ShmFile, ptr: *const u8 },
@@ -195,10 +228,20 @@ impl NotifyRecordHandle {
             Path::new(&path),
             std::mem::size_of::<NotifyRecord>(),
             |ptr| unsafe { Self::init(ptr) },
-            |ptr| unsafe { (*(ptr as *const NotifyRecord)).magic == NOTIFY_MAGIC },
+            |ptr| unsafe { u64::from((*(ptr as *const NotifyRecord)).magic) },
+            u64::from(NOTIFY_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, NotifyError::LayoutMismatch))?;
-        Ok(Self { backing: RecordBacking::File { _file: file, mmap } })
+        #[cfg(windows)]
+        let identity = file_identity(&file)?;
+        Ok(Self {
+            backing: RecordBacking::File {
+                _file: crate::region_file::MappedFile::kept(file),
+                mmap,
+                #[cfg(windows)]
+                identity,
+            },
+        })
     }
 
     /// The record in the region `{name}_notify`, made by whichever set
@@ -211,7 +254,8 @@ impl NotifyRecordHandle {
             std::mem::size_of::<NotifyRecord>(),
             namespace,
             sddl,
-        )?;
+        )
+        .map_err(|e| crate::mmf_attach::attach_error(e, NotifyError::LayoutMismatch))?;
         shm.keep_name();
         let ptr = shm.as_mut_slice().as_mut_ptr();
         // SAFETY: the region is 64 zeroed bytes on creation; an existing
@@ -221,7 +265,11 @@ impl NotifyRecordHandle {
             if magic == 0 {
                 Self::init(ptr);
             } else if magic != NOTIFY_MAGIC {
-                return Err(NotifyError::LayoutMismatch);
+                return Err(NotifyError::LayoutMismatch(crate::layout::Mismatch::new(
+                    "magic",
+                    u64::from(magic),
+                    u64::from(NOTIFY_MAGIC),
+                )));
             }
         }
         Ok(Self { backing: RecordBacking::Shm { _shm: shm, ptr } })
@@ -297,7 +345,7 @@ impl NotifyRecordHandle {
 /// where a notifier is an event that goes with its last handle.
 #[cfg(unix)]
 fn fifo_paths(base: &Path, next: u32) -> Vec<PathBuf> {
-    (0..next).map(|index| PathBuf::from(native_name_for_path(base, index))).collect()
+    (0..next).map(|index| PathBuf::from(fifo_path(base, index))).collect()
 }
 
 #[cfg(windows)]
@@ -491,7 +539,7 @@ impl NotifierSet {
             }
             Some(place) => {
                 for index in 0..next {
-                    let name = match place.native_name(index) {
+                    let name = match place.native_name(&self.record, index) {
                         Ok(name) => name,
                         Err(e) => {
                             // Every notifier of the place is named in the
@@ -526,7 +574,7 @@ impl NotifierSet {
                 });
                 NotifierInner::Anon { read, registry: Arc::clone(&self.anon) }
             }
-            Some(place) => NotifierInner::Named(create_named(place, index)?),
+            Some(place) => NotifierInner::Named(create_named(place, &self.record, index)?),
         };
         record.attached.fetch_add(1, Ordering::AcqRel);
         record.generation.fetch_add(1, Ordering::AcqRel);
@@ -705,11 +753,11 @@ fn create_anon() -> Result<(NativeRead, AnonSignal), NotifyError> {
 }
 
 #[cfg(unix)]
-fn create_named(place: &NotifyPlace, index: u32) -> Result<NamedNotifier, NotifyError> {
+fn create_named(place: &NotifyPlace, record: &NotifyRecordHandle, index: u32) -> Result<NamedNotifier, NotifyError> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = PathBuf::from(place.native_name(index)?);
+    let path = PathBuf::from(place.native_name(record, index)?);
     let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|e| NotifyError::Io(io::ErrorKind::InvalidInput, e.to_string()))?;
+        .map_err(|e| NotifyError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
     // SAFETY: c_path is a NUL-terminated path.
     if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
         let e = io::Error::last_os_error();
@@ -824,13 +872,55 @@ fn create_anon() -> Result<(NativeRead, AnonSignal), NotifyError> {
 }
 
 #[cfg(windows)]
-fn create_named(place: &NotifyPlace, index: u32) -> Result<NamedNotifier, NotifyError> {
+fn create_named(place: &NotifyPlace, record: &NotifyRecordHandle, index: u32) -> Result<NamedNotifier, NotifyError> {
     let sddl = match place {
         NotifyPlace::Shm { sddl, .. } => sddl.as_deref(),
         NotifyPlace::File(_) => None,
     };
-    let event = create_event(Some(&place.native_name(index)?), sddl)?;
+    let event = create_event(Some(&place.native_name(record, index)?), sddl)?;
     Ok(NamedNotifier { read: NativeRead::Event(event) })
+}
+
+/// The identity of an open file, as hex: its volume's serial number and
+/// its 128-bit file id. Every path that reaches the file, in any spelling,
+/// through a junction, a substituted drive or a hard link, gives the same
+/// identity. A volume without 128-bit ids reports an id of zero or
+/// refuses the query, and then its 64-bit file index identifies the file;
+/// every process on that volume takes the same branch.
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    // SAFETY: an all-zero FILE_ID_INFO is a valid value.
+    let mut info: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: handle is the open file's; info is a FILE_ID_INFO of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileIdInfo, (&raw mut info).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32)
+    };
+    if ok != 0 {
+        let id = u128::from_le_bytes(info.FileId.Identifier);
+        if id != 0 {
+            return Ok(format!("{:016x}{id:032x}", info.VolumeSerialNumber));
+        }
+    } else {
+        let e = io::Error::last_os_error();
+        let unsupported = [ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED];
+        if !e.raw_os_error().is_some_and(|code| unsupported.iter().any(|u| *u as i32 == code)) {
+            return Err(e);
+        }
+    }
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value.
+    let mut by_handle: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: handle is the open file's; by_handle is written by the call.
+    if unsafe { GetFileInformationByHandle(handle, &mut by_handle) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(by_handle.nFileIndexHigh) << 32) | u64::from(by_handle.nFileIndexLow);
+    Ok(format!("{:016x}{index:032x}", by_handle.dwVolumeSerialNumber))
 }
 
 /// A handle on the event named `name` with the right to set it; `None`
@@ -936,6 +1026,46 @@ mod tests {
         assert_eq!(producer_set.signal(), 1, "a detached notifier is dropped at the next scan");
         drop(second);
         assert_eq!(producer_set.signal(), 0);
+        let mut record = base.as_os_str().to_owned();
+        record.push(".notify.bin");
+        drop(producer_set);
+        drop(consumer_set);
+        std::fs::remove_file(record).unwrap();
+    }
+
+    /// Two spellings of one base reach one notifier: a `.` component
+    /// before the file name names the same file.
+    #[test]
+    fn a_file_notifier_is_signaled_through_a_set_that_spells_the_base_differently() {
+        let base = tmp("spelling");
+        let respelled = base.parent().unwrap().join(".").join(base.file_name().unwrap());
+        let consumer_set = NotifierSet::file(&base).unwrap();
+        let producer_set = NotifierSet::file(&respelled).unwrap();
+        let notifier = consumer_set.attach().unwrap();
+        assert_eq!(producer_set.attached(), 1);
+        assert_eq!(producer_set.signal(), 1, "the set spelling the base differently reaches the notifier");
+        assert!(notifier.wait(1000));
+        drop(notifier);
+        let mut record = base.as_os_str().to_owned();
+        record.push(".notify.bin");
+        drop(producer_set);
+        drop(consumer_set);
+        std::fs::remove_file(record).unwrap();
+    }
+
+    /// Windows names a file without regard to case, and a set spelling the
+    /// base in another case reaches the same notifier.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_notifier_is_signaled_through_a_set_that_spells_the_base_in_another_case() {
+        let base = tmp("case");
+        let upper = PathBuf::from(base.to_string_lossy().to_uppercase());
+        let consumer_set = NotifierSet::file(&base).unwrap();
+        let producer_set = NotifierSet::file(&upper).unwrap();
+        let notifier = consumer_set.attach().unwrap();
+        assert_eq!(producer_set.signal(), 1, "the set spelling the base in upper case reaches the notifier");
+        assert!(notifier.wait(1000));
+        drop(notifier);
         let mut record = base.as_os_str().to_owned();
         record.push(".notify.bin");
         drop(producer_set);

@@ -14,14 +14,17 @@
 //! Thieves idle on their mailbox's state byte. The wait primitive
 //! is chosen at runtime by [`subetha_core::has_waitpkg`]:
 //!
-//! - **WAITPKG available** (Intel Tremont / Tiger Lake+ and
-//!   AMD Zen 5+): thief uses `UMONITOR` + `UMWAIT` to halt until
-//!   the cache line transitions or a TSC deadline fires.
-//!   Power-efficient; the thief does not burn pipeline slots
+//! - **WAITPKG available** (Intel's Elkhart Lake and Jasper Lake
+//!   Atoms, Alder Lake and later client parts, and Sapphire Rapids
+//!   and later Xeons): thief uses `UMONITOR` + `UMWAIT` to halt until
+//!   the cache line transitions or a TSC deadline fires, or where
+//!   `UMWAIT` does not hold, `TPAUSE` slices each as long as the wait
+//!   has run. Power-efficient; the thief does not burn pipeline slots
 //!   polling.
-//! - **WAITPKG not available** (most pre-2020 silicon including
-//!   AMD Zen+/2/3/4): thief uses [`std::hint::spin_loop`] (`PAUSE`
-//!   on x86) in a tight Acquire-load loop on the state byte.
+//! - **WAITPKG not available** (AMD parts through Zen 5, and Intel
+//!   cores before those above, Tiger Lake included): thief uses
+//!   [`std::hint::spin_loop`] (`PAUSE` on x86) in a tight
+//!   Acquire-load loop on the state byte.
 //!
 //! Both branches end the wait when `state` carries the ready bit
 //! for the expected epoch.
@@ -50,7 +53,6 @@
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +60,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::shared_deque_khpd::LineItem;
-use subetha_core::{has_movdir64b, has_waitpkg};
+use crate::wait_instr::{UserWait, Waitpkg};
+use subetha_core::has_movdir64b;
 
 /// Magic byte sequence marking a valid URD file. ASCII 'WURD' + ver.
 pub const URD_MAGIC: u64 = 0x5755_5244_0000_0001;
@@ -75,16 +78,18 @@ pub enum WaitStrategy {
     /// `std::hint::spin_loop` (`PAUSE` on x86). Universally
     /// available fallback.
     PauseSpin,
-    /// `UMONITOR` + `UMWAIT`. Available on Intel Tremont /
-    /// Tiger Lake+ and AMD Zen 5+; detected via CPUID leaf 7 ECX
+    /// `UMONITOR` + `UMWAIT`. Available on Intel's Elkhart Lake and
+    /// Jasper Lake Atoms, Alder Lake and later client parts, and
+    /// Sapphire Rapids and later Xeons; detected via CPUID leaf 7 ECX
     /// bit 5.
     Waitpkg,
 }
 
 impl WaitStrategy {
-    /// Returns the best wait strategy for this host.
+    /// Returns the best wait strategy for this host: `Waitpkg` where CPUID
+    /// reports WAITPKG and its instructions ran in a one-time trial.
     pub fn pick() -> Self {
-        if has_waitpkg() {
+        if Waitpkg::on_this_host().is_some() {
             Self::Waitpkg
         } else {
             Self::PauseSpin
@@ -175,6 +180,22 @@ pub enum PublishError {
     PayloadTooLarge,
 }
 
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadTarget(index) => write!(f, "mailbox {index} is out of range"),
+            Self::TooManyItems => write!(f, "more than {MAILBOX_ITEMS} items in one publish"),
+            Self::PayloadTooLarge => write!(
+                f,
+                "an item exceeds {} bytes",
+                super::shared_deque_khpd::KHPD_ITEM_BYTES
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
 /// Outcome of [`SharedDequeUrd::drain_mailbox`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drain {
@@ -197,7 +218,7 @@ pub struct DrainResult {
 /// MMF-backed UMWAIT Rendezvous Deque. Single owner, N
 /// pre-configured thieves.
 pub struct SharedDequeUrd {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     n_mailboxes: usize,
     wait_strategy: WaitStrategy,
@@ -259,7 +280,7 @@ impl SharedDequeUrd {
         let wait_strategy = WaitStrategy::pick();
         let publish_strategy = PublishStrategy::pick();
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             n_mailboxes,
             wait_strategy,
@@ -272,10 +293,12 @@ impl SharedDequeUrd {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<UrdHeader>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "urd file too small",
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                std::mem::size_of::<UrdHeader>() as u64,
+            )
+            .into());
         }
         // SAFETY: same protocol-only-access justification as
         // `create`.
@@ -285,10 +308,7 @@ impl SharedDequeUrd {
         let (magic, n_mailboxes) =
             unsafe { ((*header_ptr).magic, (*header_ptr).n_mailboxes as usize) };
         if magic != URD_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("urd magic mismatch {magic:#x}"),
-            ));
+            return Err(crate::layout::Mismatch::new("magic", magic, URD_MAGIC).into());
         }
         if n_mailboxes == 0 {
             return Err(io::Error::new(
@@ -297,15 +317,17 @@ impl SharedDequeUrd {
             ));
         }
         if size < urd_file_size(n_mailboxes) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "urd file size below header expected",
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                urd_file_size(n_mailboxes) as u64,
+            )
+            .into());
         }
         let wait_strategy = WaitStrategy::pick();
         let publish_strategy = PublishStrategy::pick();
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             n_mailboxes,
             wait_strategy,
@@ -544,35 +566,40 @@ impl SharedDequeUrd {
     /// the mailbox claim becomes `CLAIM_READY`, then drain it.
     ///
     /// On WAITPKG-capable hardware the thief uses `UMONITOR` +
-    /// `UMWAIT` to halt; otherwise it uses `PAUSE`-spin. The
-    /// deadline is expressed as the absolute TSC value at which
-    /// `UMWAIT` returns even if the line has not transitioned;
-    /// `u64::MAX` means "no deadline" (wait indefinitely - protocol
-    /// risk if the owner never publishes).
+    /// `UMWAIT` to halt, or where `UMWAIT` does not hold but `TPAUSE`
+    /// does, `TPAUSE` slices each as long as the wait has run, checking
+    /// the claim between them; otherwise it uses `PAUSE`-spin. The
+    /// deadline is expressed as the absolute TSC value at which a
+    /// `UMWAIT` or `TPAUSE` returns even if the line has not
+    /// transitioned; `u64::MAX` means "no deadline" (wait indefinitely -
+    /// protocol risk if the owner never publishes).
     pub fn wait_and_drain(&self, mailbox_idx: usize, deadline_tsc: u64) -> Drain {
         if mailbox_idx >= self.n_mailboxes {
             return Drain::Empty;
         }
         let mb = self.mailbox(mailbox_idx);
-        let state_addr = (&raw const mb.state).cast::<u8>();
-        loop {
-            let s = mb.state.load(Ordering::Acquire);
-            if s & 0xFFFF == CLAIM_READY {
-                break;
-            }
-            match self.wait_strategy {
-                WaitStrategy::PauseSpin => std::hint::spin_loop(),
-                WaitStrategy::Waitpkg => {
-                    // SAFETY: WAITPKG was confirmed available by
-                    // CPUID at construction time. `state_addr` is a
-                    // valid pointer into the mmap; `UMONITOR` arms
-                    // the hardware monitor on its cache line.
-                    // `UMWAIT` suspends until the monitor fires, an
-                    // interrupt arrives, or the TSC deadline is
-                    // reached. The double-check on the next loop
-                    // iteration re-validates the state byte.
-                    unsafe { wait_with_waitpkg(state_addr, deadline_tsc) };
+        let unready = || mb.state.load(Ordering::Acquire) & 0xFFFF != CLAIM_READY;
+        let token = match self.wait_strategy {
+            WaitStrategy::Waitpkg => Waitpkg::on_this_host(),
+            WaitStrategy::PauseSpin => None,
+        };
+        let began = crate::ordering::read_tsc();
+        while unready() {
+            match token {
+                // The token arms the monitor on the state's line, checks
+                // the claim again, and only then waits, so a publish that
+                // lands after the check above ends the wait.
+                Some(token) if crate::monitor_wait::umwait_holds() => {
+                    token.wait(&mb.state, unready, UserWait::C01, deadline_tsc);
                 }
+                // As long as the wait has run, so a publish is seen within
+                // the time already waited, and never past the deadline.
+                Some(token) if crate::monitor_wait::tpause_holds() => {
+                    let now = crate::ordering::read_tsc();
+                    let until = now.wrapping_add(now.wrapping_sub(began));
+                    token.pause(UserWait::C01, until.min(deadline_tsc));
+                }
+                _ => std::hint::spin_loop(),
             }
         }
         self.drain_mailbox(mailbox_idx)
@@ -582,59 +609,6 @@ impl SharedDequeUrd {
     pub fn flush_to_disk(&self) -> io::Result<()> {
         self.mmap.flush()
     }
-}
-
-/// `UMONITOR` + `UMWAIT` wait primitive. Halts the calling logical
-/// CPU until the monitored cache line transitions or the TSC
-/// reaches `deadline_tsc` (whichever comes first). Pass
-/// `deadline_tsc = u64::MAX` for "no deadline".
-///
-/// # Safety
-///
-/// The caller has confirmed WAITPKG is available via
-/// [`subetha_core::has_waitpkg`] - executing `UMONITOR` /
-/// `UMWAIT` on hardware without WAITPKG raises an illegal-
-/// instruction trap (`#UD`).
-///
-/// `state_addr` must be a valid pointer into accessible memory;
-/// `UMONITOR` reads no payload, only the address.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn wait_with_waitpkg(state_addr: *const u8, deadline_tsc: u64) {
-    use std::arch::asm;
-    let lo = deadline_tsc as u32;
-    let hi = (deadline_tsc >> 32) as u32;
-    // Two separate asm blocks: `UMONITOR` needs the address in RAX,
-    // `UMWAIT` needs EAX (low half of RAX) for the deadline low
-    // dword. We cannot bind RAX and EAX to different values in one
-    // `asm!` call, so we split. The monitor stays armed across the
-    // second asm block; `UMWAIT` in C0.1 (hint = 1) is the light
-    // wait state with low wake latency.
-    //
-    // SAFETY: caller-asserted WAITPKG availability + valid pointer.
-    unsafe {
-        asm!(
-            "umonitor rax",
-            in("rax") state_addr,
-            options(nostack, preserves_flags),
-        );
-        asm!(
-            "umwait {hint:e}",
-            hint = in(reg) 1u32,
-            in("eax") lo,
-            in("edx") hi,
-            options(nostack),
-        );
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline(always)]
-unsafe fn wait_with_waitpkg(_state_addr: *const u8, _deadline_tsc: u64) {
-    // Non-x86_64: WAITPKG cannot be available; this function is
-    // never called on those targets (the `WaitStrategy::Waitpkg`
-    // branch is gated on `has_waitpkg()` which returns false).
-    std::hint::spin_loop();
 }
 
 #[cfg(test)]
@@ -676,7 +650,7 @@ mod tests {
         let path = temp_path("strategy");
         let u = SharedDequeUrd::create(&path, 2).expect("create");
         let s = u.wait_strategy();
-        if has_waitpkg() {
+        if Waitpkg::on_this_host().is_some() {
             assert_eq!(s, WaitStrategy::Waitpkg);
         } else {
             assert_eq!(s, WaitStrategy::PauseSpin);
@@ -742,6 +716,27 @@ mod tests {
         }
         // After the drain, the mailbox is empty.
         assert!(matches!(u.drain_mailbox(0), Drain::Empty));
+    }
+
+    /// A thief already waiting takes a batch published after it started,
+    /// whichever wait this host picked.
+    #[test]
+    fn a_waiting_thief_takes_a_batch_published_after_it_starts() {
+        let path = temp_path("wait_drain");
+        let u = Arc::new(SharedDequeUrd::create(&path, 1).expect("create"));
+        let thief = {
+            let u = Arc::clone(&u);
+            thread::spawn(move || u.wait_and_drain(0, u64::MAX))
+        };
+        thread::sleep(std::time::Duration::from_millis(20));
+        u.publish_to(0, &[u32_item(7), u32_item(8)]).expect("publish");
+        match thief.join().expect("the thief") {
+            Drain::Success(r) => {
+                assert_eq!(r.n_items, 2);
+                assert_eq!((item_id(&r.items[0]), item_id(&r.items[1])), (7, 8));
+            }
+            Drain::Empty => panic!("the waiting thief came back empty"),
+        }
     }
 
     #[test]

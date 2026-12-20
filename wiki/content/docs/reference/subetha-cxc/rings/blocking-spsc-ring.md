@@ -21,8 +21,8 @@ for each side). The hot path (`try_push` / `try_pop`) is
 identical to the bare SPSC ring; the blocking calls add a
 pre-park spin, a hardware monitor wait where the processor has
 one, and a kernel park backed by shared `futex` on Linux, and on
-Windows by `WaitOnAddress` for an anonymous ring or a named park
-event for a file- or shm-backed one. The spin and the monitor
+Windows by the slot's park event, or `WaitOnAddress` for an untimed
+wait on an anonymous ring. The spin and the monitor
 wait last as long as the process's
 [wait plan]({{< ref "../coordination-types/wait-calibration" >}})
 sets.

@@ -48,7 +48,10 @@ which returns a `Registration`.
 
 | Exception | Raised when |
 |---|---|
-| `Contended` | Another live process holds the lease and has not been quiet long. |
+| `Contended` | Another writer holds the lane this claim needs, or every lane is held. |
 | `Lagged` | A subscriber fell behind and what it asked for was overwritten. |
+| `LayoutMismatch` | The file holds a structure of another shape than the call asked for. |
+| `NotAFrame` | The next item on the ring is a plain item where a frame was asked for; |
+| `WriteConflict` | A key's newest version was born after the statement's pin by another |
 | `WrongLane` | The key belongs to a different lane and must be written through it. |
 

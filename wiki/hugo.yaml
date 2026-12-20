@@ -13,7 +13,7 @@
 # --baseURL at build time; this value is the local-build fallback.
 baseURL: https://variably-constant.github.io/SubEtha/
 title: SubEtha
-languageCode: en-us
+locale: en-us
 
 # Hextra is consumed as a Hugo Module - no submodule, no copy of the
 # theme tree in this repo. `hugo mod get -u` updates it.

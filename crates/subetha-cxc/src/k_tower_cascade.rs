@@ -3,8 +3,8 @@
 //!
 //! A `KTowerCascade<T, N>` is `[u32; N]` of indices. Each index at
 //! level `i` selects a slot in the level-`i` region; the slot at the
-//! upper levels holds the next-level cascade pointer, and the slot
-//! at the leaf level holds T itself. Resolution walks N levels of
+//! upper levels holds the next level's index, and the slot at the
+//! leaf level holds T itself. Resolution walks N levels of
 //! [`SharedRegion`] lookups.
 //!
 //! # The recursive form
@@ -16,9 +16,10 @@
 //! KTowerCascade<T, N> = [u32; N]          // any depth
 //! ```
 //!
-//! At resolution time, level `i`'s region is a
-//! `SharedRegion<KTowerCascade<T, N-i-1>>` if `i < N-1`, or
-//! `SharedRegion<T>` if `i == N-1` (the leaf).
+//! At resolution time, level `i`'s region is a `SharedRegion<u32>` if
+//! `i < N-1`, or `SharedRegion<T>` if `i == N-1` (the leaf).
+//! [`CascadeResolver2`] types its outer region as
+//! `SharedRegion<KTowerCascade<T, 1>>`, the same four bytes per slot.
 //!
 //! # Properties
 //!
@@ -112,19 +113,42 @@ impl<T, const DEPTH: usize> KTowerCascade<T, DEPTH> {
 }
 
 /// Errors during cascade resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CascadeError {
     Region(RegionError),
     NilAtLevel(usize),
     OutOfBounds,
-    IoError(std::io::ErrorKind),
+    /// The operating system refused to open, size or map a level's file;
+    /// the error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for CascadeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Region(e) => write!(f, "region: {e}"),
+            Self::NilAtLevel(level) => write!(f, "the cascade has no live index at level {level}"),
+            Self::OutOfBounds => write!(f, "the slot index is past the end of the region"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for CascadeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Region(e) => Some(e),
+            Self::IoError(e) => Some(e),
+            Self::NilAtLevel(_) | Self::OutOfBounds => None,
+        }
+    }
 }
 
 impl From<RegionError> for CascadeError {
     fn from(e: RegionError) -> Self { Self::Region(e) }
 }
 impl From<std::io::Error> for CascadeError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
 // Concrete 2-level resolver: simplest case, equivalent to KTower2.

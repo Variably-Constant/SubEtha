@@ -39,6 +39,17 @@ pub enum PassError {
     ExecutionError(String),
 }
 
+impl std::fmt::Display for PassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownClosureId(id) => write!(f, "no handler is registered for closure id {id}"),
+            Self::ExecutionError(message) => write!(f, "the handler failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for PassError {}
+
 /// Closure handler signature. Args are raw bytes; result is raw
 /// bytes. Caller-supplied (de)serialization. Shared, since a map a
 /// registration replaces may still be read by a dispatch in flight.

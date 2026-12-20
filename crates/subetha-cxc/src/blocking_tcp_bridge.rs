@@ -43,14 +43,23 @@ impl std::fmt::Display for BlockingTcpBridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "io: {e}"),
-            Self::Blocking(e) => write!(f, "blocking ring: {e:?}"),
-            Self::Ring(e) => write!(f, "ring: {e:?}"),
+            Self::Blocking(e) => write!(f, "blocking ring: {e}"),
+            Self::Ring(e) => write!(f, "ring: {e}"),
             Self::Closed => write!(f, "connection closed"),
         }
     }
 }
 
-impl std::error::Error for BlockingTcpBridgeError {}
+impl std::error::Error for BlockingTcpBridgeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Blocking(e) => Some(e),
+            Self::Ring(e) => Some(e),
+            Self::Closed => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for BlockingTcpBridgeError {
     fn from(e: std::io::Error) -> Self { Self::Io(e) }

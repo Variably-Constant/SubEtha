@@ -19,7 +19,7 @@ use subetha_cxc::shared_versioned_chain::{ChainError, SharedVersionedChain, NODE
 
 use crate::error::{
     fail, SUBETHA_E_BUFFER_TOO_SMALL, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_FULL,
-    SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
+    SUBETHA_E_IO, SUBETHA_E_LAYOUT_MISMATCH, SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_VERSIONED_CHAIN};
 use crate::ring::{bytes, text};
@@ -54,16 +54,20 @@ pub(crate) struct VersionedChainObject {
 }
 
 impl VersionedChainObject {
+    /// The chain as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.chain
+    }
+}
+
+impl VersionedChainObject {
     /// A chain parks nothing inside a call, so a destroy has nobody to wake.
     pub(crate) fn interrupt(&self) {}
 }
 
 fn code_for(e: ChainError) -> i32 {
     match e {
-        ChainError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the chain on disk was built with another capacity",
-        ),
+        e @ ChainError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
         ChainError::PayloadTooLarge => fail(
             SUBETHA_E_INVALID_ARGUMENT,
             "the value does not fit the chain's node",
@@ -73,7 +77,7 @@ fn code_for(e: ChainError) -> i32 {
             SUBETHA_E_INVALID_ARGUMENT,
             "a pushed version must be strictly above the head's",
         ),
-        ChainError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
+        ChainError::IoError(kind) => fail(SUBETHA_E_IO, format!("io error: {kind}")),
     }
 }
 
@@ -118,7 +122,7 @@ unsafe fn read_arguments<'a>(
 /// Obtain the chain at `path` holding `capacity` versions: an empty one is
 /// initialized when the file does not exist, an existing one is attached
 /// with its history in place. A chain built with another capacity is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -170,7 +174,7 @@ pub unsafe extern "C" fn subetha_versioned_chain_reset(
 }
 
 /// Attach to the chain another process created at `path`; the file must
-/// exist. `SUBETHA_E_RING_IO` names an absent one.
+/// exist. `SUBETHA_E_IO` names an absent one.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

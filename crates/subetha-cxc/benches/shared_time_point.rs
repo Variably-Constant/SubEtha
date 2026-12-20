@@ -5,7 +5,7 @@
 //! tile at cache-line speed vs lock+linear scan baseline.
 //!
 //! Workloads:
-//! - insert (iter_batched: fresh tile per iter)
+//! - insert (a tile's sixteen lanes filled, then emptied outside the time)
 //! - visible_mask (SIMD scan over 16 slots)
 //! - visible_count
 //! - at (resolve known lane)
@@ -15,6 +15,7 @@
 
 use std::hint::black_box;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
@@ -27,30 +28,55 @@ fn tmp(name: &str) -> std::path::PathBuf {
     p
 }
 
+/// Criterion's `iter_custom` body: `iters` calls of `insert`, in runs of at
+/// most a tile's sixteen lanes, with `empty` run between runs outside the
+/// time.
+fn timed_fills(iters: u64, mut insert: impl FnMut(), mut empty: impl FnMut(u64)) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    let mut left = iters;
+    while left > 0 {
+        let run = left.min(TILE_CAP as u64);
+        let start = Instant::now();
+        for _ in 0..run {
+            insert();
+        }
+        elapsed += start.elapsed();
+        empty(run);
+        left -= run;
+    }
+    elapsed
+}
+
 fn insert_hot(c: &mut Criterion) {
     let p = tmp("insert");
+    let t: SharedTimePointTile<u64> = SharedTimePointTile::create(&p).unwrap();
     c.bench_function("timepoint.insert/mmf", |b| {
-        b.iter_batched(
-            || {
-                std::fs::remove_file(&p).ok();
-                SharedTimePointTile::<u64>::create(&p).unwrap()
-            },
-            |t| {
-                t.insert(black_box(42), black_box(4242)).expect("tile insert");
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_fills(
+                iters,
+                || {
+                    black_box(t.insert(black_box(42), black_box(4242)).unwrap());
+                },
+                |run| {
+                    for lane in 0..run as usize {
+                        t.remove(lane);
+                    }
+                },
+            )
+        });
     });
-    std::fs::remove_file(&p).ok();
+    drop(t);
+    std::fs::remove_file(&p).unwrap();
 
+    let m = Mutex::new(Vec::<(u64, u64)>::with_capacity(TILE_CAP));
     c.bench_function("timepoint.insert/mutex_vec", |b| {
-        b.iter_batched(
-            || Mutex::new(Vec::<(u64, u64)>::with_capacity(16)),
-            |m| {
-                m.lock().unwrap().push((black_box(42), black_box(4242)));
-            },
-            criterion::BatchSize::PerIteration,
-        );
+        b.iter_custom(|iters| {
+            timed_fills(
+                iters,
+                || m.lock().unwrap().push((black_box(42), black_box(4242))),
+                |_| m.lock().unwrap().clear(),
+            )
+        });
     });
 }
 

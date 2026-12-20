@@ -12,7 +12,7 @@ weight: 90
 ![Scope](https://img.shields.io/badge/Scope-cross--process-brightgreen)
 
 Cross-process lazy / speculative resolution layered on
-`SharedOnceCell<T>`. A `SharedAsyncPointer<T>` is initially EMPTY;
+`SharedOnceCell<T>`. A `SharedAsyncPointer<T>` starts empty;
 the first caller to publish a value (via any of the three strategies)
 becomes the canonical owner. Losers in the publish race silently
 discard their computed result. Every process that opens the same

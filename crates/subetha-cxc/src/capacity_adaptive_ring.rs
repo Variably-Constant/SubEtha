@@ -105,6 +105,8 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 use subetha_core::SwapCell;
 
 use crate::adaptive_ring::{AdaptiveError, AdaptiveRing, RingShape};
+use crate::cross_process_waker::CrossProcessWaker;
+use crate::move_watch::MoveWatch;
 use crate::ordering::{default_stamp_kind, OrderingMode, StampKind};
 use crate::shared_ring::RingError;
 use crate::warm_slot::WarmSlot;
@@ -177,13 +179,21 @@ impl std::fmt::Display for CapacityMorphError {
                 f,
                 "shrink rejected: {in_flight} in-flight items exceed new capacity {new_capacity}",
             ),
-            Self::Ring(e) => write!(f, "ring error during morph: {e:?}"),
-            Self::Adaptive(e) => write!(f, "adaptive ring error during morph: {e:?}"),
+            Self::Ring(e) => write!(f, "ring error during morph: {e}"),
+            Self::Adaptive(e) => write!(f, "adaptive ring error during morph: {e}"),
         }
     }
 }
 
-impl std::error::Error for CapacityMorphError {}
+impl std::error::Error for CapacityMorphError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidCapacity | Self::CannotShrinkInFlight { .. } => None,
+            Self::Ring(e) => Some(e),
+            Self::Adaptive(e) => Some(e),
+        }
+    }
+}
 
 /// Runtime-resizable adaptive ring.
 ///
@@ -241,6 +251,10 @@ pub struct CapacityAdaptiveRing {
     /// cost; incremented only on the stale-walk pop path, never on
     /// the steady-state active path.
     stale_pops: AtomicU64,
+    /// The blocking types' wakers this ring wakes after every capacity
+    /// morph, shared with every backing it builds so a backing's reshape
+    /// wakes them too.
+    moves: Arc<MoveWatch>,
 }
 
 /// Atomic snapshot of the ring's active backing + stale list.
@@ -293,6 +307,9 @@ impl CapacityAdaptiveRing {
         locale: BackingTarget,
         stamped: Option<StampKind>,
     ) -> Self {
+        let moves = Arc::<MoveWatch>::default();
+        let mut ring = ring;
+        ring.share_moves(&moves);
         Self {
             // The first backing replaced none, so it has nothing to carry.
             state: SwapCell::from_arc(Arc::new(RingState {
@@ -312,6 +329,7 @@ impl CapacityAdaptiveRing {
             warm: WarmSlot::new(),
             warm_hits: AtomicU64::new(0),
             stale_pops: AtomicU64::new(0),
+            moves,
         }
     }
 
@@ -869,12 +887,22 @@ impl CapacityAdaptiveRing {
                 }
                 // Bump the pin generation so outstanding pins invalidate.
                 self.pin_generation.fetch_add(1, Ordering::AcqRel);
+                // Producers now send into an empty backing.
+                self.moves.moved();
                 return Ok(());
             }
             // Another morph replaced the state first. The backing built
             // here was shaped for a state that is gone, so it drops, and
             // the next pass decides again from the state in place.
         }
+    }
+
+    /// Wake every waiter on `consumer` and `producer` after each capacity
+    /// morph of this ring and each shape morph of a backing it built,
+    /// whatever makes it. A blocking type registers its wakers here; the
+    /// ring holds them weakly.
+    pub(crate) fn watch_moves(&self, consumer: &Arc<CrossProcessWaker>, producer: &Arc<CrossProcessWaker>) {
+        self.moves.watch(consumer, producer);
     }
 
     /// Put `new` in place of `old`: false when another morph replaced
@@ -929,6 +957,7 @@ impl CapacityAdaptiveRing {
                 .with_ordering_stamps_kind(kind)
                 .map_err(CapacityMorphError::Ring)?;
         }
+        ring.share_moves(&self.moves);
         Ok(Arc::new(ring))
     }
 

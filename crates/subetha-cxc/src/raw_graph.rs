@@ -54,6 +54,28 @@ pub enum RawGraphError {
     Region(RegionError),
 }
 
+impl std::fmt::Display for RawGraphError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WrongSize { expected, found } => {
+                write!(f, "the value is {found} bytes where the graph holds {expected}")
+            }
+            Self::InvalidNode => write!(f, "the index names no live node"),
+            Self::InvalidEdge => write!(f, "the index names no live edge"),
+            Self::Region(e) => write!(f, "region: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RawGraphError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Region(e) => Some(e),
+            Self::WrongSize { .. } | Self::InvalidNode | Self::InvalidEdge => None,
+        }
+    }
+}
+
 impl From<RegionError> for RawGraphError {
     fn from(e: RegionError) -> Self {
         Self::Region(e)
@@ -202,7 +224,7 @@ impl RawGraph {
         u32::from_le_bytes(slot[value_size + 4..value_size + 8].try_into().expect("four bytes"))
     }
 
-    /// Add a node carrying `value`, answering the index it took.
+    /// Add a node carrying `value`, returning the index it took.
     pub fn add_node(&self, value: &[u8]) -> Result<u32, RawGraphError> {
         Self::sized(value, self.node_value_size)?;
         let mut slot = vec![0u8; self.node_value_size + NODE_TRAILER];
@@ -213,7 +235,7 @@ impl RawGraph {
         Ok(self.nodes.allocate(&slot)?)
     }
 
-    /// Add an edge from `src` to `dst` carrying `value`, answering the
+    /// Add an edge from `src` to `dst` carrying `value`, returning the
     /// index it took. Both nodes must be live.
     ///
     /// The edge goes at the front of the source's chain, so the order

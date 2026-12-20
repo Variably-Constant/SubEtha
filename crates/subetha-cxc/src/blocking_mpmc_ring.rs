@@ -491,7 +491,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let t0 = Instant::now();
         let err = consumers[0].recv_blocking(&mut buf, Some(Duration::from_millis(60)));
-        assert_eq!(err, Err(BlockingError::Timeout));
+        assert!(matches!(err, Err(BlockingError::Timeout)));
         assert!(t0.elapsed() >= Duration::from_millis(50));
     }
 }

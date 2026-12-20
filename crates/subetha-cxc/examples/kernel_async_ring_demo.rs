@@ -19,7 +19,7 @@
 //! Run:
 //!     cargo run --release --example kernel_async_ring_demo -p subetha-cxc
 
-#[cfg(any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(subetha_io_uring, windows, target_os = "freebsd", target_os = "macos"))]
 fn main() {
     use std::io::Write;
     use std::time::Instant;
@@ -48,7 +48,7 @@ fn main() {
         Ok(r) => r,
         Err(e) => {
             println!("kernel async ring unavailable: {e}");
-            #[cfg(target_os = "linux")]
+            #[cfg(subetha_io_uring)]
             println!("  needs a kernel with io_uring (5.1+); some containers disable it.");
             #[cfg(windows)]
             println!("  needs a Windows build with IoRing (Win11 21H2+).");
@@ -129,8 +129,8 @@ fn main() {
     println!("  integrity: PASS (batched submit -> kernel -> completion ring)");
 }
 
-#[cfg(not(any(target_os = "linux", windows, target_os = "freebsd", target_os = "macos")))]
+#[cfg(not(any(subetha_io_uring, windows, target_os = "freebsd", target_os = "macos")))]
 fn main() {
-    eprintln!("kernel_async_ring_demo needs io_uring (Linux), IoRing (Windows), \
-               or POSIX aio (FreeBSD / macOS).");
+    eprintln!("kernel_async_ring_demo needs io_uring (Linux on x86_64, aarch64, riscv64, \
+               loongarch64 or powerpc64), IoRing (Windows), or POSIX aio (FreeBSD / macOS).");
 }

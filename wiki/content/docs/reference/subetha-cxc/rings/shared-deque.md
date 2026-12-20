@@ -145,9 +145,11 @@ owner.flush().unwrap();
 reserves `n` slots under one `top.load` and calls the closure to fill each
 slot's bytes directly, bypassing the `Marshal` indirection - the path the
 fat-slot deque variants (KHL / KHPD / LOH) build their per-cache-line
-packing on. `open_as_thief` validates the header's `slot_bytes` against
-`T::PAYLOAD_BYTES` and returns `DequeError::SlotBytesMismatch` on a type
-mismatch; the sizing helpers `slot_bytes_for::<T>()` and
+packing on. `open_as_thief` validates the header's magic and `slot_bytes`
+against `T::PAYLOAD_BYTES`, and the file's length against the header and
+the slots it records, and returns `DequeError::LayoutMismatch` naming the
+field that differs ("a deque of another shape: the file's slot size is 8
+where 16 was asked for"); the sizing helpers `slot_bytes_for::<T>()` and
 `deque_file_size::<T>(capacity)` compute the slot width (rounded to 8 bytes,
 min 8) and total MMF size.
 

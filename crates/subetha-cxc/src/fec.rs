@@ -634,6 +634,18 @@ pub enum FecError {
     BadShardLen,
 }
 
+impl std::fmt::Display for FecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadParams => write!(f, "k and r must be at least 1 and k + r at most 256"),
+            Self::TooFewShards => write!(f, "fewer than k shards survived"),
+            Self::BadShardLen => write!(f, "the shards have unequal or zero length"),
+        }
+    }
+}
+
+impl std::error::Error for FecError {}
+
 impl RsCode {
     /// Build a `(k, r)` systematic Cauchy-RS code. `k >= 1`, `r >= 1`,
     /// `k + r <= 256`.

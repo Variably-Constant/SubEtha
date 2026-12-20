@@ -3,27 +3,26 @@
 //! Storage: `(base: *const T, k_step: u8)`. The stride between
 //! consecutive elements is `sizeof(T) << k_step`. So:
 //!
-//! | K_step | Stride                     | Use case                       |
-//! |--------|----------------------------|--------------------------------|
-//! | 0      | sizeof(T) (tight pack)     | Default, contiguous Vec/array  |
-//! | 1      | 2 * sizeof(T)              | Every other element            |
-//! | 2      | 4 * sizeof(T)              | Sub-quarter access pattern     |
-//! | 3      | 8 * sizeof(T)              | SIMD lane stride               |
-//! | 6      | 64 * sizeof(T)             | Cache-line stride              |
-//! | 12     | 4096 * sizeof(T)           | Page-aligned stride            |
+//! | K_step | Stride                 | Walks                                |
+//! |--------|------------------------|--------------------------------------|
+//! | 0      | sizeof(T) (tight pack) | Every element of a contiguous array  |
+//! | 1      | 2 * sizeof(T)          | Every other element                  |
+//! | 2      | 4 * sizeof(T)          | Every fourth element                 |
+//! | 3      | 8 * sizeof(T)          | Every eighth; a cache line for `u64` |
+//! | 6      | 64 * sizeof(T)         | Every 64th; a cache line for `u8`    |
+//! | 12     | 4096 * sizeof(T)       | Every 4096th; a 4 KiB page for `u8`  |
 //!
 //! K_step is the pointer-side form of the `K_stride` axis: it sets the
 //! granularity of iteration. The stride is `sizeof(T) << k_step`, one
 //! shift per pointer, and element `i` sits `i * stride` bytes past the
 //! base.
 //!
-//! # Architectural rationale
+//! # Against a runtime stride
 //!
-//! BLAS GEMM iterates over matrix rows and columns with potentially
-//! different strides. NumPy's strided arrays do the same in higher
-//! dimensions. Both keep a runtime `stride: usize` field that can hold
-//! any value. A KStep stride is always a power-of-two multiple of
-//! `sizeof(T)`, carried in a `u8`.
+//! BLAS GEMM walks matrix rows and columns with different strides, and
+//! NumPy's strided arrays do the same in higher dimensions. Both carry a
+//! runtime stride that can hold any value. A KStep stride is always a
+//! power-of-two multiple of `sizeof(T)`, carried in a `u8`.
 
 use std::marker::PhantomData;
 

@@ -4,8 +4,8 @@
 //! [`SharedDequeKhpd`](crate::SharedDequeKhpd) (publication-line). LOH
 //! targets the producer-fast burst shape: owner-side push goes into a
 //! process-private LIFO with *no atomic*; the migration step drains a
-//! batch into a Vyukov-sequence-number ring with one
-//! `tail.fetch_add(N)` plus N Release-stores. Thieves race on `head`
+//! batch into a Vyukov-sequence-number ring with one compare-and-swap
+//! on `tail` plus N Release-stores. Thieves race on `head`
 //! via CAS with a sequence-number check that pre-validates the slot.
 //!
 //! ## Why this shape
@@ -22,8 +22,8 @@
 //! Trade-offs vs Chase-Lev MMF:
 //!
 //! - **Owner push** drops from one Release-store on `bottom` per item
-//!   to a plain `Vec::push` (~3 ns).
-//! - **Migration** is one `tail.fetch_add(batch)` plus `batch`
+//!   to a plain `Vec::push`.
+//! - **Migration** is one compare-and-swap on `tail` plus `batch`
 //!   Release-stores on per-slot sequence numbers.
 //! - **Thief steal** is one CAS on `head` (same shape as Chase-Lev's
 //!   `top` CAS) plus a sequence-number check on the slot. The
@@ -86,14 +86,14 @@
 //!   `state`. The win zone is "K items per call where K is a small
 //!   multiple of 3."
 //! - **`SharedDequeLoh` (this primitive)**: producer batches K items
-//!   per call and pays one `tail.fetch_add(K)` plus K Release-stores.
+//!   per call and pays one compare-and-swap on `tail` plus K
+//!   Release-stores.
 //!   The win zone is "K items per call where the producer wants to
 //!   amortize the producer-counter atomic over an arbitrary batch
 //!   size."
 
 #![allow(clippy::missing_errors_doc)]
 
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
@@ -149,7 +149,7 @@ pub const LOH_SLOT_SIZE: usize = 64;
 pub const DEFAULT_LIFO_CAP: usize = 256;
 
 /// File header. Cache-line aligned. `head` and `tail` each get their
-/// own cache line so the producer-side `tail.fetch_add` does not
+/// own cache line so the producer's compare-and-swap on `tail` does not
 /// invalidate the consumer-side `head` line.
 #[repr(C, align(64))]
 pub struct LohHeader {
@@ -164,8 +164,9 @@ pub struct LohHeader {
     pub epoch: AtomicU64,
     /// Padding to push `tail` to its own cache line.
     pub _pad_meta: [u8; 24],
-    /// Producer counter. Owner `fetch_add(batch_size)` during
-    /// migration to claim a contiguous block of slots.
+    /// Producer counter. A migration claims a contiguous block of slots
+    /// by one compare-and-swap of `tail` past them, refused when they
+    /// would pass the capacity left unclaimed.
     pub tail: AtomicI64,
     /// Padding to push `head` to its own cache line.
     pub _pad_tail: [u8; 56],
@@ -210,6 +211,19 @@ pub enum PushError {
     LifoFull,
 }
 
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "the ring is full; the consumers have not caught up"),
+            Self::LifoFull => {
+                write!(f, "the owner's LIFO is at its soft cap; flush before pushing more")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PushError {}
+
 /// Outcome of [`SharedDequeLoh::steal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steal {
@@ -233,7 +247,7 @@ pub struct StealResult {
 /// MMF-backed LOH deque. Single owner (the process that created the
 /// file); arbitrarily many thieves across processes.
 pub struct SharedDequeLoh {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     capacity_mask: i64,
@@ -317,7 +331,7 @@ impl SharedDequeLoh {
 
         let flush_threshold = flush_threshold.max(1);
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,
@@ -331,10 +345,12 @@ impl SharedDequeLoh {
         let file = crate::region_file::open_existing(path.as_ref())?;
         let size = file.metadata()?.len() as usize;
         if size < std::mem::size_of::<LohHeader>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "loh file too small to contain header",
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                std::mem::size_of::<LohHeader>() as u64,
+            )
+            .into());
         }
 
         // SAFETY: Same justification as `create` - protocol-only
@@ -347,10 +363,7 @@ impl SharedDequeLoh {
         let (magic, capacity) =
             unsafe { ((*header_ptr).magic, (*header_ptr).capacity as usize) };
         if magic != LOH_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("loh magic mismatch: got {magic:#x}, want {LOH_MAGIC:#x}"),
-            ));
+            return Err(crate::layout::Mismatch::new("magic", magic, LOH_MAGIC).into());
         }
         if !capacity.is_power_of_two() || capacity < 2 {
             return Err(io::Error::new(
@@ -359,18 +372,17 @@ impl SharedDequeLoh {
             ));
         }
         if size < loh_file_size(capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "loh file size {size} below expected {}",
-                    loh_file_size(capacity)
-                ),
-            ));
+            return Err(crate::layout::Mismatch::new(
+                "length",
+                size as u64,
+                loh_file_size(capacity) as u64,
+            )
+            .into());
         }
 
         let flush_threshold = flush_threshold.max(1);
         Ok(Self {
-            _file: file,
+            _file: crate::region_file::MappedFile::kept(file),
             mmap,
             capacity,
             capacity_mask: (capacity as i64) - 1,

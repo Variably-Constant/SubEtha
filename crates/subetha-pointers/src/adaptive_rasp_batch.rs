@@ -1,12 +1,12 @@
 //! `RaspBatch<T>` - structure-of-arrays (SoA) storage for bounds-
-//! checked pointers, designed for high-throughput SIMD batch
-//! validation.
+//! checked pointers (RASP: Register-Aligned SIMD Pointer), designed for
+//! high-throughput SIMD batch validation.
 //!
 //! Rather than packing each pointer's four fields (ptr, base,
 //! length, perms) together, `RaspBatch<T>` stores N pointers as four
 //! parallel `Vec`s. Each field's values are contiguous in memory, so
 //! SIMD batch validation can load 4 consecutive ptrs into one YMM
-//! register via a single `vmovdqu`, with no GPR→SIMD domain crossings.
+//! register via a single `vmovdqu`, with no GPR-to-SIMD domain crossings.
 //!
 //! # Memory layout
 //!
@@ -36,7 +36,7 @@
 //!    masks
 //!
 //! The AVX-512F path does the same for 8 entries with the unsigned
-//! `vpcmpuq`. Every path gives the scalar check's answer for every
+//! `vpcmpuq`. Every path gives the scalar check's result for every
 //! entry the batch accepts.
 
 use std::marker::PhantomData;
@@ -52,13 +52,13 @@ pub enum RaspPermission {
     Execute = 1 << 2,
 }
 
-/// Sealed bit position in the u32 perms field. A sealed RASP returns
+/// Sealed bit position in the u32 perms field. A sealed entry returns
 /// `Err(Sealed)` from all `check_*` paths regardless of permission
 /// bits. Sealing is cooperative: a caller who skips the check and
 /// dereferences via the raw pointer bypasses sealing.
 const SEALED_BIT_U32: u32 = 1 << 31;
 
-/// Errors returned from RASP bounds / permission checks.
+/// Errors returned from a push onto a `RaspBatch` or a check of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaspError {
     OutOfBounds,
@@ -68,11 +68,24 @@ pub enum RaspError {
     /// Length did not fit in the layout's 32-bit length field, or
     /// the batch is already at capacity (`u32::MAX` entries).
     LayoutTooWide,
-    /// The current CPU does not support the SIMD feature needed by
-    /// a SIMD-only entry point. The scalar entry points are always
-    /// available.
-    FeatureNotSupported,
 }
+
+impl std::fmt::Display for RaspError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfBounds => write!(f, "the access falls outside the entry's region"),
+            Self::PermissionDenied => write!(f, "the entry's permissions do not allow the access"),
+            Self::Sealed => write!(f, "the entry is sealed"),
+            Self::AddressOverflow => write!(f, "the region's end overflows the address space"),
+            Self::LayoutTooWide => write!(
+                f,
+                "the length does not fit in 32 bits, or the batch holds u32::MAX entries"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RaspError {}
 
 /// Structure-of-arrays storage for bounds-checked pointers.
 ///
@@ -111,6 +124,13 @@ impl<T> Default for RaspBatch<T> {
 }
 
 impl<T> RaspBatch<T> {
+    /// Direction signature of `RaspBatch<T>`. Engages the `K_bounds`
+    /// axis (runtime base / length / permissions recorded per entry for
+    /// bounds enforcement across the batch).
+    pub const SIGNATURE: subetha_core::AxisMask = subetha_core::AxisMask::from_axes(
+        &[subetha_core::Axis::Bounds],
+    );
+
     pub fn new() -> Self {
         Self {
             ptrs: Vec::new(),
@@ -309,7 +329,7 @@ impl<T> RaspBatch<T> {
         let mut count_in_simd = 0u32;
         for c in 0..chunks {
             let off = c * 4;
-            // Contiguous loads - no GPR→SIMD crossings.
+            // Contiguous loads - no GPR-to-SIMD crossings.
             // SAFETY: c < chunks = n/4, so off+4 <= n; in-bounds.
             let v_ptrs = unsafe {
                 _mm256_loadu_si256(self.ptrs.as_ptr().add(off) as *const __m256i)
@@ -324,13 +344,13 @@ impl<T> RaspBatch<T> {
                 _mm_loadu_si128(self.perms.as_ptr().add(off) as *const __m128i)
             };
 
-            // Lower bound: base > ptr (unsigned) → fail
+            // Lower bound: base > ptr (unsigned) fails.
             let cmp_lower = _mm256_cmpgt_epi64(
                 _mm256_xor_si256(v_bases, sign),
                 _mm256_xor_si256(v_ptrs, sign),
             );
 
-            // Upper bound: access_end > region_end (unsigned) → fail
+            // Upper bound: access_end > region_end (unsigned) fails.
             let v_lengths_u64 = _mm256_cvtepu32_epi64(lengths_xmm);
             let v_region_end = _mm256_add_epi64(v_bases, v_lengths_u64);
             let v_access_end = _mm256_add_epi64(v_ptrs, size_t_vec);
@@ -353,9 +373,8 @@ impl<T> RaspBatch<T> {
                 _mm_movemask_ps(_mm_castsi128_ps(read_eq_zero)) as u32;
 
             // VPCMPGTQ produces all-ones in matching 64-bit lanes,
-            // including bit 63. _mm256_movemask_pd reads bit 63 of
-            // each 64-bit lane and emits a 4-bit mask directly -
-            // one VMOVMSKPD instead of VPMOVMSKB + 4 conditional ORs.
+            // including bit 63. _mm256_movemask_pd (VMOVMSKPD) reads
+            // bit 63 of each 64-bit lane into a 4-bit mask.
             let oob_lower_4 =
                 _mm256_movemask_pd(_mm256_castsi256_pd(cmp_lower)) as u32;
             let oob_upper_4 =
@@ -380,10 +399,9 @@ impl<T> RaspBatch<T> {
     }
 
     /// AVX-512F count of valid entries. Processes 8 elements per
-    /// iteration: ZMM (8x u64) loads for ptrs/bases, YMM (8x u32)
-    /// loads for lengths/perms, mask-producing
-    /// `_mm512_cmpgt_epi64_mask` for both bounds checks. Doubles the
-    /// per-iteration throughput of the AVX2 path.
+    /// iteration, twice the AVX2 path's 4: ZMM (8x u64) loads for
+    /// ptrs/bases, YMM (8x u32) loads for lengths/perms, mask-producing
+    /// `_mm512_cmpgt_epu64_mask` for both bounds checks.
     ///
     /// # Safety
     /// Caller must guarantee AVX-512F is supported by the runtime CPU.
@@ -547,8 +565,8 @@ impl<T> RaspBatch<T> {
             let no_read_mask4 =
                 _mm_movemask_ps(_mm_castsi128_ps(read_eq_zero)) as u32;
 
-            // VPCMPGTQ → bit 63 set in each matching 64-bit lane →
-            // _mm256_movemask_pd emits a 4-bit lane mask directly.
+            // VPCMPGTQ sets bit 63 in each matching 64-bit lane, and
+            // _mm256_movemask_pd reads those bits into a 4-bit lane mask.
             let oob_lower_4 =
                 _mm256_movemask_pd(_mm256_castsi256_pd(cmp_lower)) as u32;
             let oob_upper_4 =
@@ -577,8 +595,9 @@ impl<T> RaspBatch<T> {
 
     /// AVX-512F full validation that writes per-index results.
     /// Processes 8 elements per iteration via ZMM loads and
-    /// mask-producing `_mm512_cmpgt_epi64_mask`. Bit-exact equivalent
-    /// of `check_read_all_avx2` and `check_read_all_scalar`.
+    /// mask-producing `_mm512_cmpgt_epu64_mask`. Returns what
+    /// `check_read_all_avx2` and `check_read_all_scalar` return, entry
+    /// by entry.
     ///
     /// # Safety
     /// Caller must guarantee AVX-512F is supported by the runtime CPU.
@@ -712,6 +731,7 @@ mod tests {
         assert_eq!(count, 4);
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn count_valid_avx2_matches_scalar_oracle() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -741,6 +761,7 @@ mod tests {
         assert_eq!(scalar, 8);
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn check_read_all_avx2_per_lane_results_match_scalar() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -764,6 +785,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn remainder_lanes_handled_by_scalar_fallback() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -796,6 +818,7 @@ mod tests {
         assert!(r.is_ok());
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn sealed_bit_blocks_read_in_simd_path() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -817,6 +840,7 @@ mod tests {
         assert_eq!(results[3], Ok(()));
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn no_read_permission_caught_in_simd_path() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -837,6 +861,7 @@ mod tests {
         assert_eq!(results[3], Ok(()));
     }
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn large_batch_simd_vs_scalar_parity() {
         if !std::is_x86_feature_detected!("avx2") {

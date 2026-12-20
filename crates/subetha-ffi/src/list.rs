@@ -1,21 +1,20 @@
-//! The shared linked list through the C ABI: a doubly-linked list in a
+//! The shared linked list through the C ABI: a doubly linked list in a
 //! file at an element layout the caller declares in
-//! `subetha_element_layout`, over the same slot arena the region uses. A
-//! push returns the node's index, which names the same node in every
-//! process and stays valid until that node is removed, so a removal from
-//! the middle costs one splice rather than a walk. An index used after
-//! its node is gone names a slot the arena has handed out again, which
-//! the list cannot detect: the caller drops an index when it removes the
-//! node.
+//! `subetha_element_layout`. A push returns the node's handle, its slot in
+//! the low 32 bits and its generation in the high 32, which names the same
+//! node in every process until that node is removed or popped, so a
+//! removal from the middle costs one splice rather than a walk. A handle
+//! used after its node is gone names a generation the slot no longer has,
+//! and the call answers `SUBETHA_E_OUT_OF_BOUNDS`.
 //!
 //! A walk runs from `subetha_list_first` or `subetha_list_last` and ends
 //! when `subetha_list_next`, or `_prev`, comes back to
 //! `SUBETHA_LIST_HEAD_INDEX`.
 //!
-//! One writer, any number of readers, as the Rust type has it: two
-//! concurrent pushes or removals corrupt the links, and serializing them
-//! is the caller's contract. The list runs no background work, so strict
-//! and managed modes are the same.
+//! Lock-free, as the Rust type is: any number of threads and processes
+//! push, pop, remove and set at once, and none waits on another, live or
+//! dead. The list runs no background work, so strict and managed modes are
+//! the same.
 
 use std::ffi::c_char;
 use std::path::{Path, PathBuf};
@@ -31,11 +30,11 @@ use crate::ring::{bytes, finish_unlink, out_buffer, subetha_unlink_report, text}
 use crate::runtime::{entry, issue, require_initialized, resolve_mode, with_kind};
 use crate::stack::{read_layout, subetha_element_layout};
 
-/// The sentinel head's index. A walk that reaches it has run out of
+/// The sentinel head's handle. A walk that reaches it has run out of
 /// nodes, and no node of the caller's ever carries it.
-pub const SUBETHA_LIST_HEAD_INDEX: u32 = 0;
-/// The index that names no node.
-pub const SUBETHA_LIST_NIL_INDEX: u32 = 0xFFFF_FFFF;
+pub const SUBETHA_LIST_HEAD_INDEX: u64 = 0;
+/// The handle that names no node.
+pub const SUBETHA_LIST_NIL_INDEX: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
 const _: () = assert!(SUBETHA_LIST_HEAD_INDEX == HEAD_INDEX);
 const _: () = assert!(SUBETHA_LIST_NIL_INDEX == NIL_INDEX);
@@ -57,7 +56,7 @@ pub struct subetha_list_stats {
     pub alignment: u64,
     /// The layout tag the list was created with.
     pub tag: u64,
-    /// Bytes one node takes, its two link words included.
+    /// Bytes one node takes, its two links included.
     pub node_size: u64,
 }
 
@@ -104,8 +103,8 @@ fn list_capacity(capacity: u32) -> Result<usize, i32> {
             format!("capacity {capacity} leaves no room past the sentinel head"),
         ));
     }
-    if capacity == SUBETHA_LIST_NIL_INDEX {
-        return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "capacity is the index that names no node"));
+    if capacity == u32::MAX {
+        return Err(fail(SUBETHA_E_INVALID_ARGUMENT, "a list holds fewer than 4294967295 nodes"));
     }
     Ok(capacity as usize)
 }
@@ -145,7 +144,7 @@ fn place(list: Result<RawLinkedList, LinkedListError>, mode: u32, out: *mut sube
 /// head among them, at `layout`: an empty one is initialized when the file
 /// does not exist, an existing one is attached with its nodes in place. A
 /// file built with another capacity or layout is a
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `layout` and `out` are valid
@@ -168,7 +167,7 @@ pub unsafe extern "C" fn subetha_list_create(
 }
 
 /// Attach to the list another process created at `path`; the file must
-/// exist and already hold the sentinel head. `SUBETHA_E_RING_IO` names an
+/// exist and already hold the sentinel head. `SUBETHA_E_IO` names an
 /// absent file.
 ///
 /// # Safety
@@ -231,13 +230,13 @@ unsafe fn value_of<'a>(l: &ListObject, data: *const u8, len: usize) -> Result<&'
 }
 
 /// Add `data`, exactly `element_size` bytes, at the front and write the
-/// new node's index into `out_index`. `SUBETHA_E_RING_FULL` when every
+/// new node's handle into `out_index`. `SUBETHA_E_RING_FULL` when every
 /// slot is taken.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes; `out_index` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_push_front(handle: subetha_handle, data: *const u8, len: usize, out_index: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_push_front(handle: subetha_handle, data: *const u8, len: usize, out_index: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out_index.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out_index is null");
@@ -258,12 +257,12 @@ pub unsafe extern "C" fn subetha_list_push_front(handle: subetha_handle, data: *
 }
 
 /// Add `data`, exactly `element_size` bytes, at the back and write the new
-/// node's index into `out_index`.
+/// node's handle into `out_index`.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes; `out_index` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_push_back(handle: subetha_handle, data: *const u8, len: usize, out_index: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_push_back(handle: subetha_handle, data: *const u8, len: usize, out_index: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out_index.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out_index is null");
@@ -332,14 +331,15 @@ pub unsafe extern "C" fn subetha_list_pop_back(handle: subetha_handle, out: *mut
     })
 }
 
-/// Remove the node at `index`, wherever it sits, its value into `out`, at
-/// least `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` for the sentinel
-/// head, the nil index, or an index past the capacity.
+/// Remove the node `index` names, wherever it sits, its value into `out`,
+/// at least `element_size` bytes. `SUBETHA_E_OUT_OF_BOUNDS` for the
+/// sentinel head, the nil handle, a slot past the capacity, or a handle
+/// whose node is gone.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_remove(handle: subetha_handle, index: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+pub unsafe extern "C" fn subetha_list_remove(handle: subetha_handle, index: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     with_list(handle, |l| {
         let buf = match unsafe { out_buffer(out, cap, out_len, l.element_size()) } {
             Ok(b) => b,
@@ -356,12 +356,13 @@ pub unsafe extern "C" fn subetha_list_remove(handle: subetha_handle, index: u32,
     })
 }
 
-/// Copy the value at `index` into `out`, at least `element_size` bytes.
+/// Copy the value of the node `index` names into `out`, at least
+/// `element_size` bytes.
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes; `out_len` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_get(handle: subetha_handle, index: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+pub unsafe extern "C" fn subetha_list_get(handle: subetha_handle, index: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     with_list(handle, |l| {
         let buf = match unsafe { out_buffer(out, cap, out_len, l.element_size()) } {
             Ok(b) => b,
@@ -378,13 +379,13 @@ pub unsafe extern "C" fn subetha_list_get(handle: subetha_handle, index: u32, ou
     })
 }
 
-/// Overwrite the value at `index` with `data`, exactly `element_size`
-/// bytes, leaving the node where it is.
+/// Overwrite the value of the node `index` names with `data`, exactly
+/// `element_size` bytes, leaving the node where it is.
 ///
 /// # Safety
 /// `data` points to `len` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_set(handle: subetha_handle, index: u32, data: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn subetha_list_set(handle: subetha_handle, index: u64, data: *const u8, len: usize) -> i32 {
     with_list(handle, |l| {
         let data = match unsafe { value_of(l, data, len) } {
             Ok(d) => d,
@@ -397,13 +398,13 @@ pub unsafe extern "C" fn subetha_list_set(handle: subetha_handle, index: u32, da
     })
 }
 
-/// The first node's index into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
+/// The first node's handle into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
 /// the list holds no node.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_first(handle: subetha_handle, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_first(handle: subetha_handle, out: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
@@ -419,13 +420,13 @@ pub unsafe extern "C" fn subetha_list_first(handle: subetha_handle, out: *mut u3
     })
 }
 
-/// The last node's index into `out`, or `SUBETHA_LIST_HEAD_INDEX` when the
-/// list holds no node.
+/// The last node's handle into `out`, or `SUBETHA_LIST_HEAD_INDEX` when
+/// the list holds no node.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_last(handle: subetha_handle, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_last(handle: subetha_handle, out: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
@@ -441,13 +442,13 @@ pub unsafe extern "C" fn subetha_list_last(handle: subetha_handle, out: *mut u32
     })
 }
 
-/// The index after `index` into `out`, which is
+/// The handle after `index` into `out`, which is
 /// `SUBETHA_LIST_HEAD_INDEX` once the walk has passed the last node.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_next(handle: subetha_handle, index: u32, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_next(handle: subetha_handle, index: u64, out: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
@@ -463,13 +464,13 @@ pub unsafe extern "C" fn subetha_list_next(handle: subetha_handle, index: u32, o
     })
 }
 
-/// The index before `index` into `out`, which is
+/// The handle before `index` into `out`, which is
 /// `SUBETHA_LIST_HEAD_INDEX` once the walk has passed the first node.
 ///
 /// # Safety
 /// `out` is a valid pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn subetha_list_prev(handle: subetha_handle, index: u32, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn subetha_list_prev(handle: subetha_handle, index: u64, out: *mut u64) -> i32 {
     with_list(handle, |l| {
         if out.is_null() {
             return fail(SUBETHA_E_INVALID_ARGUMENT, "out is null");
@@ -498,6 +499,27 @@ pub unsafe extern "C" fn subetha_list_read_stats(handle: subetha_handle, out: *m
         let stats = l.stats();
         // SAFETY: checked non-null; the caller guarantees it is writable.
         unsafe { *out = stats };
+        SUBETHA_OK
+    })
+}
+
+/// Free what processes killed mid-operation left in the list now: each node
+/// one took and never linked or swapped out and never freed, and each value
+/// frame one took for a set. How many came back goes into `out_freed`.
+/// Attaching does the same, as does the next push into a full list once the
+/// operating system reports that a process attached to the list exited.
+///
+/// # Safety
+/// `out_freed` is a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn subetha_list_reclaim(handle: subetha_handle, out_freed: *mut u64) -> i32 {
+    with_list(handle, |l| {
+        if out_freed.is_null() {
+            return fail(SUBETHA_E_INVALID_ARGUMENT, "out_freed is null");
+        }
+        let freed = l.list.reclaim() as u64;
+        // SAFETY: checked non-null; the caller guarantees it is writable.
+        unsafe { *out_freed = freed };
         SUBETHA_OK
     })
 }
@@ -565,7 +587,7 @@ mod tests {
         assert_eq!(stats.element_size, 16);
         assert_eq!(stats.alignment, 4);
         assert_eq!(stats.tag, 4);
-        assert_eq!(stats.node_size, 24);
+        assert_eq!(stats.node_size, 64, "two 16-byte links, the owner word and the value, in 16-byte steps");
         let first = object.list.push_back(&[1u8; 16]).unwrap();
         let second = object.list.push_back(&[2u8; 16]).unwrap();
         assert_eq!(object.stats().len, 2);
@@ -574,7 +596,7 @@ mod tests {
         assert_eq!(object.list.next_of(second).unwrap(), SUBETHA_LIST_HEAD_INDEX);
         drop(object);
         assert_eq!(list_capacity(1).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
-        assert_eq!(list_capacity(SUBETHA_LIST_NIL_INDEX).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
+        assert_eq!(list_capacity(u32::MAX).unwrap_err(), SUBETHA_E_INVALID_ARGUMENT);
         assert_eq!(list_capacity(2).unwrap(), 2);
     }
 }

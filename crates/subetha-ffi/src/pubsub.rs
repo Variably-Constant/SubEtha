@@ -324,7 +324,8 @@ pub unsafe extern "C" fn subetha_pubsub_create_shm(
 }
 
 /// Attach to a pub/sub ring another process created in named shared
-/// memory; the namespace must match the creator's.
+/// memory; the namespace must match the creator's. A ring created with
+/// another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `name` is a NUL-terminated UTF-8 string; `options` and `out` are valid

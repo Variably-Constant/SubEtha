@@ -247,8 +247,9 @@ survives restart.
 
 - **Concurrent writers without coordination.** `insert` / `remove`
   mutate node structure under the seqlock; two simultaneous writers
-  corrupt the tree. Wrap writes in a `SharedSemaphore(1)` or a
-  per-process mutex.
+  corrupt the tree. Give the writes to the one process holding a
+  [leader election](../../ownership-types/shared-leader-election/)'s
+  role.
 
 - **Sizing capacity for max live entries.** The node array caps at
   create; a `Full` error means the capacity was too small for the

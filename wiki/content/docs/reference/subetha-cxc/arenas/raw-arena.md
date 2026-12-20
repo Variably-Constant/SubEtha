@@ -42,12 +42,15 @@ class's block, and the classes lie in 6 to 40.
 ## A block's life
 
 ```text
-Unbuilt -> Free -> Writing(pid) -> Published -> Retired(epoch) -> Free
+Unbuilt -> Free -> Writing(writer) -> Published -> Retired(epoch) -> Free
 ```
 
 Each step is one compare-and-swap on the block's state word, whose top
 byte is the state and whose other 56 bits carry the writer's pid or the
-retire epoch.
+retire epoch. The claim that makes a block `Writing` is one 16-byte
+compare-and-swap of the state word and the word beside it, which records
+the writer's pid and process start time, so an arena opens only on a
+processor with a lock-free 16-byte compare-and-swap.
 
 - `allocate(len, &epochs)` takes a block for `len` payload bytes and
   marks it `Writing` by this process: a free block of the smallest class
@@ -70,7 +73,8 @@ retire epoch.
   handle.
 - `peek_payload(h, &mut out)` copies any built block's payload whatever
   its state, for a collector that reads which name a block was written
-  for; `writer_of(h)` names the process writing a block.
+  for; `writer_of(h)` names the pid of the process writing a block, and
+  `writer_gone(h)` says whether that process has exited.
 
 ## Bitmaps, not lists
 
@@ -85,10 +89,12 @@ over from an earlier life costs one failed swap and is cleared.
 Nothing repairs the file. When a writer finds its class empty after
 reclaiming, no chunk left to carve and no larger block to halve, the
 caller runs `collect(&epochs, reached)`, with `reached` saying whether
-its roots name a block. One process collects at a time, holding a
-pid-stamped slot that is reaped when its holder has died; the collector
-walks the block headers from the front to the bump and puts each block
-where its header says it belongs:
+its roots name a block. One process collects at a time, holding a slot
+that names its pid and start time and is reaped when its holder has
+died; the collector walks the block headers from the front to the bump
+and puts each block where its header says it belongs. A writer is dead
+when its pid names no process, or names one that started after the
+writer did, so a reused pid never keeps a dead writer's block:
 
 | The walk finds | It does |
 |---|---|
@@ -109,7 +115,8 @@ The module's unit tests run a 64 KiB arena with classes 6 to 12 and a
 chunk frees each spare half; a retired block comes back once no pin
 sees it; a full arena reports itself and collecting its unreached
 blocks refills it; collecting publishes a dead writer's reached block
-and retires its other; collecting frees a chunk whose carver died
+and retires its other; a writer whose pid was reused is dead and a live
+one is not; collecting frees a chunk whose carver died
 before its header; a stale free bit costs one failed swap; collecting
 gives free and retired blocks their bits back; writers on every logical
 processor take distinct blocks until the arena is full; handles outside

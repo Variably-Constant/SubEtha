@@ -14,7 +14,7 @@ use subetha_cxc::shared_histogram::SharedHistogram;
 use subetha_cxc::shared_hyper_log_log::{SharedHyperLogLog, MAX_PRECISION as HLL_MAX_PRECISION, MIN_PRECISION as HLL_MIN_PRECISION};
 use subetha_cxc::shared_rate_limiter::{RateLimiterError, SharedRateLimiter};
 
-use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, out_bytes, size};
+use crate::common::{arg_err, assert_send, bytes, full_path, op_err, open_err, open_unit_interval, out_bytes, size};
 use crate::sidecar::{observe, Registration};
 
 assert_send!(BloomFilter, BlockedBloomFilter, HyperLogLog, CountMinSketch, Histogram, RateLimiter, LruCache);
@@ -55,9 +55,6 @@ pub struct BloomFilter {
 
 impl BloomFilter {
     fn obtain(path: String, bits: u64, hashes: u32, open: bool) -> PsResult<Self> {
-        if bits == 0 || hashes == 0 {
-            return Err(arg_err("the bits and the hash count must both be at least one"));
-        }
         let n = size(bits, "the bit count")?;
         let inner = if open { SharedBloomFilter::open(&path, n, hashes) } else { SharedBloomFilter::create(&path, n, hashes) }
             .map_err(|e| open_err("the filter", &path, e))?;
@@ -132,10 +129,10 @@ pub struct NewSubEthaBloomFilter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many bits the filter holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub bits: u64,
     /// How many bits each item sets.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub hashes: u32,
 }
 
@@ -159,10 +156,10 @@ pub struct OpenSubEthaBloomFilter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many bits the filter holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub bits: u64,
     /// How many bits each item sets.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub hashes: u32,
 }
 
@@ -185,11 +182,11 @@ impl Cmdlet for OpenSubEthaBloomFilter {
 #[derive(Default)]
 pub struct MeasureSubEthaBloomSize {
     /// How many items the filter will hold.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_range(1, 9223372036854775807))]
     pub items: u64,
     /// The rate of wrong yeses that can be lived with, above zero and
     /// below one.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = open_unit_interval)]
     pub false_positive_rate: f64,
     /// Size a blocked filter, whose bits for one item share a cache
     /// line, instead of a plain one.
@@ -199,13 +196,7 @@ pub struct MeasureSubEthaBloomSize {
 
 impl Cmdlet for MeasureSubEthaBloomSize {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        if self.items == 0 {
-            return Err(arg_err("the item count must be at least one"));
-        }
         let rate = self.false_positive_rate;
-        if !(rate > 0.0 && rate < 1.0) {
-            return Err(arg_err("the false positive rate must lie between zero and one"));
-        }
         let items = size(self.items, "the item count")?;
         let (bits, hashes) = if self.blocked { SharedBlockedBloomFilter::suggest_config(items, rate) } else { SharedBloomFilter::suggest_config(items, rate) };
         ps.write(BloomSize { bits: bits as u64, hashes })
@@ -316,10 +307,10 @@ pub struct NewSubEthaBlockedBloomFilter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many bits the filter holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub bits: u64,
     /// How many bits each item sets.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub hashes: u32,
     /// Empty the filter and remake it at this size, throwing away
     /// everything in it.
@@ -347,10 +338,10 @@ pub struct OpenSubEthaBlockedBloomFilter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many bits the filter holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub bits: u64,
     /// How many bits each item sets.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub hashes: u32,
 }
 
@@ -375,11 +366,12 @@ pub struct HyperLogLog {
     inner: Arc<SharedHyperLogLog>,
 }
 
+// The cmdlets' -Precision range is written as literals, which an
+// attribute needs; this holds them to the counter's own bounds.
+const _: () = assert!(HLL_MIN_PRECISION == 4 && HLL_MAX_PRECISION == 16);
+
 impl HyperLogLog {
     fn obtain(path: String, precision: u8, open: bool) -> PsResult<Self> {
-        if !(HLL_MIN_PRECISION..=HLL_MAX_PRECISION).contains(&precision) {
-            return Err(arg_err(format!("the precision must lie between {HLL_MIN_PRECISION} and {HLL_MAX_PRECISION}")));
-        }
         let inner = if open { SharedHyperLogLog::open(&path, precision) } else { SharedHyperLogLog::create(&path, precision) }
             .map_err(|e| open_err("the counter", &path, e))?;
         Ok(Self { path, precision: inner.precision(), registers: inner.n_registers(), inner: Arc::new(inner) })
@@ -444,7 +436,7 @@ pub struct NewSubEthaHyperLogLog {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// The precision, between four and sixteen; fourteen when absent.
-    #[param]
+    #[param(validate_range(4, 16))]
     pub precision: Option<u8>,
 }
 
@@ -468,7 +460,7 @@ pub struct OpenSubEthaHyperLogLog {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// The precision it was created with; fourteen when absent.
-    #[param]
+    #[param(validate_range(4, 16))]
     pub precision: Option<u8>,
 }
 
@@ -495,9 +487,6 @@ pub struct CountMinSketch {
 
 impl CountMinSketch {
     fn obtain(path: String, depth: u32, width: u32, open: bool) -> PsResult<Self> {
-        if depth == 0 || width == 0 {
-            return Err(arg_err("the depth and the width must both be at least one"));
-        }
         let inner = if open { SharedCountMinSketch::open(&path, depth, width) } else { SharedCountMinSketch::create(&path, depth, width) }
             .map_err(|e| open_err("the sketch", &path, e))?;
         Ok(Self { path, depth: inner.d(), width: inner.w(), inner: Arc::new(inner) })
@@ -579,10 +568,10 @@ pub struct NewSubEthaCountMinSketch {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many hash rows the sketch has.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub depth: u32,
     /// How many counters each row has.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub width: u32,
 }
 
@@ -606,10 +595,10 @@ pub struct OpenSubEthaCountMinSketch {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many hash rows the sketch has.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub depth: u32,
     /// How many counters each row has.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub width: u32,
 }
 
@@ -632,21 +621,15 @@ impl Cmdlet for OpenSubEthaCountMinSketch {
 pub struct MeasureSubEthaSketchSize {
     /// The error, as a fraction of the total count, above zero and
     /// below one.
-    #[param(mandatory, position = 0)]
+    #[param(mandatory, position = 0, validate_with = open_unit_interval)]
     pub epsilon: f64,
     /// The chance the error is exceeded, above zero and below one.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_with = open_unit_interval)]
     pub delta: f64,
 }
 
 impl Cmdlet for MeasureSubEthaSketchSize {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
-        if !(self.epsilon > 0.0 && self.epsilon < 1.0) {
-            return Err(arg_err("epsilon must lie between zero and one"));
-        }
-        if !(self.delta > 0.0 && self.delta < 1.0) {
-            return Err(arg_err("delta must lie between zero and one"));
-        }
         let (depth, width) = SharedCountMinSketch::suggest_config(self.epsilon, self.delta);
         ps.write(SketchSize { depth, width })
     }
@@ -668,9 +651,6 @@ pub struct Histogram {
 
 impl Histogram {
     fn obtain(path: String, boundaries: Vec<u64>, open: bool) -> PsResult<Self> {
-        if boundaries.is_empty() {
-            return Err(arg_err("a histogram needs at least one boundary"));
-        }
         if boundaries.windows(2).any(|w| w[1] <= w[0]) {
             return Err(arg_err("the boundaries must rise"));
         }
@@ -793,9 +773,6 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     fn obtain(path: String, capacity: u32, refill: u32, open: bool) -> PsResult<Self> {
-        if capacity == 0 || refill == 0 {
-            return Err(arg_err("the capacity and the refill rate must both be at least one"));
-        }
         let inner = if open { SharedRateLimiter::open(&path, capacity, refill) } else { SharedRateLimiter::create(&path, capacity, refill) }
             .map_err(|e| open_err("the limiter", &path, e))?;
         Ok(Self { path, capacity: inner.capacity(), refill_per_second: inner.refill_rate_per_sec(), inner: Arc::new(inner) })
@@ -851,10 +828,10 @@ pub struct NewSubEthaRateLimiter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many tokens the bucket holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub capacity: u32,
     /// How many tokens come back each second.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub refill_per_second: u32,
 }
 
@@ -878,10 +855,10 @@ pub struct OpenSubEthaRateLimiter {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many tokens the bucket holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub capacity: u32,
     /// How many tokens come back each second.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 4294967295))]
     pub refill_per_second: u32,
 }
 
@@ -892,12 +869,15 @@ impl Cmdlet for OpenSubEthaRateLimiter {
     }
 }
 
-/// A least-recently-used cache in a mapped file, shared by every process
-/// that opens it.
+/// A cache in a mapped file, shared by every process that opens it, any
+/// number of which read and write it at once without waiting on another.
 ///
-/// Reading through Get does not count as use; GetAndTouch does. The two
-/// are separate because a cache that is inspected by a monitor should
-/// not have its eviction order rearranged by being looked at.
+/// A put or a touch counts an entry as used, and eviction passes a used
+/// entry once, so the entry it evicts is close to the least recently used
+/// one rather than exactly it. Reading through Get does not count as use;
+/// GetAndTouch does. The two are separate because a cache that is inspected
+/// by a monitor should not have its eviction order rearranged by being
+/// looked at.
 #[psclass(name = "SubEtha.LruCache", mode = proxy)]
 pub struct LruCache {
     /// The file the cache lives in.
@@ -914,9 +894,6 @@ pub struct LruCache {
 
 impl LruCache {
     fn obtain(path: String, capacity: u32, key_size: u64, value_size: u64, open: bool) -> PsResult<Self> {
-        if capacity == 0 {
-            return Err(arg_err("the capacity must be at least one"));
-        }
         let ks = size(key_size, "the key size")?;
         let vs = size(value_size, "the value size")?;
         let inner = if open { RawLruCache::open(&path, capacity, ks, vs) } else { RawLruCache::create(&path, capacity, ks, vs) }
@@ -981,9 +958,9 @@ impl LruCache {
         self.inner.contains_key(&key).map_err(|e| op_err("looking up", e))
     }
 
-    /// Puts `value` under `key` at the most recent end, evicting the
-    /// least recently used entry first when the cache is full. True
-    /// means the key was already present and its value was replaced.
+    /// Puts `value` under `key`, counted as used, evicting an entry first
+    /// when the cache is full and the key is new. True means the key was
+    /// already present and its value was replaced.
     pub fn put(&self, key: PsObject, value: PsObject) -> PsResult<bool> {
         let key = bytes(&key)?;
         let value = bytes(&value)?;
@@ -1031,7 +1008,7 @@ pub struct NewSubEthaLruCache {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many entries it holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub capacity: u32,
     /// The bytes one key holds.
     #[param(mandatory, position = 2)]
@@ -1061,7 +1038,7 @@ pub struct OpenSubEthaLruCache {
     #[param(mandatory, position = 0)]
     pub path: String,
     /// How many entries it holds.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 4294967295))]
     pub capacity: u32,
     /// The bytes one key holds.
     #[param(mandatory, position = 2)]

@@ -1,18 +1,16 @@
 ---
-title: "Locks & Synchronization"
+title: "Rate Limits & Clocks"
 weight: 250
 sidebar:
   open: true
 ---
 
-# Cross-process locks and synchronization primitives
+# Cross-process rate limits and logical clocks
 
-Mutual exclusion, semaphores, rate-limiting, and logical clocks.
+Rate-limiting and logical clocks.
 
 | Primitive | Shape |
 |---|---|
-| [Shared RW Lock](shared-rw-lock/) | Reader-writer lock with writer preference |
-| [Shared Semaphore](shared-semaphore/) | Counting semaphore; bounded resource pool |
 | [Shared Rate Limiter](shared-rate-limiter/) | Token-bucket rate limiter; shared budget across processes |
 | [Shared Fence Clock](shared-fence-clock/) | Hybrid Logical Clock (HLC) for cross-process event ordering |
 

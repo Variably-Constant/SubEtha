@@ -163,7 +163,7 @@ fn place(waker: Result<CrossProcessWaker, WakerError>, mode: u32, out: *mut sube
 /// Obtain the waker at `path` holding `capacity` parks: an empty one is
 /// initialized when the file does not exist, an existing one is attached
 /// with its parked slots in place. A file built with another capacity is
-/// a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

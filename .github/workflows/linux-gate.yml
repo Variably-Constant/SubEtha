@@ -1,0 +1,112 @@
+# The release gate's Linux leg, started by a push to a ci-gate/ branch or by
+# hand: xtask's release gate and C ABI packaging gate once, and sixteen
+# copies of subetha-cxc's tests at ten rounds each, a round ending at 30
+# minutes so a hang shows as a timed-out round. The toolchain is the Windows
+# gate host's; libelf-dev and gcc-multilib are for wire-locale's libxdp
+# build, and the image's unused SDKs are removed to leave the gate's builds
+# room on disk.
+
+name: linux gate
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "ci-gate/**"
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.98.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  gate:
+    name: xtask gate on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Room on disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Toolchain and libraries
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+          sudo apt-get update
+          sudo apt-get install -y libelf-dev gcc-multilib
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: What the host has
+        run: |
+          nproc
+          lscpu | grep 'Model name'
+          rustc -vV
+          python3 --version
+          cmake --version
+          pkg-config --version
+          df -h /
+
+      - name: Release gate
+        run: cargo run -p xtask -- gate
+
+      - name: C ABI packaging gate
+        if: success() || failure()
+        run: cargo run -p xtask -- ffi-package-gate
+
+  rounds:
+    name: subetha-cxc tests, copy ${{ matrix.copy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Build
+        run: cargo test -p subetha-cxc --lib --tests --no-run
+
+      # Ten rounds of every unit and integration test, 30 minutes each at
+      # most. The vsock loopback needs a VM host on the other end and is
+      # left out. A round that runs out of time is a hang: its log names
+      # every test libtest saw running for over a minute.
+      - name: Rounds
+        run: |
+          set +e
+          failed=0
+          for round in 1 2 3 4 5 6 7 8 9 10; do
+            log="round_$round.log"
+            timeout 1800 cargo test -p subetha-cxc --lib --tests --no-fail-fast -- \
+              --skip locale_vsock::tests::host_vm_loopback_round_trip > "$log" 2>&1
+            code=$?
+            if [ "$code" -eq 0 ]; then
+              echo "round $round: passed"
+              continue
+            fi
+            failed=$((failed + 1))
+            if [ "$code" -eq 124 ]; then
+              echo "round $round: still running after 30 minutes"
+              grep -E 'has been running for over' "$log"
+            else
+              echo "round $round: exit $code"
+              grep -E '\.\.\. FAILED|panicked at' "$log" | head -n 40
+            fi
+          done
+          echo "$failed of 10 rounds failed"
+          [ "$failed" -eq 0 ]
+
+      - uses: actions/upload-artifact@v4
+        if: success() || failure()
+        with:
+          name: rounds-copy-${{ matrix.copy }}
+          path: round_*.log

@@ -18,23 +18,23 @@ simultaneously rather than taking turns.
 
 ```python
 import subetha
-subetha.free_threaded      # which build is installed
+subetha.free_threaded      # whether this interpreter has no lock
 ```
 
 That declaration is backed by `tests/test_threading.py`, which runs
 every call that releases the interpreter under eight threads: the
-counters, both kinds of lock hold, the semaphore's permits, a ring
-several senders share, a pinned scan running beside writers, and a
-buffer view held across other threads' work. It passes on CPython 3.14
-free-threaded with the lock reported off.
+counters, a ring several senders share, a map, a filter, a pinned scan
+running beside writers, and a buffer view held across other threads'
+work. It passes on CPython 3.14 free-threaded with the lock reported
+off.
 
 On a standard interpreter the calls still release the lock, so other
 Python threads make progress while one is inside a blocking wait. What
 you do not get is two threads inside the extension at once.
 
-A free-threaded interpreter needs its own wheel, because the stable ABI
-does not cover free-threading until 3.15. See
-[Install the package](../install/).
+A free-threaded interpreter needs a wheel the stable ABI wheel is not:
+the abi3t wheel from 3.15 on, or one built for its version before
+that. See [Install the package](../install/).
 
 ## Sharing structures between processes
 
@@ -55,14 +55,13 @@ no mapping behind it.
 This is the convention that replaces remembering to release:
 
 ```python
-with lock.write():
-    ...                     # nothing else holds the write side here
+with slab.pin() as pin:
+    ...                     # every read here sees one epoch
 ```
 
-The hold gives the resource back when the block ends, including on the
+The pin gives the resource back when the block ends, including on the
 way out of an exception, and again if it is dropped without a block at
-all. The same is true of a permit, a pin, a lane claim and the
-structures themselves.
+all. The same is true of a lane claim and the structures themselves.
 
 ```python
 with subetha.Atomic("/ipc/hits") as hits:
@@ -84,13 +83,11 @@ from subetha import aio
 
 item = await aio.recv(channel, timeout=5)
 sent = await aio.send(channel, b"payload", timeout=5)
-answer = await aio.with_write_lock(lock, lambda: do_the_work())
 arrived = await aio.wait(notifier, timeout=5)
 ```
 
-The whole module is seven public coroutines: `recv`, `send`, `wait`,
-`with_permit`, `with_read_lock`, `with_write_lock` and `poll`, plus two
-private helpers they share.
+The whole module is four public coroutines: `recv`, `send`, `wait` and
+`poll`, plus one private helper `recv` and `send` share.
 
 Only part of the surface can be awaited soundly, and the module is
 explicit about which:
@@ -99,14 +96,10 @@ explicit about which:
 |---|---|
 | a queue | can be awaited; what comes back is `bytes` |
 | a notifier | can be awaited; what it costs differs by platform |
-| a hold | cannot be handed back, because it belongs to the thread that took it |
 | a `SensReceiver` | cannot leave its thread at all |
 
-That is why `with_permit`, `with_read_lock` and `with_write_lock` take
-your work as a callable and run it on the thread that holds the lock,
-rather than handing you a hold to await against. And why `aio.poll`
-asks on this thread and yields between tries instead of moving the
-receiver.
+That is why `aio.poll` asks on this thread and yields between tries
+instead of moving the receiver.
 
 ### Waiting on a notifier
 

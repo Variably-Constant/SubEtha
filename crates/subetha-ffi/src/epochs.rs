@@ -11,11 +11,11 @@
 //! scan holds a low pin and every version superseded since it started
 //! stays.
 //!
-//! A pin and a ticket are handles of their own. Destroying the pin
-//! handle releases it, and destroying the ticket handle publishes it, so
-//! a caller that leaks either holds the horizon down until its process
-//! ends. Both keep the table alive, so the order in which a caller
-//! destroys them does not matter.
+//! A pin and a ticket are tokens, not handles. `subetha_pin_release`
+//! lets a pin go and `subetha_ticket_publish` publishes a ticket, and
+//! destroying the table's handle does both for every one still taken
+//! through it, so a caller that leaks either holds the horizon down until
+//! that handle goes or its process ends.
 //!
 //! A write that touches several records, or several structures sharing
 //! one table, stamps them all with a single epoch taken from a ticket.
@@ -145,6 +145,54 @@ fn with_epochs(handle: subetha_handle, f: impl FnOnce(&EpochsObject) -> i32) -> 
     })
 }
 
+/// What a statement's tokens name on the epoch table a handle names: the
+/// table, the ticket's slot and epoch, and the pin's epoch.
+pub(crate) struct Statement {
+    pub(crate) table: Arc<SharedEpochs>,
+    pub(crate) ticket: Option<(usize, u64)>,
+    pub(crate) pin: Option<u64>,
+}
+
+/// The table the epoch table handle `handle` names, for a structure that
+/// keeps its own reference to it.
+pub(crate) fn table_of(handle: subetha_handle) -> Result<Arc<SharedEpochs>, i32> {
+    let mut taken = None;
+    let code = with_epochs(handle, |e| {
+        taken = Some(Arc::clone(&e.epochs));
+        SUBETHA_OK
+    });
+    taken.ok_or(code)
+}
+
+/// Resolve a statement's tokens on the epoch table `handle` names: the
+/// ticket `ticket` unless it is zero, and the pin `pin` when one is given.
+/// A token that names no live ticket or pin on that table is refused.
+pub(crate) fn statement(handle: subetha_handle, ticket: u64, pin: Option<u64>) -> Result<Statement, i32> {
+    let mut resolved = None;
+    let code = with_epochs(handle, |e| {
+        let ticket = match ticket {
+            0 => None,
+            token => match e.tickets.kind(token) {
+                Ok(_) => {
+                    let held = &e.ticket_state[slot_of(token)];
+                    Some((held.slot.load(Ordering::Acquire), held.epoch.load(Ordering::Acquire)))
+                }
+                Err(err) => return refuse("ticket", err),
+            },
+        };
+        let pin = match pin {
+            None => None,
+            Some(token) => match e.pins.kind(token) {
+                Ok(_) => Some(e.pin_state[slot_of(token)].epoch.load(Ordering::Acquire)),
+                Err(err) => return refuse("pin", err),
+            },
+        };
+        resolved = Some(Statement { table: Arc::clone(&e.epochs), ticket, pin });
+        SUBETHA_OK
+    });
+    resolved.ok_or(code)
+}
+
 /// The refusal a token that names no live hold earns, worded for what it
 /// was a hold of.
 fn refuse(what: &str, e: ReleaseError) -> i32 {
@@ -225,7 +273,7 @@ fn place(epochs: Result<SharedEpochs, EpochError>, mode: u32, out: *mut subetha_
 /// tickets: an empty one is initialized when the file does not exist, an
 /// existing one is attached with its counter and its live pins in place.
 /// `capacity` is how many scans may hold a pin at once. A file built with
-/// another capacity is a `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// another capacity is a `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -241,7 +289,7 @@ pub unsafe extern "C" fn subetha_epochs_create(path: *const c_char, capacity: u3
 }
 
 /// Attach to the epoch table another process created at `path`; the file
-/// must exist. `SUBETHA_E_RING_IO` names an absent file.
+/// must exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -323,9 +371,9 @@ pub unsafe extern "C" fn subetha_epochs_reap_dead_pins(handle: subetha_handle, o
     with_epochs(handle, |e| unsafe { write_u64(out, e.epochs.reap_dead_pins() as u64) })
 }
 
-/// Pin the published epoch and write a handle naming the pin into `out`.
-/// Nothing superseded at or after that epoch is reclaimable until the pin
-/// handle is destroyed. `SUBETHA_E_EPOCHS_PINS_EXHAUSTED` when every slot
+/// Pin the published epoch and write a token naming the pin into `out`.
+/// Nothing superseded at or after that epoch is reclaimable until
+/// `subetha_pin_release` lets it go. `SUBETHA_E_EPOCHS_PINS_EXHAUSTED` when every slot
 /// is held by a live process; a slot left by a process that died is
 /// reclaimed here rather than counting against the table.
 ///
@@ -422,7 +470,7 @@ pub extern "C" fn subetha_pin_release(handle: subetha_handle, token: u64) -> i32
     })
 }
 
-/// Reserve an epoch for one compound write and write a handle naming the
+/// Reserve an epoch for one compound write and write a token naming the
 /// ticket into `out`. Every record the write stamps carries
 /// `subetha_ticket_epoch`, and none of it is visible to a pin until the
 /// ticket is published. `SUBETHA_E_EPOCHS_TICKETS_EXHAUSTED` when every

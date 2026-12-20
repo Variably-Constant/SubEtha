@@ -168,9 +168,10 @@ fn place(
     }
 }
 
-/// Create the condition variable at `path` with room for `max_waiters`
-/// parked callers at once. Both backing files are initialized, so the
-/// generation starts at zero.
+/// Obtain the condition variable at `path` with room for `max_waiters`
+/// parked callers at once: initialized with a generation of zero when its
+/// backing files do not yet exist, attached with its live generation when
+/// they do, so a peer already waiting on it is never reset.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.
@@ -192,7 +193,7 @@ pub unsafe extern "C" fn subetha_condvar_create(
 
 /// Attach to the condition variable another process created at `path`,
 /// with the same `max_waiters` the creator used; the backing files must
-/// exist. `SUBETHA_E_RING_IO` names an absent file.
+/// exist. `SUBETHA_E_IO` names an absent file.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

@@ -31,9 +31,9 @@ cd crates/subetha-py
 maturin develop --release
 ```
 
-One wheel serves CPython 3.11 and every later version, because it
-targets the stable ABI. A free-threaded interpreter takes a wheel of its
-own; see [Threads](#threads) below.
+One wheel serves CPython 3.11 and every later version with the lock,
+because it targets the stable ABI. A free-threaded interpreter takes
+another; see [Threads](#threads) below.
 
 ## A counter two processes share
 
@@ -87,21 +87,23 @@ means the ring is full.
 A payload larger than a slot goes through `send_frame` and comes back
 through `recv_frame`, which reassemble it.
 
-## Hold a lock across processes
+## Claim a role across processes
 
 ```python
-lock = subetha.RWLock("/tmp/lock")
+election = subetha.LeaderElection("/tmp/role")
 
-with lock.write():
-    ...          # nothing else holds the write side while this runs
+if election.try_claim():
+    ...          # this process holds the role while it beats
+    election.beat()
 ```
 
-The hold is a context manager, not a token to remember to return. It
-gives the lock back when the block ends, including on the way out of an
-exception, and again if it is dropped without a block at all.
-
-`Semaphore` works the same way with `acquire`, and `OwnerLease` with
-`hold`.
+A claim returns at once: `True` when this process now holds the role,
+`False` while another live process holds it, so no process waits on the
+holder. The holder calls `beat` to keep the role and `step_down` to hand
+it on. One that stops beating loses the role once the epoch, which any
+process steps with `tick_epoch`, is more than the grace period past its
+last beat. [Claim a role across processes](../claim-a-role/) runs a
+holder and a standby that takes the role over from it.
 
 ## The two shapes that cost less
 
@@ -152,10 +154,15 @@ import subetha
 print(subetha.free_threaded)
 ```
 
-A wheel for such an interpreter is a separate wheel, because the stable
-ABI does not cover free-threading until 3.15:
+`subetha.free_threaded` says whether the interpreter running the module
+has no lock. From 3.15 on, one wheel built against the free-threaded
+stable ABI serves every interpreter, with the lock or without it. A
+free-threaded interpreter before 3.15 has no stable ABI, so it takes a
+wheel built for its one version. The first command builds the one, the
+second the other:
 
 ```bash
+maturin build --release --no-default-features --features abi3t
 maturin build --release --no-default-features
 ```
 

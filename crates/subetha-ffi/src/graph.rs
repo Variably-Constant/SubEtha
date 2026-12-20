@@ -91,10 +91,12 @@ fn code_for(e: RawGraphError) -> i32 {
         RawGraphError::Region(RegionError::Full) => {
             fail(SUBETHA_E_MAP_FULL, "the graph has no free slot")
         }
-        RawGraphError::Region(RegionError::LayoutMismatch) => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the graph on disk was built with different value sizes",
-        ),
+        RawGraphError::Region(e @ RegionError::LayoutMismatch(_)) => {
+            fail(SUBETHA_E_RING_LAYOUT_MISMATCH, format!("graph: {e}"))
+        }
+        RawGraphError::Region(RegionError::InvalidArgument(what)) => {
+            fail(SUBETHA_E_INVALID_ARGUMENT, what)
+        }
         RawGraphError::Region(RegionError::IoError(k)) => {
             fail(SUBETHA_E_RING_IO, format!("the graph could not be reached: {k:?}"))
         }

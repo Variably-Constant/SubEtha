@@ -7,14 +7,13 @@
 //! graph node's outgoing edges, the IDs that occupy a B-tree
 //! subtree.
 //!
-//! The architectural win: `might_contain(query_key)` rejects
-//! membership queries with one hash and four bit tests, without
-//! touching the pointed-to data. With a 64-bit filter + 4 hash
-//! functions and ~8 items, the estimated false-positive rate is
-//! ~2.4%; for ~97% of negative queries the scan skips the pointer
-//! chase entirely.
+//! `might_contain(query_key)` rejects membership queries with one hash
+//! and four bit tests, without touching the pointed-to data. With a
+//! 64-bit filter, 4 bits tested per key and ~8 items, the estimated
+//! false-positive rate is ~2.4%, so the scan skips the pointer chase
+//! for ~97.6% of negative queries.
 //!
-//! # K_cascade composition - `BloomCascade<T>`
+//! # `BloomCascade<T>`
 //!
 //! A coarse 8-byte filter for level-0 rejection and a finer 32-byte
 //! filter over the same keys for level-1 rejection, in front of the
@@ -86,7 +85,7 @@ impl Hasher for FxBloomHasher {
     fn finish(&self) -> u64 { self.0 }
 }
 
-/// 64-bit Bloom filter with 4 hash functions.
+/// 64-bit Bloom filter testing 4 bits per key, all sliced from one hash.
 ///
 /// Capacity for ~8 distinct keys at ~3% false-positive rate. Beyond
 /// that the filter saturates and FPR climbs rapidly.
@@ -96,7 +95,7 @@ pub struct Bloom64(pub u64);
 impl Bloom64 {
     pub const ZERO: Self = Self(0);
     /// Suggested capacity: ~8 keys before FPR climbs past ~3%.
-    /// (64 bits / 4 hashes / 8 keys -> ~2.4% FPR; at 16 keys FPR
+    /// (64 bits, 4 tested per key, 8 keys -> ~2.4% FPR; at 16 keys FPR
     /// is already ~16%.)
     pub const SUGGESTED_CAPACITY: usize = 8;
 
@@ -218,7 +217,7 @@ impl<T> BloomPointer<T> {
 
 /// Two-level cascading filter: 8-byte coarse + 32-byte fine. Layer
 /// 0 (coarse) rejects with 4 bit tests on one word. Layer 1 (fine)
-/// holds 4x as many bits + 8 hash functions; rejects most of the
+/// holds 4x as many bits and tests 8 per key; it rejects most of the
 /// remainder before the target is touched.
 #[derive(Debug, Clone)]
 pub struct BloomCascade<T> {
@@ -227,7 +226,7 @@ pub struct BloomCascade<T> {
     target: Arc<T>,
 }
 
-/// 256-bit Bloom filter with 8 hash functions.
+/// 256-bit Bloom filter testing 8 bits per key, sliced from two hashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BloomFine {
     bits: [u64; 4],
@@ -235,7 +234,7 @@ pub struct BloomFine {
 
 impl BloomFine {
     pub const ZERO: Self = Self { bits: [0; 4] };
-    /// 32 keys: by the standard estimate (256 bits, 8 hashes) the
+    /// 32 keys: by the standard estimate (256 bits, 8 tested per key) the
     /// false-positive rate is ~2.5%, and ~37 keys keep it under 5%.
     pub const SUGGESTED_CAPACITY: usize = 32;
 
@@ -284,9 +283,28 @@ impl BloomFine {
     pub fn popcount(&self) -> u32 {
         self.bits.iter().map(|w| w.count_ones()).sum()
     }
+
+    /// The filter rebuilt from the four words [`words`](Self::words) gave,
+    /// which is how it travels where only integers do.
+    pub const fn from_words(words: [u64; 4]) -> Self {
+        Self { bits: words }
+    }
+
+    /// The filter's four words; bit `i` is bit `i % 64` of word `i / 64`.
+    pub const fn words(&self) -> [u64; 4] {
+        self.bits
+    }
 }
 
 impl<T> BloomCascade<T> {
+    /// Direction signature of `BloomCascade<T>`. Engages the
+    /// `K_content_prefix` axis (two bloom-filter summaries of the
+    /// target's keys stored at slot for set-membership rejection
+    /// before deref).
+    pub const SIGNATURE: subetha_core::AxisMask = subetha_core::AxisMask::from_axes(
+        &[subetha_core::Axis::ContentPrefix],
+    );
+
     pub fn new(target: Arc<T>, coarse: Bloom64, fine: BloomFine) -> Self {
         Self { coarse, fine, target }
     }
@@ -515,9 +533,8 @@ mod tests {
 
     #[test]
     fn bloom_cascade_outer_inner_information() {
-        // Demonstrate that the cascade levels carry different
-        // information: a key in coarse-filter range but not fine-
-        // filter range can be rejected at the fine level.
+        // The levels carry different information: a key in the coarse
+        // filter but not the fine one is rejected at the fine level.
         let mut coarse = Bloom64::ZERO;
         let mut fine = BloomFine::ZERO;
         // Insert keys 0..10 into both levels.
@@ -535,13 +552,8 @@ mod tests {
             coarse, fine,
             target: Arc::new(()),
         };
-        // Key 150 is in coarse but not in fine; must reject at fine.
-        // (With overwhelming probability.)
-        let outcome = bc.cascade_check(&150u64);
-        assert_ne!(outcome, CascadeOutcome::RejectedAtCoarse,
-                   "150 was inserted into coarse so must pass coarse");
-        // We expect either fine-reject or might-contain; both are
-        // valid. The point is the cascade structure carries the
-        // distinction.
+        // Key 150 went into coarse only. The fine filter holds 10 keys,
+        // and its hash is fixed, so this outcome does not vary by run.
+        assert_eq!(bc.cascade_check(&150u64), CascadeOutcome::RejectedAtFine);
     }
 }

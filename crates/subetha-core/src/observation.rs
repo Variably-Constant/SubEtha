@@ -198,14 +198,11 @@ impl ObservationRing {
         self.push_cold(obs)
     }
 
-    /// Push an observation described by just its op kind and flags - the
-    /// shape essentially every primitive uses. Passing scalars (not a built
-    /// `Observation`) is what keeps the win whole: the struct is constructed
-    /// only inside the `#[cold]` body, so the caller's hot path is a lone
-    /// relaxed load + predicted branch and nothing materializes on it. This
-    /// is the preferred per-op observation entry point; reserve
-    /// [`push`](Self::push) for the rare site that pre-fills
-    /// `latency_ticks` / `instance_id`.
+    /// Push an observation of an op kind and flags, the shape the
+    /// primitives' push sites have. The `Observation` is built only inside
+    /// the `#[cold]` body, so the caller's hot path is one relaxed load and
+    /// a predicted branch. [`push`](Self::push) is for a site that fills
+    /// `latency_ticks` or `instance_id` itself.
     #[inline(always)]
     pub fn push_op(&self, op_kind: u16, flags: u16) -> bool {
         if ARMED_COUNT.load(Ordering::Relaxed) == 0 {

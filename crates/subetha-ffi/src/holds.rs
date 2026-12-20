@@ -1,20 +1,17 @@
-//! The slot table behind every hold a caller takes and gives back: a
-//! lock's read or write hold, a semaphore's permit, an epoch pin, an
-//! epoch ticket.
+//! The slot table behind every hold a caller takes and gives back: an
+//! epoch pin, an epoch ticket, a waker park.
 //!
 //! # Why these are not handles
 //!
 //! A handle is the right shape for a ring or a map, made once and closed
-//! at the end of a run. It is the wrong shape for a lock, taken and given
-//! back in a loop, and the cost is not small: issuing one allocates on
-//! the heap and takes two mutexes, closing one takes a third and runs a
-//! process-wide barrier to prove no call is inside it. Measured on the
-//! lock, that is about 563 ns against 3 ns of direct work, where every
-//! other family in the ABI pays about 22 ns of boundary.
+//! at the end of a run. It is the wrong shape for a hold taken and given
+//! back in a loop: issuing one allocates on the heap and serializes on
+//! the handle table's issue claim, and closing one serializes there again
+//! and runs a process-wide barrier to prove no call is inside it.
 //!
 //! A token costs a compare-exchange each way and allocates nothing. What
 //! it must not cost is the guarantee the handle gave: a handle refused a
-//! double close exactly, and a caller that unlocks twice must still be
+//! double close exactly, and a caller that releases twice must still be
 //! refused rather than releasing a hold someone else is relying on.
 //!
 //! # How a token stays exact
@@ -28,27 +25,26 @@
 //!
 //! # Why it grows
 //!
-//! Some of the primitives beneath cap what a table would need - one
-//! writer, `max_permits` permits, the epoch table's pin capacity - and
-//! some do not: a read lock counts its readers and sets no ceiling. A
-//! fixed table would therefore invent a limit that is not the lock's, and
-//! refusing a read a caller is entitled to is a worse failure than the
-//! cost this exists to remove.
+//! The primitive beneath caps what a table needs - the epoch table's pin
+//! and ticket capacity, the waker's slot count - at a number a process
+//! rarely approaches, so a table starts at one block and grows toward
+//! that ceiling as holds stand at once.
 //!
-//! So it grows, in blocks that are appended and never moved. A token
+//! It grows in blocks that are appended and never moved. A token
 //! names an absolute slot index, and appending leaves every existing
 //! index meaning what it did, so a hold taken before a growth is
 //! unaffected by one. Nothing is copied, which matters because copying a
 //! slot's word while another thread was mid-compare-exchange on it would
-//! lose that claim. Growth takes a lock and claiming does not; growth
+//! lose that claim. Growth serializes on `growing` and claiming a slot
+//! does not; growth
 //! happens at most once per doubling of the high-water mark of concurrent
 //! holds, so a steady state never reaches it.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use subetha_core::SwapCell;
+use subetha_cxc::claim::Claim;
 
 /// A slot's word: the generation in the high half, and in the low half
 /// the kind the hold was taken as, with bit 0 saying it is claimed.
@@ -90,9 +86,9 @@ fn word(generation: u32, kind: u32, claimed: bool) -> u64 {
 /// a plausible member of the other family.
 pub(crate) const TOKEN_TAG: u64 = 1 << 63;
 
-/// Bit 62 belongs to the family that issued the token; the lock says read
-/// or write with it. The slot index has the thirty bits below that, and a
-/// table refuses to grow past `MAX_SLOTS` rather than wrap into them.
+/// Bit 62 is left to the family that issued the token. The slot index has
+/// the thirty bits below that, and a table refuses to grow past
+/// `MAX_SLOTS` rather than wrap into them.
 pub(crate) const MAX_SLOTS: usize = 1 << 30;
 const SLOT_SHIFT: u32 = 32;
 const SLOT_MASK: u64 = ((MAX_SLOTS as u64) - 1) << SLOT_SHIFT;
@@ -148,14 +144,10 @@ const BLOCK: usize = 64;
 pub(crate) struct HoldTable {
     blocks: SwapCell<Vec<Arc<Box<[AtomicU64]>>>>,
     /// Serializes growth. Claiming and releasing never take it.
-    growing: Mutex<()>,
-    /// The most slots this table may ever hold, when the primitive
-    /// beneath has a limit of its own - one writer, `max_permits`
-    /// permits, the epoch table's pin capacity. `None` where it has none,
-    /// as a read lock does: it counts its readers and sets no ceiling, so
-    /// a table that stopped growing would refuse a read the lock itself
-    /// would have allowed.
-    ceiling: Option<usize>,
+    growing: Claim<()>,
+    /// The most slots this table may ever hold: the limit of the primitive
+    /// beneath, such as the epoch table's pin capacity.
+    ceiling: usize,
     /// Where the next claim starts looking. Only a hint: a claim is
     /// correct from any starting point, and this keeps a table whose
     /// early slots are held from walking them every time.
@@ -178,31 +170,21 @@ impl HoldTable {
     /// once. It never grows past `ceiling`, because reaching it means the
     /// primitive would have refused anyway.
     pub(crate) fn bounded(ceiling: usize) -> Self {
-        Self::build(Some(ceiling.max(1)))
-    }
-
-    /// A table for a primitive that sets no such limit, which grows to
-    /// whatever the caller actually holds at once.
-    pub(crate) fn unbounded() -> Self {
-        Self::build(None)
-    }
-
-    fn build(ceiling: Option<usize>) -> Self {
         Self {
             blocks: SwapCell::new(vec![fresh_block()]),
-            growing: Mutex::new(()),
-            ceiling,
+            growing: Claim::new(()),
+            ceiling: ceiling.max(1),
             hint: AtomicUsize::new(0),
         }
     }
 
-    /// Slots a caller may hold at once: the primitive's own ceiling when
-    /// it has one, and otherwise what the table has grown to, which is
-    /// the high-water mark of concurrent holds rounded up to a block.
+    /// Slots a caller may hold at once before the table grows again: what
+    /// it has grown to, which is the high-water mark of concurrent holds
+    /// rounded up to a block, and never more than the ceiling.
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         let len = self.blocks.load().len() * BLOCK;
-        self.ceiling.map_or(len, |c| c.min(len))
+        self.ceiling.min(len)
     }
 
     /// Holds outstanding right now. A diagnostic: it races every claim
@@ -216,17 +198,17 @@ impl HoldTable {
             .count()
     }
 
-    /// Take a slot for a hold of `kind`, or `None` when a bounded table
-    /// is at its ceiling - which means the primitive beneath is at its
-    /// own limit and would have refused too.
+    /// Take a slot for a hold of `kind`, or `None` when the table is at
+    /// its ceiling - which means the primitive beneath is at its own limit
+    /// and would have refused too.
     pub(crate) fn claim(&self, kind: u32) -> Option<u64> {
         loop {
             let blocks = self.blocks.load();
             let len = blocks.len() * BLOCK;
             // A block holds sixty-four slots however small the ceiling
             // is, so the ceiling bounds the scan: a table built for one
-            // writer offers one slot, not a block's worth.
-            let usable = self.ceiling.map_or(len, |c| c.min(len));
+            // hold offers one slot, not a block's worth.
+            let usable = self.ceiling.min(len);
             let start = self.hint.load(Ordering::Relaxed) % usable;
             for step in 0..usable {
                 let i = (start + step) % usable;
@@ -250,9 +232,7 @@ impl HoldTable {
                     }
                 }
             }
-            if let Some(ceiling) = self.ceiling
-                && len >= ceiling
-            {
+            if len >= self.ceiling {
                 return None;
             }
             // A token carries the slot index in thirty bits, so growing
@@ -268,7 +248,7 @@ impl HoldTable {
     /// was scanning. `seen` is the length that was full, so a table that
     /// has grown since is left alone and the caller rescans it.
     fn grow(&self, seen: usize) {
-        let _serialized = self.growing.lock();
+        let _serialized = self.growing.claim();
         let blocks = self.blocks.load_full();
         if blocks.len() * BLOCK > seen {
             return;
@@ -324,9 +304,9 @@ impl HoldTable {
     ///
     /// A handle being destroyed with holds outstanding is what this is
     /// for. The primitive beneath outlives nothing here: dropping the
-    /// object drops the lock or the semaphore with it, so a hold nobody
-    /// gave back would leave the file saying it is held with nothing left
-    /// able to release it - a wedge every other process would see. The
+    /// object drops the primitive with it, so a hold nobody gave back
+    /// would leave the file saying it is held with nothing left able to
+    /// release it - a slot every other process would see taken. The
     /// caller gives each one back before it lets the primitive go.
     /// Each entry is the slot's index and what it was held as: the index
     /// because a caller may keep state of its own beside the table, keyed
@@ -436,9 +416,9 @@ mod tests {
         assert_eq!(table.release(second), Ok(1), "the live token still works");
     }
 
-    /// A bounded table stops at the ceiling the primitive gave it: one
-    /// writer means one hold, and the refusal stands in for a refusal the
-    /// lock itself would have made.
+    /// A table stops at the ceiling the primitive gave it: a ceiling of one
+    /// means one hold, and the refusal stands in for a refusal the
+    /// primitive itself would have made.
     #[test]
     fn a_bounded_table_stops_at_its_ceiling() {
         let table = HoldTable::bounded(1);
@@ -448,18 +428,19 @@ mod tests {
         assert!(table.claim(7).is_some(), "and hands it out again");
     }
 
-    /// An unbounded table grows instead of refusing, because a read lock
-    /// counts its readers and sets no ceiling - a table that stopped
-    /// would refuse a read the lock itself allows.
+    /// A table with a ceiling past one block grows block by block instead
+    /// of refusing, and stops at the ceiling.
     #[test]
-    fn an_unbounded_table_grows_past_a_block_and_keeps_every_token_good() {
-        let table = HoldTable::unbounded();
+    fn a_table_grows_past_a_block_up_to_its_ceiling_and_keeps_every_token_good() {
+        let table = HoldTable::bounded(3 * BLOCK);
         let first_capacity = table.capacity();
+        assert_eq!(first_capacity, BLOCK, "it starts at one block");
         let mut held = Vec::new();
-        for _ in 0..first_capacity * 3 {
-            held.push(table.claim(1).expect("an unbounded table never refuses"));
+        for _ in 0..3 * BLOCK {
+            held.push(table.claim(1).expect("a table below its ceiling never refuses"));
         }
         assert!(table.capacity() > first_capacity, "it grew rather than refusing");
+        assert!(table.claim(1).is_none(), "and stops at its ceiling");
         assert_eq!(table.live(), held.len());
         // Tokens taken before a growth still name their own slots: the
         // blocks were appended, so no index changed meaning.

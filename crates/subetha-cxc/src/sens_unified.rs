@@ -20,13 +20,16 @@
 //!    cannot provision enough and its goodput collapses; RS's `r` has no such
 //!    ceiling (`k + r <= 256`).
 //!
-//! The crossover sits at roughly **22-25% loss** when both codes are provisioned
+//! The crossover sits at roughly **15% loss** when both codes are provisioned
 //! for the loss level (RLC's flow window sized to the path BDP, RS's parity
-//! provisioned per loss). It is lower on a high-RTT path because RLC's rate-law
-//! margin grows with the round trip and drives the code to its redundancy
-//! ceiling at a lower loss. The loss-driven switch moves up to RS at the
-//! crossover (~23.5%, `q8 = 60`) and back down to RLC at ~12% (a wide hysteresis
-//! band, so a loss level hovering at the boundary does not flap). A persistent
+//! covering the loss; [`CROSSOVER_LOSS_Q8`](crate::sens_unified::CROSSOVER_LOSS_Q8)).
+//! It is lower on a high-RTT path because RLC's rate-law margin grows with the
+//! round trip and drives the code to its redundancy ceiling at a lower loss.
+//! The default policy
+//! ([`CodePolicy::default_auto`](crate::sens_unified::CodePolicy::default_auto))
+//! moves up to RS at the crossover (~15%,
+//! `q8 = 38`) and back down to RLC at ~10% (`q8 = 26`), a hysteresis band so a
+//! loss level hovering at the boundary does not flap. A persistent
 //! RLC flow-block escapes to RS on its own, the backstop for a path whose
 //! crossover sits below the threshold, where RLC would stall before the loss
 //! reading crosses it.
@@ -105,8 +108,7 @@ impl CodePolicy {
 /// where block-RS overtakes sliding-window RLC: ~15% (38/256). RS provisions
 /// parity to cover the loss (Encoder::set_parity_covering) and then wins both
 /// throughput and bounded tail latency from ~15% up; RLC keeps the low-loss
-/// edge (lower TTFD / median, incremental delivery). The earlier 23.5% pin was
-/// measured against RS capped at r=8 (33% recovery), which understated RS.
+/// edge (lower TTFD / median, incremental delivery).
 pub const CROSSOVER_LOSS_Q8: u8 = 38;
 
 /// Immediate-up / conservative-down controller that turns a stream of fed-back
@@ -724,7 +726,7 @@ fn spawn_demux(
                         None => peers.push((from, Instant::now())),
                     }
                     // A path challenge is a verbatim echo needing no session
-                    // state, so it is answered here at wire latency and kept
+                    // state, so it is replied to here at wire latency and kept
                     // out of the queue: admission completes in one round trip
                     // whatever the pump's cadence, and a challenge burst
                     // cannot pile ahead of control frames in FIFO order.
@@ -1347,7 +1349,7 @@ impl UnifiedSensSender {
     }
 
     /// `(last NAK received, last block id stamped on a retransmit)` for the
-    /// block-RS sender - what it is answering and emitting at this moment.
+    /// block-RS sender - what it is serving and emitting at this moment.
     pub fn rs_last_nak_and_retx(&self) -> (Option<u32>, Option<u32>) {
         self.rs.last_nak_and_retx()
     }
@@ -2405,7 +2407,7 @@ impl UnifiedSensReceiver {
 
     /// Path-validation timeouts, summed over every RLC session. A
     /// count climbing without bound is a session re-challenging an
-    /// address that never answers inside the window.
+    /// address that never replies inside the window.
     pub fn rlc_path_validation_failures(&self) -> u64 {
         self.rlc.path_validation_failures()
     }
@@ -2930,9 +2932,11 @@ mod tests {
     }
 
     /// poll() must return promptly whether or not traffic is flowing: a mesh
-    /// consumer polls one receiver per node in a loop, and a poll that blocks
-    /// for seconds starves every other duty on that loop. Measured on a
-    /// four-node mesh: a strict 1Hz log printed ~6 samples in ~40s.
+    /// consumer polls one receiver per node in a loop, and a poll that runs
+    /// for seconds starves every other duty on that loop. Each poll stays
+    /// under 500 ms of the thread's processor time, which descheduling does
+    /// not add to, and under 5 s of wall time, which a poll that waits
+    /// would pass.
     #[test]
     fn unified_poll_returns_promptly_under_sparse_traffic() {
         let sym = 64usize;
@@ -2956,19 +2960,17 @@ mod tests {
         let mut senders = Vec::new();
         for p in 0..3u64 {
             let released = std::sync::Arc::clone(&released);
-            senders.push(std::thread::spawn(move || {
+            senders.push(std::thread::spawn(move || -> Result<(), String> {
                 let mut send = UnifiedSensSender::connect("0.0.0.0:0", addr, cfg).unwrap();
                 let buf = vec![7u8; 8];
                 std::thread::sleep(Duration::from_millis(150 * p));
                 let n = if p == 1 { 2 } else { 8 };
-                for _ in 0..n {
-                    if send.send_item(&buf).is_err() {
-                        break;
-                    }
+                for i in 0..n {
+                    send.send_item(&buf).map_err(|e| format!("send {i}: {e}"))?;
                     std::thread::sleep(Duration::from_millis(400));
                 }
                 if p == 1 {
-                    return;
+                    return Ok(());
                 }
                 // Park until the test releases the senders, for up to 20 s.
                 let until = std::time::Instant::now() + Duration::from_secs(20);
@@ -2979,27 +2981,46 @@ mod tests {
                     }
                     std::thread::park_timeout(until - now);
                 }
+                Ok(())
             }));
         }
 
+        let cpu = || crate::wait_calibration::thread_cpu().expect("this platform reports a thread's processor time");
         let mut recv = recv;
-        let mut worst = Duration::ZERO;
+        let mut worst_cpu = Duration::ZERO;
+        let mut worst_wall = Duration::ZERO;
+        let mut poll_failures = Vec::new();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(6) {
+            let ran = cpu();
             let t = Instant::now();
-            recv.poll().ok();
-            worst = worst.max(t.elapsed());
+            if let Err(e) = recv.poll() {
+                poll_failures.push(e.to_string());
+            }
+            worst_wall = worst_wall.max(t.elapsed());
+            worst_cpu = worst_cpu.max(cpu().saturating_sub(ran));
         }
         released.store(true, std::sync::atomic::Ordering::Release);
         for sender in &senders {
             sender.thread().unpark();
         }
-        for s in senders {
-            s.join().ok();
+        let mut sender_failures = Vec::new();
+        for (p, s) in senders.into_iter().enumerate() {
+            match s.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => sender_failures.push(format!("peer {p}: {e}")),
+                Err(panic) => sender_failures.push(format!("peer {p} panicked: {panic:?}")),
+            }
         }
+        assert!(poll_failures.is_empty(), "{} polls failed, the first: {:?}", poll_failures.len(), poll_failures.first());
+        assert!(sender_failures.is_empty(), "senders failed: {sender_failures:?}");
         assert!(
-            worst < Duration::from_millis(500),
-            "a single poll() blocked for {worst:?} under sparse traffic",
+            worst_cpu < Duration::from_millis(500),
+            "a single poll() ran {worst_cpu:?} of processor time under sparse traffic",
+        );
+        assert!(
+            worst_wall < Duration::from_secs(5),
+            "a single poll() took {worst_wall:?} of wall time under sparse traffic",
         );
     }
 
@@ -3009,7 +3030,8 @@ mod tests {
     ///
     /// Combines what the other multi-peer tests each cover separately: the
     /// demux socket, sparse traffic that lets the receiver's timers run between
-    /// frames, and a peer that stops.
+    /// frames, and a peer that stops. A failure names what each sender did,
+    /// which peers' items came under each tag, and every failed poll.
     #[test]
     fn unified_three_sparse_peers_survive_one_going_silent() {
         use std::sync::mpsc;
@@ -3035,29 +3057,44 @@ mod tests {
         let rh = std::thread::spawn(move || {
             let mut recv = recv;
             let mut got: Vec<(u64, u64)> = Vec::new();
+            let mut failed_polls = 0usize;
+            let mut first_failure = None;
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(15) && stop_rx.try_recv().is_err() {
-                let batch: Vec<(u64, Vec<u8>)> = recv.poll_from().unwrap_or_default();
-                for (tag, it) in batch {
-                    let mut s = [0u8; 8];
-                    s.copy_from_slice(&it[..8]);
-                    let v = u64::from_le_bytes(s);
-                    got.push((tag, v));
+                match recv.poll_from() {
+                    Ok(batch) => {
+                        for (tag, it) in batch {
+                            let mut s = [0u8; 8];
+                            s.copy_from_slice(&it[..8]);
+                            got.push((tag, u64::from_le_bytes(s)));
+                        }
+                    }
+                    Err(e) => {
+                        failed_polls += 1;
+                        if first_failure.is_none() {
+                            first_failure = Some(format!("{e:?}"));
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            got
+            (got, failed_polls, first_failure)
         });
 
         let mut handles = Vec::new();
         for p in 0..peers {
             handles.push(std::thread::spawn(move || {
-                let mut send = UnifiedSensSender::connect("0.0.0.0:0", addr, cfg).unwrap();
+                let mut send = match UnifiedSensSender::connect("0.0.0.0:0", addr, cfg) {
+                    Ok(send) => send,
+                    Err(e) => return format!("peer {p}: connect failed: {e:?}"),
+                };
                 let mut buf = vec![0u8; 8];
                 let n = if p == 2 { silent_after } else { rounds };
+                let mut outcome = format!("peer {p}: sent all {n}");
                 for i in 0..n {
                     buf[..8].copy_from_slice(&((p << 56) | i).to_le_bytes());
-                    if send.send_item(&buf).is_err() {
+                    if let Err(e) = send.send_item(&buf) {
+                        outcome = format!("peer {p}: send {i} of {n} failed: {e:?}");
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(300));
@@ -3065,16 +3102,29 @@ mod tests {
                 if p != 2 {
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                send.finish().ok();
+                format!("{outcome}; finish {:?}", send.finish())
             }));
         }
-        for h in handles {
-            h.join().ok();
-        }
-        stop_tx.send(()).ok();
-        let got: Vec<(u64, u64)> = rh.join().expect("collector thread");
+        let senders: Vec<String> = handles
+            .into_iter()
+            .map(|h| match h.join() {
+                Ok(outcome) => outcome,
+                Err(panic) => match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
+                    (Some(text), _) => format!("a sender panicked: {text}"),
+                    (None, Some(text)) => format!("a sender panicked: {text}"),
+                    (None, None) => "a sender panicked".to_string(),
+                },
+            })
+            .collect();
+        // A collector that ran its 15 s out has dropped its end already.
+        let collector_ran_out = stop_tx.send(()).is_err();
+        let (got, failed_polls, first_failure) = rh.join().expect("collector thread");
 
-        let tags: std::collections::BTreeSet<u64> = got.iter().map(|(t, _)| *t).collect();
+        let mut peers_by_tag: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        for &(tag, v) in &got {
+            peers_by_tag.entry(tag).or_default().insert(v >> 56);
+        }
         for p in 0..2u64 {
             let mine: Vec<u64> = got
                 .iter()
@@ -3084,8 +3134,9 @@ mod tests {
             assert_eq!(
                 mine,
                 (0..rounds).collect::<Vec<_>>(),
-                "surviving peer {p} stopped being delivered; got {} of {rounds}, \
-                 tags seen {tags:?}",
+                "surviving peer {p} stopped being delivered; got {} of {rounds}; peers by tag {peers_by_tag:?}; \
+                 senders {senders:?}; {failed_polls} polls failed, the first {first_failure:?}; \
+                 the collector ran out its time: {collector_ran_out}",
                 mine.len(),
             );
         }
@@ -3194,6 +3245,63 @@ mod tests {
             "an idle-but-live reader reported {stale:?} of staleness",
         );
         assert_eq!(recv.demux_errors(), Some(0), "no socket errors expected");
+    }
+
+    /// One sender pinned to block-RS hands two whole groups to a receiver
+    /// polled while the sender is never driven again, as Python's
+    /// test_a_link_can_be_pinned_to_the_block_code does, with its 256-byte
+    /// items on the 258-byte symbol its binding lays out: every item comes
+    /// back, in order.
+    #[test]
+    fn a_lone_block_rs_sender_delivers_two_groups_without_being_driven() {
+        let mut cfg = UnifiedConfig::new(258);
+        cfg.policy = CodePolicy::ForceRs;
+        let mut recv = UnifiedSensReceiver::bind("127.0.0.1:0", cfg).unwrap();
+        let addr = recv.local_addr().unwrap();
+        let mut send = UnifiedSensSender::connect("127.0.0.1:0", addr, cfg).unwrap();
+        let sent: Vec<Vec<u8>> = (0..16u8).map(|n| vec![n; 256]).collect();
+        for item in &sent {
+            send.send_item(item).expect("a send");
+        }
+        let mut got = Vec::new();
+        let mut failed_polls = Vec::new();
+        let mut most_stale = Duration::ZERO;
+        let start = Instant::now();
+        while got.len() < sent.len() && start.elapsed() < Duration::from_secs(2) {
+            match recv.poll() {
+                Ok(batch) => got.extend(batch),
+                Err(e) => failed_polls.push(e.to_string()),
+            }
+            if let Some(stale) = recv.demux_stale_for() {
+                most_stale = most_stale.max(stale);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let by_bound = got.len();
+        let bound_elapsed = start.elapsed();
+        let probe_at_bound = recv.demux_probe();
+        let stale_at_bound = recv.demux_stale_for();
+        // Past the bound the receiver is polled on, so a failure says
+        // whether the items came late or never came.
+        while got.len() < sent.len() && start.elapsed() < Duration::from_secs(20) {
+            match recv.poll() {
+                Ok(batch) => got.extend(batch),
+                Err(e) => failed_polls.push(e.to_string()),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let all_by = (got.len() == sent.len()).then(|| start.elapsed());
+        assert_eq!(
+            by_bound,
+            sent.len(),
+            "{by_bound} of {} items in {bound_elapsed:?}, all of them by {all_by:?}; the sender's datagrams (sent, received) {:?}; failed polls {failed_polls:?}; the reader's demux (iterations, received, would block, routed) at the bound {probe_at_bound:?}, its staleness then {stale_at_bound:?} and at most {most_stale:?} while polled; demux errors {:?}; unroutable {:?}; pending admissions {:?}",
+            sent.len(),
+            send.raw_sent_recv(),
+            recv.demux_errors(),
+            recv.demux_unroutable(),
+            recv.rs_pending_admissions(),
+        );
+        assert_eq!(got, sent, "every item comes back, in order");
     }
 
     /// Three peers through the unified endpoint on block-RS. Two is not enough
@@ -3737,13 +3845,15 @@ mod tests {
     /// at each `(index, code)` in `switches`, the receiver dropping `loss`
     /// percent of what reaches its demux. Every item is delivered exactly
     /// once and in order across every switch, the sender's final drain is
-    /// acked, and the receiver counts exactly the switches forced. Exercises
+    /// acked, and the receiver's switch count lies between the forced count
+    /// and the sender's. Exercises
     /// the demux sockets, the drain barrier, the CODE_SWITCH frame and the
     /// receiver's boundary merge end to end.
     ///
-    /// The loss sits below the automatic policy's up threshold, and a forced
-    /// move to RS latches the controller against the down move, so the
-    /// switches the receiver counts are the ones forced here and no other.
+    /// The receiver follows every forced switch and no switch the sender did
+    /// not make. The injected loss sits below the automatic policy's up
+    /// threshold, but a loaded host's own drops can carry the measured loss
+    /// over it, so the sender's controller may add a switch of its own.
     fn forced_switch_round_trip(loss: u32, switches: &[(u64, SensCode)]) {
         use std::sync::mpsc;
         let sym = 64usize;
@@ -3783,7 +3893,8 @@ mod tests {
                     std::thread::sleep(Duration::from_micros(200));
                 }
             }
-            tx.send((got, recv.switches())).expect("the test thread is waiting for the receiver");
+            tx.send((got, recv.switches(), recv.active_code()))
+                .expect("the test thread is waiting for the receiver");
         });
 
         // The loss is the receiver's to inject; the sender sees a clean
@@ -3811,13 +3922,20 @@ mod tests {
         sender_done.store(true, std::sync::atomic::Ordering::Release);
         assert!(acked, "the sender's final drain was acked at {loss}% loss");
 
-        let (got, rswitches) = rx.recv_timeout(Duration::from_secs(70)).unwrap();
+        let (got, rswitches, ractive) = rx.recv_timeout(Duration::from_secs(70)).unwrap();
         rh.join().expect("the receiver thread finishes");
         assert_eq!(got.len() as u64, n, "every item delivered exactly once at {loss}% loss");
         for (i, &v) in got.iter().enumerate() {
             assert_eq!(v, i as u64, "delivery in order across the switches at index {i}, {loss}% loss");
         }
-        assert_eq!(rswitches, switches.len() as u64, "the receiver followed every forced switch and no other");
+        let forced = switches.len() as u64;
+        let made = send.switches();
+        assert!(
+            forced <= rswitches && rswitches <= made,
+            "the receiver followed {rswitches} switches where {forced} were forced and the sender made {made}; \
+             the sender ends on {:?}, the receiver on {ractive:?}",
+            send.active_code(),
+        );
     }
 
     /// The RLC -> RS handover on a clean channel: the boundary is reached

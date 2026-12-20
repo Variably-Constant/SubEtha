@@ -70,13 +70,37 @@ use crate::shared_ring::{RingError, SharedRing, PAYLOAD_BYTES};
 /// u64 bitmap).
 pub const MAX_PRIORITIES: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum FanoutError {
     Ring(RingError),
     Atomic(SharedAtomicError),
     PriorityOutOfBounds,
     NPrioritiesOutOfBounds,
     Empty,
+}
+
+impl std::fmt::Display for FanoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ring(e) => write!(f, "priority ring: {e}"),
+            Self::Atomic(e) => write!(f, "priority bitmap: {e}"),
+            Self::PriorityOutOfBounds => write!(f, "the priority is not below the priority count"),
+            Self::NPrioritiesOutOfBounds => {
+                write!(f, "the priority count must be 1 to {MAX_PRIORITIES}")
+            }
+            Self::Empty => write!(f, "every priority ring is empty"),
+        }
+    }
+}
+
+impl std::error::Error for FanoutError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ring(e) => Some(e),
+            Self::Atomic(e) => Some(e),
+            Self::PriorityOutOfBounds | Self::NPrioritiesOutOfBounds | Self::Empty => None,
+        }
+    }
 }
 
 impl From<RingError> for FanoutError {
@@ -156,11 +180,7 @@ impl PriorityFanout {
         for i in 0..n_priorities {
             rings.push(Arc::new(SharedRing::open(prio_path(base, i), ring_capacity)?));
         }
-        let bitmap = Arc::new(SharedAtomicU64::open(bitmap_path(base)).map_err(|_| {
-            // First touch may need create if a stale ring file exists; just
-            // surface the atomic error.
-            FanoutError::Atomic(SharedAtomicError::LayoutMismatch)
-        })?);
+        let bitmap = Arc::new(SharedAtomicU64::open(bitmap_path(base))?);
         Ok(Self {
             rings, bitmap, n_priorities,
             header_sidecar: subetha_core::HandshakeHeader::new(),
@@ -384,7 +404,7 @@ mod tests {
         assert_eq!(p1, 1);
         let p0 = f.try_drain_highest(&mut buf).unwrap();
         assert_eq!(p0, 0);
-        assert_eq!(f.try_drain_highest(&mut buf).err(), Some(FanoutError::Empty));
+        assert!(matches!(f.try_drain_highest(&mut buf).err(), Some(FanoutError::Empty)));
         cleanup(&base, 4);
     }
 
@@ -406,10 +426,10 @@ mod tests {
     fn priority_out_of_bounds_rejected() {
         let base = tmp_base("oob");
         let f = PriorityFanout::create(&base, 4, 8).unwrap();
-        assert_eq!(f.submit(4, &payload_of(0)).err(),
-            Some(FanoutError::PriorityOutOfBounds));
-        assert_eq!(f.submit(100, &payload_of(0)).err(),
-            Some(FanoutError::PriorityOutOfBounds));
+        assert!(matches!(f.submit(4, &payload_of(0)).err(),
+            Some(FanoutError::PriorityOutOfBounds)));
+        assert!(matches!(f.submit(100, &payload_of(0)).err(),
+            Some(FanoutError::PriorityOutOfBounds)));
         cleanup(&base, 4);
     }
 
@@ -423,8 +443,8 @@ mod tests {
         f.try_drain_priority(0, &mut buf).unwrap();
         assert_eq!(unpack(&buf), 100);
         // Priority 1 is empty.
-        assert_eq!(f.try_drain_priority(1, &mut buf).err(),
-            Some(FanoutError::Ring(RingError::Empty)));
+        assert!(matches!(f.try_drain_priority(1, &mut buf).err(),
+            Some(FanoutError::Ring(RingError::Empty))));
         // Priority 2 still has the item.
         f.try_drain_priority(2, &mut buf).unwrap();
         assert_eq!(unpack(&buf), 300);
@@ -550,14 +570,14 @@ mod tests {
     #[test]
     fn n_priorities_out_of_bounds_rejected_at_create() {
         let base = tmp_base("oob-create");
-        assert_eq!(
+        assert!(matches!(
             PriorityFanout::create(&base, 0, 8).err(),
             Some(FanoutError::NPrioritiesOutOfBounds),
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             PriorityFanout::create(&base, MAX_PRIORITIES + 1, 8).err(),
             Some(FanoutError::NPrioritiesOutOfBounds),
-        );
+        ));
         // 64 (= MAX_PRIORITIES) is allowed.
         let f = PriorityFanout::create(&base, MAX_PRIORITIES, 4).unwrap();
         assert_eq!(f.n_priorities(), MAX_PRIORITIES);

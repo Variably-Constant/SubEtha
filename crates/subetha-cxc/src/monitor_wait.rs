@@ -22,6 +22,11 @@
 //!   cross-process wake that needs no kernel object; past the
 //!   budget a cross-process waiter parks on a named event instead.
 //!
+//! Where `UMWAIT` does not hold, as under IA32_MCU_OPT_CTRL.IGN_UMONITOR,
+//! but `TPAUSE` does, the tier pauses in `TPAUSE` slices, each as long as
+//! the phase has run, and checks the line between them: the store still
+//! wakes the waiter for free, at the end of the slice it lands in.
+//!
 //! What it is not: a park. `MWAITX` / `UMWAIT` hold the core in a
 //! shallow sleep state with a hardware deadline; the OS cannot
 //! schedule other work there. The tier therefore takes a bounded
@@ -44,8 +49,11 @@
 //!   `EDX:EAX` = absolute TSC deadline; wakes on monitored store,
 //!   deadline, or the OS's `IA32_UMWAIT_CONTROL` cap (CF set).
 //! - Detection: MWAITX = CPUID `0x8000_0001` ECX bit 29 (AMD);
-//!   WAITPKG = CPUID `7.0` ECX bit 5 (Intel Tiger Lake+ / Sapphire
-//!   Rapids+, AMD Zen 5+).
+//!   WAITPKG = CPUID `7.0` ECX bit 5 (Intel's Elkhart Lake and Jasper
+//!   Lake Atoms, Alder Lake+ client parts and Sapphire Rapids+ Xeons;
+//!   no AMD part through Zen 5), and its instructions running in a
+//!   one-time trial, since a hypervisor can report the bit without
+//!   enabling them.
 //!
 //! Both waits can wake spuriously (interrupts trip monitors), so
 //! the loop re-arms until the value changes or the budget expires.
@@ -60,6 +68,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::ordering::read_tsc;
 use crate::wait_instr::{MwaitxHint, UserWait};
 use crate::wait_plan::{MonitorFamily, MonitorPhase};
@@ -73,7 +82,7 @@ pub const DEFAULT_MONITOR_BUDGET_CYCLES: u64 = 90_000;
 /// Which monitor-wait instruction family this host runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorWaitKind {
-    /// Intel WAITPKG: `UMONITOR` / `UMWAIT` (also AMD Zen 5+).
+    /// Intel WAITPKG: `UMONITOR` / `UMWAIT`.
     /// Preferred when both families exist: the deadline is an
     /// absolute TSC value (no u32 clamp) and the C-state hint is
     /// explicit.
@@ -95,6 +104,10 @@ pub enum MonitorWaitKind {
 struct MonitorConfig {
     kind: Option<MonitorWaitKind>,
     budget_cycles: u64,
+    /// Whether `UMWAIT` and `TPAUSE` waited out their deadlines here; both
+    /// false where the kind is not WAITPKG.
+    umwait_holds: bool,
+    tpause_holds: bool,
 }
 
 fn config() -> &'static MonitorConfig {
@@ -106,21 +119,92 @@ fn config() -> &'static MonitorConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(default_budget_cycles);
-        MonitorConfig {
-            kind: if disabled { None } else { detect_kind() },
-            budget_cycles,
-        }
+        let kind = if disabled { None } else { detect_kind() };
+        let (umwait_holds, tpause_holds) = match kind {
+            Some(MonitorWaitKind::Waitpkg) => waitpkg_holds(),
+            _ => (false, false),
+        };
+        MonitorConfig { kind, budget_cycles, umwait_holds, tpause_holds }
     })
+}
+
+/// Whether `UMWAIT` sleeps to its deadline on this host. Under
+/// IA32_MCU_OPT_CTRL.IGN_UMONITOR, the default on Sapphire Rapids,
+/// Emerald Rapids, Sierra Forest and Granite Rapids, `UMONITOR` arms
+/// nothing and `UMWAIT` returns at once. False where the family is not
+/// WAITPKG.
+pub fn umwait_holds() -> bool {
+    config().umwait_holds
+}
+
+/// Whether `TPAUSE` sleeps to its deadline on this host, which
+/// IGN_UMONITOR does not change. False where the family is not WAITPKG.
+pub fn tpause_holds() -> bool {
+    config().tpause_holds
+}
+
+/// Whether `UMWAIT` and `TPAUSE` each wait out a deadline here.
+#[cfg(target_arch = "x86_64")]
+fn waitpkg_holds() -> (bool, bool) {
+    use crate::wait_instr::Waitpkg;
+    let Some(token) = Waitpkg::on_this_host() else {
+        return (false, false);
+    };
+    let line = std::sync::atomic::AtomicU64::new(0);
+    let umwait = holds_by_wait_length(|deadline| {
+        token.wait(&line, || true, UserWait::C01, deadline);
+    });
+    let tpause = holds_by_wait_length(|deadline| {
+        token.pause(UserWait::C01, deadline);
+    });
+    (umwait, tpause)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn waitpkg_holds() -> (bool, bool) {
+    (false, false)
+}
+
+/// Whether `wait`, given absolute TSC deadlines, waits them out, judged by
+/// the length of real waits: requests of 2^0, 2^1, ... cycles ahead, as the
+/// calibration's sweep makes, each the median of its reads, up to the first
+/// request longer than every shorter one took. A timer that holds waits that
+/// request out in full; one that returns at once cannot reach it.
+#[cfg(target_arch = "x86_64")]
+fn holds_by_wait_length(wait: impl Fn(u64)) -> bool {
+    use crate::wait_calibration::{SWEEP_READS, SWEEP_TOP};
+    let median_of = |request: u64| {
+        let mut took = [0u64; SWEEP_READS];
+        for read in &mut took {
+            let first = read_tsc();
+            wait(first.wrapping_add(request));
+            *read = read_tsc().wrapping_sub(first);
+        }
+        took.sort_unstable();
+        took[SWEEP_READS / 2]
+    };
+    let mut longest = median_of(1);
+    for power in 1..=SWEEP_TOP {
+        let request = 1u64 << power;
+        let took = median_of(request);
+        if request > longest {
+            return took >= request;
+        }
+        longest = longest.max(took);
+    }
+    false
 }
 
 /// The monitor-wait family available on this host (`None` when the
 /// CPU exposes neither, when the build target is not x86_64, or
 /// when `SUBETHA_NO_MONITOR_WAIT=1`). Cached after the first call.
 ///
-/// Detection is CPUID-trusting: a hypervisor that cannot virtualize
-/// the instructions hides the feature bit, and one that advertises
-/// it must back it. The env kill switch is the escape hatch for a
-/// host that lies.
+/// Detection reads CPUID. A hypervisor can report WAITPKG without
+/// enabling it for its guest, so WAITPKG is taken only where its
+/// instructions also ran in a one-time trial
+/// ([`Waitpkg::on_this_host`](crate::wait_instr::Waitpkg::on_this_host));
+/// `MWAITX` is taken as CPUID reports it. The env kill switch is the
+/// escape hatch for a host that lies.
 pub fn monitor_wait_kind() -> Option<MonitorWaitKind> {
     config().kind
 }
@@ -129,7 +213,7 @@ pub fn monitor_wait_kind() -> Option<MonitorWaitKind> {
 /// `SUBETHA_MONITOR_WAIT_CYCLES`, or [`DEFAULT_MONITOR_BUDGET_CYCLES`]
 /// (28 us of ticks on aarch64). A calibrated plan's monitor phase has a
 /// length of its own, which
-/// [`active_plan`](crate::wait_active::active_plan) answers.
+/// [`active_plan`](crate::wait_active::active_plan) returns.
 pub fn monitor_wait_budget_cycles() -> u64 {
     config().budget_cycles
 }
@@ -137,15 +221,10 @@ pub fn monitor_wait_budget_cycles() -> u64 {
 #[cfg(target_arch = "x86_64")]
 fn detect_kind() -> Option<MonitorWaitKind> {
     use core::arch::x86_64::__cpuid;
-    // WAITPKG: CPUID 7.0 ECX bit 5. Preferred over MWAITX (see
-    // MonitorWaitKind docs). The max-basic-leaf check guards the
-    // leaf-7 read on ancient parts.
-    let max_basic = core::arch::x86_64::__cpuid_count(0, 0).eax;
-    if max_basic >= 7 {
-        let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
-        if leaf7.ecx & (1 << 5) != 0 {
-            return Some(MonitorWaitKind::Waitpkg);
-        }
+    // WAITPKG, where CPUID reports it and its instructions ran in the
+    // trial. Preferred over MWAITX (see MonitorWaitKind docs).
+    if crate::wait_instr::Waitpkg::on_this_host().is_some() {
+        return Some(MonitorWaitKind::Waitpkg);
     }
     // MWAITX: CPUID 0x8000_0001 ECX bit 29, behind the max
     // extended leaf.
@@ -383,14 +462,16 @@ pub fn monitor_arms_that_did_not_hold() -> u64 {
 }
 
 /// The phase the fixed-budget functions run: `kind` with 0.5.1's states,
-/// C1 for `MWAITX` and C0.1 for `UMWAIT`, one timer unit per TSC cycle,
-/// and no guard floor.
+/// C1 for `MWAITX` and C0.1 for `UMWAIT`, or C0.1 `TPAUSE` slices where
+/// `UMWAIT` does not hold, one timer unit per TSC cycle, and no guard
+/// floor.
 #[cfg_attr(not(any(target_arch = "x86_64", windows)), allow(dead_code))]
 pub(crate) fn fixed_phase(kind: MonitorWaitKind, budget_cycles: u64) -> MonitorPhase {
     MonitorPhase {
         family: match kind {
             MonitorWaitKind::Mwaitx => MonitorFamily::Mwaitx(MwaitxHint::C1),
-            MonitorWaitKind::Waitpkg => MonitorFamily::Waitpkg(UserWait::C01),
+            MonitorWaitKind::Waitpkg if umwait_holds() => MonitorFamily::Waitpkg(UserWait::C01),
+            MonitorWaitKind::Waitpkg => MonitorFamily::Tpause(UserWait::C01),
             MonitorWaitKind::ArmWfe => MonitorFamily::ArmWfe,
         },
         budget_cycles,
@@ -400,7 +481,7 @@ pub(crate) fn fixed_phase(kind: MonitorWaitKind, budget_cycles: u64) -> MonitorP
 }
 
 /// Runs `phase` on `atomic` until its value is no longer `expected` or
-/// the phase's budget is spent, and answers whether the value changed.
+/// the phase's budget is spent, and returns whether the value changed.
 ///
 /// Each arm is re-armed until the deadline, since an interrupt ends an
 /// arm as a store does, and so does a timer that counts faster than the
@@ -408,8 +489,11 @@ pub(crate) fn fixed_phase(kind: MonitorWaitKind, budget_cycles: u64) -> MonitorP
 /// unchanged did not hold: it is counted in
 /// [`monitor_arms_that_did_not_hold`] and the rest of the budget spins. A
 /// remainder shorter than the guard floor spins without arming, since an
-/// arm that short ends within the floor on its timer alone. A family this
-/// host lacks answers `false` at once.
+/// arm that short ends within the floor on its timer alone. A `Tpause`
+/// phase pauses in slices each as long as the phase has run, read from
+/// the TSC after every pause, and checks the value between them; a short
+/// slice is its design, so none counts as not holding. A family this
+/// host lacks returns `false` at once.
 #[cfg_attr(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(unused_variables)
@@ -456,13 +540,14 @@ pub fn run_monitor_phase_u64(
 }
 
 /// The x86_64 phase loop over the line holding `line`. `unchanged`
-/// answers whether the awaited store has still not landed.
+/// returns whether the awaited store has still not landed.
 #[cfg(target_arch = "x86_64")]
 fn run_phase<L>(phase: &MonitorPhase, line: &L, unchanged: impl Fn() -> bool) -> bool {
     use crate::wait_instr::{Monitorx, Waitpkg, Waited};
     use core::num::NonZeroU32;
 
-    let deadline = read_tsc().wrapping_add(phase.budget_cycles);
+    let began = read_tsc();
+    let deadline = began.wrapping_add(phase.budget_cycles);
     // True once `now` has reached the deadline: the difference wraps
     // below i64::MAX exactly then.
     let reached = |now: u64| now.wrapping_sub(deadline) <= i64::MAX as u64;
@@ -507,12 +592,22 @@ fn run_phase<L>(phase: &MonitorPhase, line: &L, unchanged: impl Fn() -> bool) ->
                 };
                 token.wait(line, &unchanged, state, deadline)
             }
+            MonitorFamily::Tpause(state) => {
+                let Some(token) = Waitpkg::on_this_host() else {
+                    return false;
+                };
+                // As long as the phase has run, so a store is seen within
+                // the time the phase has already waited.
+                let ran = start.wrapping_sub(began);
+                token.pause(state, start.wrapping_add(ran.min(remaining)))
+            }
             MonitorFamily::ArmWfe => return false,
         };
         if waited == Waited::AlreadyChanged || !unchanged() {
             return true;
         }
         if let Some(floor) = phase.guard_floor_cycles
+            && !matches!(phase.family, MonitorFamily::Tpause(_))
             && read_tsc().wrapping_sub(start) < floor
         {
             DID_NOT_HOLD.fetch_add(1, Ordering::Relaxed);
@@ -534,6 +629,28 @@ mod tests {
         assert_eq!(first, second, "probe must be stable across calls");
         println!("monitor-wait kind: {first:?}, budget {} cycles",
                  monitor_wait_budget_cycles());
+    }
+
+    /// A wait that runs to its deadline holds, and one that returns at once
+    /// does not, judged by the length of the waits alone.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_wait_holds_when_it_waits_out_its_deadlines() {
+        assert!(holds_by_wait_length(|deadline| {
+            while read_tsc().wrapping_sub(deadline) > i64::MAX as u64 {
+                core::hint::spin_loop();
+            }
+        }));
+        assert!(!holds_by_wait_length(|_| {}));
+    }
+
+    /// Off WAITPKG neither of its waits counts as holding.
+    #[test]
+    fn neither_waitpkg_wait_holds_where_the_family_is_not_waitpkg() {
+        if monitor_wait_kind() != Some(MonitorWaitKind::Waitpkg) {
+            assert!(!umwait_holds());
+            assert!(!tpause_holds());
+        }
     }
 
     #[test]
@@ -567,7 +684,9 @@ mod tests {
         assert!(!changed, "no store happened; must report expiry");
         assert!(elapsed >= Duration::from_micros(500),
                 "expiry must actually wait, got {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2),
+        // The ceiling is past what a loaded host keeps a thread from
+        // running, so only an expiry that never comes trips it.
+        assert!(elapsed < Duration::from_secs(30),
                 "expiry must be bounded, got {elapsed:?}");
     }
 
@@ -583,16 +702,17 @@ mod tests {
             waker_side.store(1, Ordering::Release);
         });
         let t0 = Instant::now();
-        // Budget ~3s at 3GHz.
-        let changed = monitor_wait_u32(&atomic, 0, 9_000_000_000);
+        // Budget ~30 s at 3 GHz, past what a loaded host keeps the storer
+        // thread from running.
+        let changed = monitor_wait_u32(&atomic, 0, 90_000_000_000);
         let elapsed = t0.elapsed();
         h.join().expect("storer thread");
         assert!(changed, "store must wake the monitor waiter");
         // It returned because the value changed, not because the budget
         // ran out. A tighter bound would assert how promptly the OS
-        // schedules the storer thread, which under load is hundreds of
-        // milliseconds and says nothing about the monitor.
-        assert!(elapsed < Duration::from_secs(3),
+        // schedules the storer thread, which under load is seconds and
+        // says nothing about the monitor.
+        assert!(elapsed < Duration::from_secs(30),
                 "wake must beat the spin budget, got {elapsed:?}");
     }
 }

@@ -9,7 +9,7 @@
 //! the future live in an `UnsafeCell` rather than behind a lock.
 //!
 //! Every transition is a read-modify-write on the one word. A wake is
-//! therefore ordered before the poll that answers it, and one poll's
+//! therefore ordered before the poll that serves it, and one poll's
 //! writes to the future before the next poll's reads.
 
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -36,7 +36,7 @@ impl RunState {
     }
 
     /// Takes a task popped from a ready queue to running. The poll that
-    /// follows answers every wake that arrived while the task was queued.
+    /// follows serves every wake that arrived while the task was queued.
     pub(crate) fn start(&self) {
         let was = self.0.swap(RUNNING, Ordering::AcqRel);
         debug_assert_eq!(was, WOKEN, "only a queued task is started");

@@ -179,8 +179,9 @@ scan is a loop rather than a call.
 | `guard.remove(&k)` / `guard.remove_at(&k, died)` | Stamp superseded in the held lane; `KeyInAnotherLane(i)` if it lives elsewhere. |
 
 `LanedError` is `NoFreeLane` / `LaneBusy(usize)` / `KeyAbsent` /
-`KeyInAnotherLane(usize)` / `LayoutMismatch` /
-`Versioned(VersionedError)` / `Epochs(EpochError)` / `Io`.
+`KeyInAnotherLane(usize)` / `LaneOutOfRange { lane, lanes }` /
+`LayoutMismatch(Mismatch)` / `Versioned(VersionedError)` /
+`Epochs(EpochError)` / `Io`.
 
 Dropping a `LaneGuard` releases its lane.
 

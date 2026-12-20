@@ -21,7 +21,7 @@ use subetha_cxc::shared_hyper_log_log::{
 };
 
 use crate::error::{
-    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_RING_LAYOUT_MISMATCH,
+    fail, SUBETHA_E_INVALID_ARGUMENT, SUBETHA_E_RING_IO, SUBETHA_E_LAYOUT_MISMATCH,
     SUBETHA_E_WRONG_KIND, SUBETHA_OK,
 };
 use crate::handle::{subetha_handle, Object, SUBETHA_KIND_HLL};
@@ -62,6 +62,13 @@ pub(crate) struct HllObject {
 }
 
 impl HllObject {
+    /// The sketch as the sidecar observes it.
+    pub(crate) fn adaptive(&self) -> &(dyn subetha_sidecar::AdaptiveInstance + 'static) {
+        &self.sketch
+    }
+}
+
+impl HllObject {
     /// A sketch parks nothing inside a call, so a destroy has nobody to
     /// wake.
     pub(crate) fn interrupt(&self) {}
@@ -73,10 +80,7 @@ fn code_for(e: HLLError) -> i32 {
             SUBETHA_E_INVALID_ARGUMENT,
             format!("precision must be {MIN_PRECISION} to {MAX_PRECISION}"),
         ),
-        HLLError::LayoutMismatch => fail(
-            SUBETHA_E_RING_LAYOUT_MISMATCH,
-            "the sketch on disk was built with another precision",
-        ),
+        e @ HLLError::LayoutMismatch(_) => fail(SUBETHA_E_LAYOUT_MISMATCH, e.to_string()),
         HLLError::IoError(kind) => fail(SUBETHA_E_RING_IO, format!("io error: {kind}")),
     }
 }
@@ -149,7 +153,7 @@ pub unsafe extern "C" fn subetha_hll_create(
 
 /// Attach to a sketch another process created at `path`. The file must
 /// exist and match `precision`, or the answer is
-/// `SUBETHA_E_RING_LAYOUT_MISMATCH`.
+/// `SUBETHA_E_LAYOUT_MISMATCH`.
 ///
 /// # Safety
 /// `path` is a NUL-terminated UTF-8 string; `out` is a valid pointer.

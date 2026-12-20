@@ -3,7 +3,7 @@
 //! then sleep until a wake, the deadline, or a destroy.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use subetha_cxc::cross_process_waker::{CrossProcessWaker, WakerError};
 
@@ -110,26 +110,27 @@ pub(crate) fn wait_until<T>(
     }
 }
 
-/// Run `op` until it succeeds, backing off between tries, for a
-/// primitive that has no waker to park on: the shared lock releases by
-/// clearing a bit and signals nobody. Past the deadline the result is
-/// `SUBETHA_E_TIMEOUT`, and after a destroy `SUBETHA_E_DESTROYED`, so a
-/// caller waiting here is still released when its handle goes.
-///
-/// The backoff spins, then yields, then sleeps in 50-microsecond steps,
-/// which is what the lock's own blocking acquire does. A caller passing
-/// no deadline waits for good, and a holder that died leaves it there:
-/// that is why the entry points over this take a timeout and the
-/// underlying blocking forms are not exposed.
-pub(crate) fn poll_until<T>(
+/// Run `op` until it succeeds, for a primitive whose own blocking call
+/// parks on wakers the ABI cannot reach, and so cannot be woken by a
+/// destroy. `op` blocks for at most the duration it is handed, never more
+/// than `slice`, and reports `would_block` when that passes with nothing
+/// done; the destroy flag is read between slices. Past the deadline the
+/// result is `SUBETHA_E_TIMEOUT` and after a destroy `SUBETHA_E_DESTROYED`.
+/// The first slice runs even when the deadline has already passed, so a
+/// zero timeout still tries once.
+pub(crate) fn slice_until<T>(
     waiting: &Waiting,
+    slice: Duration,
     deadline: Option<Instant>,
     would_block: i32,
-    mut op: impl FnMut() -> Result<T, i32>,
+    mut op: impl FnMut(Duration) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    let mut spins = 0u32;
     loop {
-        match op() {
+        let this_slice = match deadline {
+            None => slice,
+            Some(d) => d.saturating_duration_since(Instant::now()).min(slice),
+        };
+        match op(this_slice) {
             Ok(v) => return Ok(v),
             Err(code) if code == would_block => {}
             Err(code) => return Err(code),
@@ -142,14 +143,6 @@ pub(crate) fn poll_until<T>(
         {
             return Err(fail(SUBETHA_E_TIMEOUT, "the timeout elapsed"));
         }
-        spins += 1;
-        if spins < 32 {
-            std::hint::spin_loop();
-        } else if spins < 256 {
-            std::thread::yield_now();
-        } else {
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
     }
 }
 
@@ -157,29 +150,44 @@ pub(crate) fn poll_until<T>(
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
-    fn a_poll_ends_on_its_deadline_and_on_a_destroy() {
+    fn a_sliced_wait_tries_once_ends_on_its_deadline_and_on_a_destroy() {
         let waiting = Waiting::new();
-        let deadline = Some(Instant::now() + Duration::from_millis(20));
-        let attempts = std::cell::Cell::new(0);
-        let result: Result<(), i32> = poll_until(&waiting, deadline, 7, || {
-            attempts.set(attempts.get() + 1);
+        let slices = std::cell::Cell::new(0);
+        let already_passed = Some(Instant::now());
+        let result: Result<(), i32> = slice_until(&waiting, Duration::from_millis(5), already_passed, 7, |handed| {
+            assert!(handed.is_zero(), "a passed deadline hands an empty slice");
+            slices.set(slices.get() + 1);
             Err(7)
         });
         assert_eq!(result.unwrap_err(), SUBETHA_E_TIMEOUT);
-        assert!(attempts.get() >= 2, "the op is retried before the deadline");
+        assert_eq!(slices.get(), 1, "a zero timeout still tries once");
 
-        // Another code passes straight through rather than being retried.
-        let result: Result<(), i32> = poll_until(&waiting, None, 7, || Err(9));
-        assert_eq!(result.unwrap_err(), 9);
+        let deadline = Some(Instant::now() + Duration::from_millis(30));
+        let slice = Duration::from_millis(5);
+        slices.set(0);
+        let result: Result<(), i32> = slice_until(&waiting, slice, deadline, 7, |handed| {
+            assert!(handed <= slice, "no slice is longer than the one asked for");
+            slices.set(slices.get() + 1);
+            std::thread::sleep(handed);
+            Err(7)
+        });
+        assert_eq!(result.unwrap_err(), SUBETHA_E_TIMEOUT);
+        assert!(slices.get() >= 2, "the wait is cut into slices: {}", slices.get());
 
-        // A destroy releases a caller that would otherwise wait for good.
+        let result: Result<(), i32> = slice_until(&waiting, slice, None, 7, |_| Err(9));
+        assert_eq!(result.unwrap_err(), 9, "another code passes straight through");
+
         let waiting = Arc::new(Waiting::new());
         let waiter = {
             let waiting = Arc::clone(&waiting);
-            std::thread::spawn(move || poll_until::<()>(&waiting, None, 7, || Err(7)))
+            std::thread::spawn(move || {
+                slice_until::<()>(&waiting, Duration::from_millis(5), None, 7, |handed| {
+                    std::thread::sleep(handed);
+                    Err(7)
+                })
+            })
         };
         std::thread::sleep(Duration::from_millis(20));
         waiting.close();

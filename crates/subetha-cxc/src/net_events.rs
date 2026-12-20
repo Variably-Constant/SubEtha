@@ -451,7 +451,7 @@ mod unix_watch {
     unsafe fn set_recv_timeout(fd: i32) {
         let tv = libc::timeval {
             tv_sec: 0,
-            tv_usec: RECV_TIMEOUT_US as libc::suseconds_t,
+            tv_usec: RECV_TIMEOUT_US as _,
         };
         // SAFETY: `tv` is a valid timeval that outlives the call; `fd` is a
         // valid socket.

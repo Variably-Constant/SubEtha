@@ -172,10 +172,91 @@ fn concurrent_mix(c: &mut Criterion) {
     });
 }
 
+// =========================================================
+// entries past 8 bytes of key and value
+// =========================================================
+
+/// Remove a bench's file, saying so when it stays behind.
+fn remove(p: &std::path::Path) {
+    if let Err(e) = std::fs::remove_file(p) {
+        eprintln!("{} stays: {e}", p.display());
+    }
+}
+
+/// One size of entry: reads of present and absent keys, overwrites, and a
+/// new key placed and removed, on a half-full map.
+fn wide_cells<V: Copy + Send + Sync + 'static>(c: &mut Criterion, size: usize, value: V) {
+    const KEYS: u64 = 2048;
+    let p = tmp(&format!("wide-{size}"));
+    let m: SharedHashMap<u64, V> = SharedHashMap::create(&p, 4096).unwrap();
+    for k in 0..KEYS {
+        m.insert(k, value).unwrap();
+    }
+    let mut k = 0u64;
+    c.bench_function(&format!("hashmap.get_{size}/mmf"), |b| {
+        b.iter(|| {
+            k = (k + 1) & (KEYS - 1);
+            black_box(m.get(black_box(&k)))
+        });
+    });
+    c.bench_function(&format!("hashmap.get_miss_{size}/mmf"), |b| {
+        b.iter(|| {
+            k = (k + 1) & (KEYS - 1);
+            black_box(m.get(black_box(&(k + KEYS))))
+        });
+    });
+    c.bench_function(&format!("hashmap.update_{size}/mmf"), |b| {
+        b.iter(|| {
+            k = (k + 1) & (KEYS - 1);
+            m.insert(black_box(k), value).unwrap();
+        });
+    });
+    c.bench_function(&format!("hashmap.insert_remove_{size}/mmf"), |b| {
+        b.iter(|| {
+            k = (k + 1) & (KEYS - 1);
+            let key = black_box(k + KEYS);
+            m.insert(key, value).unwrap();
+            black_box(m.remove(&key));
+        });
+    });
+    drop(m);
+    remove(&p);
+}
+
+fn wide_entries(c: &mut Criterion) {
+    const PER_THREAD: u64 = 50;
+
+    wide_cells(c, 16, 7u64);
+    wide_cells(c, 48, [7u64; 5]);
+
+    let p = tmp("wide-concurrent");
+    let m: Arc<SharedHashMap<u64, u64>> = Arc::new(SharedHashMap::create(&p, 8192).unwrap());
+    c.bench_function("hashmap.concurrent_mix_4t_16/mmf", |b| {
+        b.iter(|| {
+            m.clear();
+            let mut handles = vec![];
+            for t in 0..4u64 {
+                let m = m.clone();
+                handles.push(thread::spawn(move || {
+                    for i in 0..PER_THREAD {
+                        let key = t * PER_THREAD + i;
+                        m.insert(key, key * 2).unwrap();
+                        black_box(m.get(&key));
+                    }
+                }));
+            }
+            for h in handles { h.join().unwrap(); }
+        });
+    });
+    drop(m);
+    remove(&p);
+}
+
 criterion_group!(benches,
     insert_hot,
     get_hot,
     len_observer,
     concurrent_mix,
+    wide_entries,
 );
 criterion_main!(benches);

@@ -14,12 +14,12 @@ weight: 70
 A 16-byte cross-process pointer that carries a 4-byte content
 prefix inline. Filter scans match on the prefix in-register
 before touching the underlying value in the SharedRegion. The
-direct cross-process lift of in-process `UmbraPointer<T>` (one
-field swap: `*const T` becomes `OffsetPtr<T>`); everything else
-identical: 16-byte slot, u32 prefix at the same offset,
-SIMD-friendly array layout for prefix-shortcircuit scans, prefix
-derived from content (first 4 bytes or hash). Plus a typed
-extension API (tag + payload) for caller metadata.
+cross-process lift of in-process `UmbraPointer<T>`: `*const T`
+becomes the 4-byte `OffsetPtr<T>`, which moves the prefix from
+offset 8 to offset 4. The 16-byte slot, the fixed stride across an
+array and the prefix derived from content (the first 4 bytes of the
+`Marshal` encoding, or a hash) carry over. Plus a typed extension
+API (tag + payload) for caller metadata.
 
 > **The "prefix-prefiltered cross-process pointer" primitive.**
 > Scanning a 10k-entry pointer array looking for a rare match:
@@ -47,40 +47,39 @@ extension API (tag + payload) for caller metadata.
 - **`#[repr(C)]` layout, PoD.** Source confirms 16 bytes (4
   OffsetPtr + 4 prefix + 1 ext_tag + 7 ext_payload). Safe to
   write into MMF storage and read back.
-- **NIL is all zero.** The `NIL` associated const sets `target =
+- **NIL is not all zero.** The `NIL` associated const sets `target =
   OffsetPtr::NIL` (u32::MAX), `prefix = 0`, `ext_tag = 0`,
-  `ext_payload = [0; 7]`. A freshly-zeroed 16-byte MMF slot
-  is NIL (technically, `target.is_nil()` is the right check).
+  `ext_payload = [0; 7]`. A zeroed 16-byte MMF slot is not NIL:
+  its target is slot 0. `target.is_nil()` is the check.
 - **Prefix is caller-supplied or caller-computed.** Source
   exposes three constructors: explicit prefix (`from_region_alloc`),
   content-prefix (`from_region_alloc_content_prefix`, first 4
-  bytes of T in native endian), or hash-prefix
-  (`from_region_alloc_hash_prefix`, low 32 bits of
-  `DefaultHasher`). The prefix is constant for the pointer's
-  lifetime.
+  bytes of the `Marshal` encoding, which needs `T: Marshal`), or
+  hash-prefix (`from_region_alloc_hash_prefix`, low 32 bits of
+  `DefaultHasher`). The prefix is set at construction; nothing
+  recomputes it when the value changes.
 - **Prefix collisions are possible.** A 4-byte prefix has at
   most 2^32 distinct values; with a hash-prefix, the
   false-positive rate at 10 k entries is approximately
   `10_000 / 2^32` = 2.3e-6. Always confirm a prefix match by
   resolving and comparing the actual value.
-- **`ext<E>()` is `unsafe`.** The tag-uniqueness contract is on
-  the caller; two `UmbraExtension` implementations sharing a TAG
-  silently misinterpret each other's payloads. Validate TAG
-  uniqueness at the application level (e.g. a doc comment listing
-  claimed tags). (`set_ext` is safe; only the read side is
-  `unsafe` because it reinterprets payload bytes as `E`.)
-- **Extension size limit: 7 bytes.** The `ExtSizeCheck<E>::CHECK`
+- **An extension's TAG is the caller's to keep unique.** Two
+  `UmbraExtension` implementations sharing a TAG read each other's
+  payloads as their own: `ext` returns a wrong value, or
+  `Err(MarshalError::InvalidEncoding)` when the bytes do not decode.
+  Validate TAG uniqueness at the application level (e.g. a doc
+  comment listing claimed tags).
+- **Extension size limit: 7 bytes.** The `ExtCheck<E>::CHECK`
   const-assertion (monomorphized by both `set_ext` and `ext`)
-  fails to compile if `size_of::<E>() > 7`. Use a wrapper or
-  store an OffsetPtr to a larger value.
+  fails to compile if `E::PAYLOAD_BYTES > 7`, or if `E::TAG` is 0.
+  Store an OffsetPtr to a larger value.
 - **`resolve` touches the region MMF.** One region read per call
   (`region.get(self.target)`); use only after a prefix check
   unless the value is needed unconditionally.
-- **In-process only via heap pointers.** A `SharedUmbraPointer`
-  written by process A and read by process B works only when
-  both have the same `SharedRegion` mapped. The OffsetPtr is an
-  index into that region; without the region, the pointer is
-  meaningless.
+- **Needs the region mapped.** A `SharedUmbraPointer` written by
+  process A and read by process B resolves only when both have the
+  same `SharedRegion` mapped. The OffsetPtr is an index into that
+  region; without the region, the pointer is meaningless.
 
 ---
 
@@ -114,9 +113,10 @@ pub struct SharedUmbraPointer<T: Copy + 'static> {
 ```
 
 Two 8-byte words. The first holds the (target, prefix) pair; the
-second holds (ext_tag, ext_payload). 16-byte aligned so scanning
-a `Vec<SharedUmbraPointer<T>>` with SIMD can vectorize 4-pointer
-windows.
+second holds (ext_tag, ext_payload). 16-byte aligned, so the prefix
+sits at a fixed 16-byte stride across a
+`&[SharedUmbraPointer<T>]`, which a hand-written vector compare can
+read directly; the crate ships no vector scan of its own.
 
 The prefix is the architectural lever. Callers scan an array of
 SharedUmbraPointers comparing only the in-register `prefix`
@@ -132,12 +132,12 @@ A naive scan of `Vec<OffsetPtr<T>>` against a query reads every
 pointer (cheap, in-cache) but then resolves every target to
 compare the value (each resolution costs one region MMF read).
 For wide targets (rows, packets, records of 32+ bytes), the
-working set explodes:
+working set grows with the target:
 
 ```
 10k OffsetPtr<Wide>  scan = 10k * 4 bytes  (ptrs)
                           + 10k * 32 bytes (resolved values)
-                          = 360 KiB total (exceeds L1)
+                          = 360,000 bytes total
 ```
 
 By contrast, a 10k SharedUmbraPointer scan with the prefix
@@ -146,26 +146,19 @@ filter touches:
 ```
 10k SharedUmbraPointer scan = 10k * 16 bytes (ptrs+prefix)
                             + (1 to a few) * 32 bytes (only matches)
-                            = ~160 KiB total (L2-friendly)
+                            = about 160,000 bytes total
 ```
 
-The win compounds as `size_of::<T>()` grows. The bench measures
-the worst-case shape (Wide = 32 bytes); larger T amplifies the
-gap.
+The gap grows with `size_of::<T>()`: the bench measures
+`Wide` = 32 bytes, a larger T widens the gap and a smaller one
+narrows it.
 
-`✶ Insight ────────────────────────────────`
-
-The pattern is identical to Umbra DB's "string-prefix-shortcut"
-optimization, where each variable-length string carries its
-first 4 bytes inline so equality / comparison rejections do not
-need to touch the heap allocation. Lifting it from string to
-arbitrary pointer is the architectural move; lifting it from
-in-process to cross-process is the additional move that makes
-this the cross-process variant. Both moves preserve the same
-two-stage filter pattern: cheap in-register check first,
-expensive indirect read only on positive.
-
-`──────────────────────────────────────────`
+The pattern comes from the Umbra database's string format, in which a
+long string carries its first 4 bytes beside its pointer, so most
+equality and comparison rejections do not touch the heap allocation.
+This pointer lifts it from strings to any `T`, and from one process to
+several, and keeps the two stages: an in-register check first, the
+indirect read only on a match.
 
 ---
 
@@ -218,14 +211,18 @@ predictable offsets from the start of each 16-byte slot.
 | Constructor | Prefix value | When to use |
 |---|---|---|
 | `from_region_alloc(region, value, prefix)` | caller-supplied u32 | You already have a meaningful 32-bit key (row ID, sequence number, partition key). |
-| `from_region_alloc_content_prefix(region, value)` | first 4 bytes of T in native endian | T's first field is a meaningful discriminator (e.g. opcode, packet header). |
+| `from_region_alloc_content_prefix(region, value)` | first 4 bytes of its `Marshal` encoding, zero-filled when shorter, integers little-endian on every host | `T: Marshal` and its encoding starts with a meaningful discriminator (e.g. opcode, packet header). |
 | `from_region_alloc_hash_prefix(region, value)` | low 32 bits of `DefaultHasher(value)` | No natural prefix; want near-perfect rejection rate via uniform hash. |
 
-Content-prefix is the cheapest: just `ptr::copy_nonoverlapping`
-of the first 4 bytes. Hash-prefix runs `DefaultHasher` over the
-whole value, costing more at construction but giving uniform
-distribution. Caller-supplied is for when you already computed
-the key as part of the workload.
+Content-prefix takes the first 4 bytes through
+`Marshal::marshal_prefix`. Integers, arrays and pairs write only those
+bytes at any size; a type of your own builds its whole encoding, on
+the stack up to 256 bytes and in a heap buffer above that, unless it
+overrides `marshal_prefix`. A type with no `Marshal` encoding does not
+compile there, since its padding bytes hold no value to read.
+Hash-prefix runs `DefaultHasher` over the whole value, giving uniform
+distribution. Caller-supplied is for when you already computed the
+key as part of the workload.
 
 ---
 
@@ -235,11 +232,23 @@ Bytes 8..16 hold a TAG (1 byte) + PAYLOAD (7 bytes) for
 caller-attached metadata:
 
 ```rust
-use subetha_cxc::shared_umbra_pointer::UmbraExtension;
+use subetha_core::{Marshal, MarshalError};
+use subetha_cxc::shared_region::OffsetPtr;
+use subetha_cxc::shared_umbra_pointer::{SharedUmbraPointer, UmbraExtension};
 
-#[derive(Clone, Copy)]
-#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RegionId(u32);
+
+// SAFETY: the encoding is a u32's, which holds no pointer or handle.
+unsafe impl Marshal for RegionId {
+    const PAYLOAD_BYTES: usize = u32::PAYLOAD_BYTES;
+    fn marshal(&self, dst: &mut [u8]) {
+        self.0.marshal(dst);
+    }
+    fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+        u32::unmarshal(src).map(Self)
+    }
+}
 
 impl UmbraExtension for RegionId {
     const TAG: u8 = 1;
@@ -249,17 +258,19 @@ let mut p: SharedUmbraPointer<u64> = SharedUmbraPointer::new(
     OffsetPtr::new(7), 0xABCD,
 );
 p.set_ext(RegionId(42));
-let r: Option<RegionId> = unsafe { p.ext::<RegionId>() };
-assert_eq!(r, Some(RegionId(42)));
+assert_eq!(p.ext::<RegionId>(), Ok(Some(RegionId(42))));
 ```
 
 Three guards:
 
-1. **Compile-time size guard:** `ExtSizeCheck<E>::CHECK` fails to
-   compile if `size_of::<E>() > 7`.
-2. **Runtime tag guard:** `ext<E>()` returns `None` if the stored
-   tag does not match `E::TAG`.
-3. **Type bound:** `E: Copy + 'static`. No Drop, no lifetimes.
+1. **Compile-time guard:** `ExtCheck<E>::CHECK` fails to compile if
+   `E::PAYLOAD_BYTES > 7` or `E::TAG` is 0.
+2. **Runtime tag guard:** `ext<E>()` returns `Ok(None)` if the stored
+   tag does not match `E::TAG`, and `Err` if it does and the payload
+   does not decode as `E`.
+3. **Type bound:** `E: Marshal + Copy + 'static`. No Drop, no
+   lifetimes, and the payload holds `E`'s encoding, so no padding
+   byte and no misaligned read.
 
 TAG 0 is reserved for "no extension set". TAG values 1..=255 are
 caller-defined; allocate them in your application by a central
@@ -302,7 +313,7 @@ let prefix_eq = p.prefix_eq(&other_pointer);
 // Extension API (typed metadata).
 let mut p2 = p;
 p2.set_ext(RegionId(42));
-let r: Option<RegionId> = unsafe { p2.ext::<RegionId>() };
+let r: Option<RegionId> = p2.ext::<RegionId>()?;
 p2.clear_ext();
 ```
 
@@ -320,7 +331,7 @@ Process A populates a `SharedVec<SharedUmbraPointer<Row>>`:
 
 ```rust
 let region: SharedRegion<Row> = SharedRegion::create(&row_path, 100_000)?;
-let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::create(&idx_path, 100_000)?;
+let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::create(&idx_path, 100_000, 1)?;
 for row in incoming_rows {
     let p = SharedUmbraPointer::from_region_alloc_hash_prefix(
         &region, row
@@ -333,7 +344,7 @@ Process B opens the same region and index and scans by prefix:
 
 ```rust
 let region: SharedRegion<Row> = SharedRegion::open(&row_path, 100_000)?;
-let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::open(&idx_path, 100_000)?;
+let index: SharedVec<SharedUmbraPointer<Row>> = SharedVec::open(&idx_path, 100_000, 1)?;
 
 let query_hash: u32 = compute_hash(&query);
 let snap = index.snapshot();
@@ -352,9 +363,19 @@ the in-register prefix check.
 Attach a 6-byte epoch counter to each pointer:
 
 ```rust
-#[derive(Clone, Copy)]
-#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
 struct Epoch48([u8; 6]);
+
+// SAFETY: the encoding is six bytes, which hold no pointer or handle.
+unsafe impl Marshal for Epoch48 {
+    const PAYLOAD_BYTES: usize = 6;
+    fn marshal(&self, dst: &mut [u8]) {
+        self.0.marshal(dst);
+    }
+    fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+        <[u8; 6]>::unmarshal(src).map(Self)
+    }
+}
 
 impl UmbraExtension for Epoch48 {
     const TAG: u8 = 2;
@@ -365,9 +386,7 @@ fn read_at_epoch(
     target_epoch: Epoch48,
 ) -> Vec<&SharedUmbraPointer<Row>> {
     pointers.iter()
-        .filter(|p| {
-            unsafe { p.ext::<Epoch48>() } == Some(target_epoch)
-        })
+        .filter(|p| p.ext::<Epoch48>() == Ok(Some(target_epoch)))
         .collect()
 }
 ```
@@ -450,20 +469,25 @@ All confirmed against the source or the bench:
   a hash-prefix is approximately 2.3e-6; at 1 M entries it rises
   to approximately 2.3e-4. Always confirm with full equality if
   correctness depends on it.
-- **Content-prefix is endian-dependent.** `content_prefix_of`
-  copies the first 4 bytes of `T` and reads them with
-  `u32::from_le_bytes`. Cross-architecture transit needs an
-  endianness contract.
-- **The extension read (`ext<E>()`) is `unsafe`.** The
-  tag-uniqueness contract is the caller's responsibility. A
-  central tag registry is essential at the application level.
-- **7-byte extension limit** enforced by the `ExtSizeCheck<E>`
+- **Content-prefix follows the `Marshal` encoding.** It is the first
+  4 bytes of the value's encoding read with `u32::from_le_bytes`.
+  Integers encode little-endian, so an integer's prefix is its low 4
+  bytes on every host; a type's own `Marshal` impl decides what its
+  first 4 bytes are.
+- **Hash prefixes hold within one toolchain.** `DefaultHasher`'s
+  algorithm may change between Rust releases, so two processes built
+  with different toolchains can derive different prefixes for one
+  value, and a scan then rejects a true match. Give such processes a
+  prefix of their own through `from_region_alloc`.
+- **TAG uniqueness is the caller's responsibility.** A central tag
+  registry is essential at the application level.
+- **7-byte extension limit** enforced by the `ExtCheck<E>`
   const-assertion. Larger metadata needs an OffsetPtr to a
   separate region.
 - **Extensions are not atomic.** `set_ext` and `ext` write /
   read across the tag + payload boundary without
-  synchronization. For concurrent writers use external locking
-  (e.g. SharedRwLock).
+  synchronization, so one writer at a time owns a pointer's
+  extension.
 - **`PartialEq` / `Eq` are over (target, prefix) only.** The
   struct implements `PartialEq`/`Eq` manually (it does not
   implement `Hash`). Two pointers with the same target+prefix
@@ -489,16 +513,15 @@ All confirmed against the source or the bench:
 - **Don't rely on prefix-only equality for correctness.** Always
   confirm with `resolve` + value compare if a false positive
   triggers incorrect behavior.
-- **Don't allocate extension types larger than 7 bytes.** The
-  `ExtSizeCheck<E>::CHECK` const-assertion fails to compile.
-  Use an OffsetPtr to a side-allocation if you need a larger
-  payload.
+- **Don't define extension types that encode to more than 7 bytes.**
+  The `ExtCheck<E>::CHECK` const-assertion fails to compile. Use an
+  OffsetPtr to a side-allocation if you need a larger payload.
 - **Don't claim a TAG value already used by another module.**
   TAG collisions silently misinterpret payloads. Register your
   TAGs in a central location.
-- **Don't read `ext<E>()` without checking the tag first if you
-  don't know which extension is stored.** Use `ext_tag()` to
-  dispatch.
+- **Don't guess which extension is stored.** `ext<E>()` answers
+  `Ok(None)` for every other type; `ext_tag()` says which one to
+  read.
 - **Don't expect the prefix to survive value mutation.** The
   prefix is computed at construction; if you mutate the value
   in the region, the prefix becomes stale. Either reconstruct

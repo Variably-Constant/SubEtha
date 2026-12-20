@@ -75,11 +75,11 @@
 
 ```toml
 [dependencies]
-subetha-cxc = "0.6"
+subetha = "0.7"
 ```
 
 ```rust
-use subetha_cxc::AutoIpc;
+use subetha::cxc::AutoIpc;
 
 let chan = AutoIpc::new("/tmp/events.bin")
     .capacity(64)
@@ -125,9 +125,9 @@ Local IPC normally means picking the least-bad option from a menu that all goes 
 
 Measured **126-499x faster than the fastest canonical kernel IPC mechanism on every platform tested** (named pipes, stdio pipes, ipc-channel, TCP/UDP loopback), and 4.9-11.5x faster than iceoryx2's zero-copy shared memory where it builds. Six platforms, 10,000 round-trips, 8-byte payloads, same backing everywhere. All four pinned channel shapes land between 36.8 and 114.9 ns one-way.
 
-The rings are not only a cross-process tool. The same lock-free shapes run thread-to-thread with no mapped file, against `crossbeam_channel`, `flume`, `rtrb` and `std::sync::mpsc`. At 4 producers / 4 consumers a SubEtha shape wins on every multi-core host; the specialists still win where they are built to, and `rtrb` takes raw 1P/1C everywhere. None of that field crosses a process boundary at all.
+The rings are not only a cross-process tool. The same lock-free shapes run thread-to-thread with no mapped file, against `crossbeam_channel`, `flume`, `rtrb` and `std::sync::mpsc`. At 4 producers / 4 consumers a SubEtha shape is fastest on Windows, WSL2, Linux and FreeBSD, while `crossbeam_channel` leads on macOS and `flume` on the EPYC VPS. The specialists win where they are built to: `rtrb` takes raw 1P/1C everywhere, and `crossbeam_channel` or `std::sync::mpsc` takes 4P/1C. None of that field crosses a process boundary at all.
 
-That is the trade: a little single-shape peak, for one structure that morphs across four shapes and runs the same code cross-thread, cross-process and cross-host. The charts, the per-platform JSON and the methodology audit are in [the performance record](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/cross-platform-benchmarks/).
+That is the trade: a little single-shape peak, for one structure that morphs across four shapes and runs the same code cross-thread, cross-process and cross-host. The cross-process charts, the per-platform JSON and the methodology are in [the cross-process IPC comparison](docs/CROSS_PROCESS_IPC_PERFORMANCE.md); the in-process chart is on [the Guide's front page](https://variably-constant.github.io/SubEtha/#in-process-too).
 
 ---
 
@@ -137,7 +137,7 @@ That is the trade: a little single-shape peak, for one structure that morphs acr
 
 A channel is a file. Not a file the data passes through on its way somewhere, but a file that *is* the place the data lives, mapped into every participant's address space at once so that each of them is reading and writing the same physical pages. The kernel arranges that aliasing once, at `mmap()`, and then has nothing further to do with it. A send is a store and a counter bump. A receive is a load and a counter bump. There is no transition to kernel mode on that path because there is nothing for the kernel to carry: both parties are already looking at the bytes.
 
-What makes that safe rather than merely fast is where the synchronization lives. At the front of every mapped file sits a handshake header holding a format version, a table of participants, and an epoch counter. Behind it are the structure's own atomics - producer and consumer cursors, sequence numbers, per-slot version stamps - and the important word is *behind*, in the file, not beside it in some process's private memory. A `Mutex` guarding a shared ring guards the half of it that one process can see. The counters in the mapping are visible to every process that opened the file, which is why the same ring is thread-safe and process-safe without a lock anywhere, and why a peer that dies mid-write leaves a torn slot a reader can detect rather than a poisoned lock nobody can release.
+What makes that safe rather than merely fast is where the synchronization lives. At the front of every mapped file sits a header naming the layout: a magic number, and the capacity and sizes the file was laid out with. Behind it are the structure's own atomics - producer and consumer cursors, sequence numbers, per-slot version stamps - and the important word is *behind*, in the file, not beside it in some process's private memory. A `Mutex` guarding a shared ring guards the half of it that one process can see. The counters in the mapping are visible to every process that opened the file, which is why the same ring is thread-safe and process-safe without a lock anywhere, and why a peer that dies mid-write leaves a torn slot a reader can detect rather than a poisoned lock nobody can release.
 
 Attaching is opening the file and reading the header. There is no daemon to start, no broker to configure, no registry to register with, and no ordering requirement between the participants: the first one to arrive creates the structure, the rest find it. A process that comes back after a reboot opens the same path and finds the same data, because durability was never a separate feature - it is what a file already does.
 
@@ -145,7 +145,7 @@ Attaching is opening the file and reading the header. There is no daemon to star
 
 Most channel libraries make five of those decisions on your behalf and then hide them in the type. Where the bytes live, how they travel, how many producers and consumers the structure admits, how many items it holds, and what ordering it promises: pick a type, and you have picked all five for the life of the program. The choices are usually sound. The problem is that they are permanent, and a workload is not - the shape that suits one producer filling a queue at startup is not the shape that suits eight of them at peak, and the difference between an in-process handoff and a cross-process one is a fact about deployment rather than about your code.
 
-SubEtha treats those five as axes rather than as properties. Locale is whether the backing is anonymous memory or a file on disk. Protocol is which family of primitive carries the traffic. Shape is SPSC through MPMC. Capacity is how many items fit. Ordering is what the structure promises about the sequence items come out in. A channel moves along any of them while it is running.
+SubEtha treats those five as axes rather than as properties. Locale is where the backing lives: anonymous process memory, named shared memory, or a file on disk. Protocol is which family of primitive carries the traffic. Shape is SPSC through MPMC. Capacity is how many items fit. Ordering is what the structure promises about the sequence items come out in. A channel moves along any of them while it is running.
 
 > *The only machine on record to change its fundamental nature mid-journey without losing its passengers was the starship Heart of Gold, an achievement universally admired by everyone except a sperm whale and a bowl of petunias, who were briefly and terminally involved. SubEtha's substrate performs the same trick with less collateral botany: the channel you are sending through can change its storage, its protocol, its shape, its capacity, and its ordering guarantee while you hold a live handle to it, and the handle finds out in exactly one Acquire-load.*
 
@@ -159,14 +159,14 @@ The pin protocol in full, the axis matrix, and the primitives under each axis ar
 
 ## What it costs
 
-Two numbers most readers want, measured on a Zen+ R7 2700:
+Two numbers most readers want, measured on an AMD Ryzen 9 7900X under Windows 11, built for the x86-64 baseline, while other work kept 2.6 to 2.7 of its 24 hardware threads busy:
 
 | Path | Cost |
 |---|---:|
-| `SharedRing::try_push` direct | 24.1 ns/op |
-| SPSC sustained, 1M items | 20.5 M items/s |
+| `SharedRing::try_push` then `try_pop`, one thread, 56-byte payload | 10.5 ns |
+| `SharedRing` SPSC sustained (`try_push_spsc` / `try_pop_spsc`, file-backed), 1M 16-byte items, best of 5 | 100.2 M items/s |
 
-Reproduce with `cargo bench` in `crates/subetha-cxc/benches/`. The per-call table, the sustained-workload table and the full ring-primitive throughput matrix - every shape by locale by capacity by producers by consumers - are in [the throughput results](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/rings/throughput-results/).
+The first is `cargo bench -p subetha-cxc --bench transport_indirection -- direct_try_push`; the second is `cargo run --release -p subetha-cxc --example spsc_shootout`, which times `crossbeam_channel`, `flume`, `rtrb` and `std::sync::mpsc` on the same workload. The full ring-primitive throughput matrix - every shape by locale by capacity by producers by consumers - is in [the throughput results](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/rings/throughput-results/).
 
 ---
 
@@ -202,7 +202,7 @@ Setting one up is in [Bridge two hosts](https://variably-constant.github.io/SubE
 
 > *The Restaurant at the End of the Universe famously serves any dish you can name, prepared with arbitrary precision, at any cosmic epoch you care to dine at, on the strength of a single time-paradox catering arrangement that no diner is asked to fully understand. The examples below operate on the same principle: one channel handle, several courses, expand whichever interests you.*
 
-Every example in [`crates/subetha-cxc/examples/`](crates/subetha-cxc/examples/) compiles and runs; `cargo run --release --example <name>` from the repository root. The worked walkthroughs, with output, are in [the tutorial](https://variably-constant.github.io/SubEtha/docs/tutorial/).
+Every example in [`crates/subetha-cxc/examples/`](crates/subetha-cxc/examples/) compiles and runs with `cargo run --release --example <name>` from the repository root, adding `--features` for the ones whose manifest entry requires a feature (the QUIC, TCP, TLS and wire examples); the wire examples also need root and a NIC or a veth / feth pair. The worked walkthroughs, with output, are in [the tutorial](https://variably-constant.github.io/SubEtha/docs/tutorial/).
 
 ---
 
@@ -210,7 +210,7 @@ Every example in [`crates/subetha-cxc/examples/`](crates/subetha-cxc/examples/) 
 
 > *The Guide's entry on interstellar travel lists exactly one hard requirement, and it is a towel. SubEtha subscribes to the same school of dependency management.*
 
-Stable Rust and a filesystem. No broker, no daemon, no C toolchain, no system packages. Windows, Linux, macOS and FreeBSD on x86_64 and ARM64; the per-platform detail is in [Platforms](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/cross-platform-benchmarks/). Mostly harmless.
+Stable Rust and a filesystem. No broker, no daemon, no C toolchain, no system packages. Windows, Linux, macOS and FreeBSD on x86_64 and ARM64; per-platform benchmark results are in [Cross-platform benchmarks](https://variably-constant.github.io/SubEtha/docs/reference/subetha-cxc/cross-platform-benchmarks/). Mostly harmless.
 
 ---
 
@@ -270,7 +270,7 @@ considerably funnier.
 - **Chase-Lev work-stealing deque** (Chase and Lev, SPAA 2005) for `SharedDeque<T>`, lifted into a memory-mapped file so the same protocol serves cross-thread and cross-process work-stealing.
 - **Blumofe-Leiserson work-stealing scheduler** (Blumofe and Leiserson, JACM 46(5), 1999) for the time- and space-bound results that make `SharedDeque` useful as a scheduler primitive.
 - **RCU / epoch double-check** (McKenney + Slingwine, PDCS 1998) for the `HandshakeHeader` migration protocol.
-- **Seqlock** (formal model: Boehm, MSPC 2012) for `HeartbeatTable`, `EventStateLog`, `OwnerLease`, and `SharedBroadcastRing`'s per-slot writes.
+- **Seqlock** (formal model: Boehm, MSPC 2012) for the B-trees' version-checked reads and the slots of hash maps whose entries are larger than 8 bytes.
 - **Path expressions** (Campbell + Habermann, 1974) for `RingContract`: a ring's legal operation envelope declared as one artifact the rings enforce at attach time and the policy consults as a feasible-region filter.
 - **Bloom filter** (Burton H. Bloom, CACM 13(7), 1970) for `Bloom64`, `BloomFine`, `BloomPointer` and `SharedBloomFilter`, and the double-hashing trick (Kirsch + Mitzenmacher, RSA 2008) for `SharedBloomFilter` and `SharedCountMinSketch`.
 - **Count-Min Sketch** (Cormode + Muthukrishnan, J. Algorithms 55(1), 2005) for `SharedCountMinSketch`.
@@ -282,6 +282,8 @@ considerably funnier.
 - **MurmurHash3's 64-bit finalizer** (Austin Appleby, SMHasher, 2011, public domain) for `fmix64`, which mixes the hashes of `SharedBloomFilter`, `SharedBlockedBloomFilter`, `SharedCountMinSketch`, `SharedHyperLogLog`, `Bloom64` and `BloomFine`.
 - **POSIX `mmap` with `MAP_SHARED`** (IEEE Std 1003.1-2024) and Windows `CreateFileMapping`, wrapped portably by [`memmap2`](https://crates.io/crates/memmap2), for every `Shared*` type's storage layer.
 - **Closure-id-not-closure-code registry pattern** (Ray, OSDI 2018, pp. 561-577) for `pass_registry`.
+
+The [citations page](https://variably-constant.github.io/SubEtha/docs/explanation/citations/) gives each its publication and the files that implement it, along with the clocks and the transport's sources.
 
 </details>
 

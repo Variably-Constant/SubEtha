@@ -9,10 +9,10 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-description = "MMF-backed cross-process IPC primitives for SubEtha: SharedRing, SharedHashMap, SharedRWLock, SharedSemaphore, SharedLRUCache, OwnerLease, HeartbeatTable, plus 30+ more. One byte layout serves cross-thread, cross-process, and disk-persistent."
+description = "MMF-backed cross-process IPC primitives for SubEtha: SharedRing, SharedHashMap, SharedCell, SharedLRUCache, SharedLeaderElection, HeartbeatTable, plus 30+ more. One byte layout serves cross-thread, cross-process, and disk-persistent."
 
 [dependencies]
-memmap2 = "0.9.11"
+memmap2 = "0.9.12"
 once_cell = { workspace = true }
 subetha-core = { workspace = true }
 subetha-sidecar = { workspace = true }
@@ -42,13 +42,17 @@ tokio-rustls = { workspace = true, optional = true }
 zmq = { version = "0.10.0", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.189"
+libc = "0.2.191"
 
-# Linux io_uring backing for the KernelAsyncRing primitive (the Windows
-# IoRing side rides windows-sys, no extra crate). Linux-target only.
-[target.'cfg(target_os = "linux")'.dependencies]
+# Linux io_uring backing for the KernelAsyncRing primitive and the datagram
+# socket's ring backend (the Windows IoRing side rides windows-sys, no extra
+# crate), on the architectures io-uring ships bindings for. build.rs sets
+# `subetha_io_uring` for the same list.
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "powerpc64")))'.dependencies]
 io-uring = { workspace = true }
-# AF_XDP datapath for the Linux Locale::Wire (UMEM + RX/TX/FILL/COMPLETION
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# AF_XDP datapath for the Linux wire locale (UMEM + RX/TX/FILL/COMPLETION
 # rings + libxdp's redirect program). Opt-in behind the wire-locale
 # feature; Linux-target only.
 xsk-rs = { version = "0.11.0", optional = true }
@@ -74,6 +78,10 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
 ] }
 
 # iceoryx2 is the cross_process_compare bench's zero-copy peer
@@ -83,15 +91,21 @@ windows-sys = { version = "0.61.2", features = [
 # on every build host, so an ungated dev-dependency would make
 # `cargo test` fail to compile where libclang is absent. Optional and
 # normal rather than dev, because Cargo has no optional dev-dependencies
-# (same reason as `zmq` above). Also excluded on FreeBSD and on macOS,
-# where iceoryx2's POSIX layer uses MSG_NOSIGNAL - absent there, which
-# uses the SO_NOSIGPIPE socket option instead - so it does not compile.
-# The comparison numbers are produced on Linux / Windows.
+# (same reason as `zmq` above). Also excluded on FreeBSD, whose build
+# hosts lack the libclang it binds through, and on macOS, where its POSIX
+# layer uses MSG_NOSIGNAL, which Darwin lacks (it has the SO_NOSIGPIPE
+# socket option instead), so it does not compile. The committed iceoryx2
+# figures come from the Linux hosts.
 [target.'cfg(not(any(target_os = "freebsd", target_os = "macos")))'.dependencies]
 iceoryx2 = { workspace = true, optional = true }
 
 [features]
 default = []
+# Counts what each versioned-index search does on the calling thread (levels
+# walked, keys visited, comparisons, versions examined, timestamp ticks), read
+# with `shared_versioned_index::trace::take`. A diagnostic: off by default,
+# and with it off the counting compiles to nothing.
+trace-index = []
 # Residue erasure coding (CRT over published moduli). Off by default and
 # not published as API: it is correct but ~180x slower to encode than the
 # RLC, costs slightly more on the wire, and is a block code where the
@@ -118,7 +132,7 @@ tcp-tls-bridge = ["tcp-bridge", "tls", "dep:tokio-rustls"]
 # capabilities the portable atomic-wait wrapper does not expose.
 # Linux-only.
 linux-futex-raw = []
-# Locale::Wire NIC-bypass datapath: AF_XDP on Linux (xsk-rs/libxdp, the only
+# Wire-locale NIC-bypass datapath: AF_XDP on Linux (xsk-rs/libxdp, the only
 # extra crate), netmap on FreeBSD (in-base libnetmap), BPF on macOS (in-libc),
 # XDP on Windows (in-box xdpapi.dll). Default off; needs root + a NIC (or
 # veth/feth) at runtime. xsk-rs is Linux-target-gated, so the feature pulls no
@@ -146,7 +160,10 @@ parking_lot = { workspace = true }
 # Pure-Rust channel contenders for the in-process SPSC shootout (no system
 # deps): flume (ergonomic MPSC/MPMC), rtrb (SPSC-specialized real-time ring).
 flume = "0.12.0"
-rtrb = "0.4.0"
+rtrb = "0.4.1"
+# The skip list PrismLQL's in-process versioned index stands on, the
+# contender the versioned index bench measures against.
+crossbeam-skiplist = "0.1.3"
 interprocess = { workspace = true }
 ipc-channel = { workspace = true }
 serde = { workspace = true }
@@ -155,6 +172,12 @@ quinn = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true }
 rustls = { workspace = true }
+# The forkable arena's model tests against a Vec.
+proptest = "1"
+
+[[bench]]
+name = "fork_arena"
+harness = false
 
 [[bench]]
 name = "shared_ring"
@@ -387,10 +410,6 @@ name = "condvar_xproc_waiter"
 path = "examples/condvar_xproc_waiter.rs"
 
 [[example]]
-name = "blocking_locks_demo"
-path = "examples/blocking_locks_demo.rs"
-
-[[example]]
 name = "blocking_tcp_bridge_e2e"
 path = "examples/blocking_tcp_bridge_e2e.rs"
 required-features = ["tcp-bridge"]
@@ -432,6 +451,15 @@ path = "examples/wait_verdict.rs"
 name = "cacheline_probe"
 path = "examples/cacheline_probe.rs"
 
+[[example]]
+name = "vindex_trace"
+path = "examples/vindex_trace.rs"
+required-features = ["trace-index"]
+
+[[example]]
+name = "vindex_read_arms"
+path = "examples/vindex_read_arms.rs"
+
 [[bench]]
 name = "shared_deque_urd"
 harness = false
@@ -450,10 +478,6 @@ harness = false
 
 [[bench]]
 name = "progress_task"
-harness = false
-
-[[bench]]
-name = "shared_semaphore"
 harness = false
 
 [[bench]]
@@ -498,6 +522,10 @@ harness = false
 
 [[bench]]
 name = "laned_versioned_map"
+harness = false
+
+[[bench]]
+name = "shared_versioned_index"
 harness = false
 
 [[bench]]
@@ -577,10 +605,6 @@ name = "shared_lru_cache"
 harness = false
 
 [[bench]]
-name = "shared_rw_lock"
-harness = false
-
-[[bench]]
 name = "shared_hyper_log_log"
 harness = false
 
@@ -625,6 +649,10 @@ name = "shared_leader_election"
 harness = false
 
 [[bench]]
+name = "raw_arena"
+harness = false
+
+[[bench]]
 name = "failover"
 harness = false
 
@@ -634,10 +662,6 @@ harness = false
 
 [[bench]]
 name = "lazy_config"
-harness = false
-
-[[bench]]
-name = "owner_lease"
 harness = false
 
 [[bench]]
@@ -680,3 +704,7 @@ harness = false
 name = "residue_vs_rlc"
 harness = false
 required-features = ["residue-fec"]
+
+[[bench]]
+name = "peer_directory"
+harness = false

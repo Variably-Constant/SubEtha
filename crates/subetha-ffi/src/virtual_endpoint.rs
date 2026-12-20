@@ -101,24 +101,23 @@ pub unsafe extern "C" fn subetha_endpoint_registry_create(
 /// rebind reaches a caller holding an older reading.
 /// The ring is taken before the registry is borrowed, and not inside that
 /// borrow: a borrow of the handle table does not nest, so holding one
-/// while asking for another refuses the second.
+/// while asking for another refuses the second. Each borrow is its own
+/// guarded call, so the one that fails leaves its own detail.
 #[unsafe(no_mangle)]
 pub extern "C" fn subetha_endpoint_bind_local(
     registry: subetha_handle,
     id: u64,
     ring: subetha_handle,
 ) -> i32 {
-    entry(|| {
-        let mut taken = None;
-        let code = with_locale_ring(ring, |ring| {
-            taken = Some(ring);
-            SUBETHA_OK
-        });
-        let Some(ring) = taken else { return code };
-        with_registry(registry, |r| {
-            r.registry.bind(EndpointId(id), EndpointTarget::Local(ring));
-            SUBETHA_OK
-        })
+    let mut taken = None;
+    let code = with_locale_ring(ring, |ring| {
+        taken = Some(ring);
+        SUBETHA_OK
+    });
+    let Some(ring) = taken else { return code };
+    with_registry(registry, |r| {
+        r.registry.bind(EndpointId(id), EndpointTarget::Local(ring));
+        SUBETHA_OK
     })
 }
 

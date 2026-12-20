@@ -12,31 +12,41 @@
 //!
 //! # Safety
 //!
-//! - No spin loops, no CAS retry loops, no Drop guards.
 //! - Bounded capacity at create.
 //! - `total_seen.fetch_add` is monotonic (no underflow).
-//! - Concurrent races on `slot[j]` for the same `j` after capacity
-//!   is exceeded just keep one of the racers' values; statistically
-//!   the uniform-sampling property is preserved because both values
-//!   were equally eligible.
+//! - Concurrent records on `slot[j]` for the same `j` after capacity is
+//!   exceeded each land whole, one after another, and the last one stays;
+//!   statistically the uniform-sampling property is preserved because
+//!   every racer was equally eligible.
 //!
-//! # SeqLock per slot
+//! # Slots
 //!
-//! For T larger than 8 bytes, concurrent writes risk tearing. We use
-//! a SeqLock cell (version + payload) per slot so readers spin on
-//! odd version and re-read on version change. Same protocol as
-//! [`SharedCell`](crate::SharedCell).
+//! A value of at most 8 bytes at an alignment of at most 8 lives in one
+//! atomic word: its bytes first, zero after. A record stores the word and a
+//! read loads it, so neither waits on anything and a recorder that dies
+//! leaves nothing behind.
+//!
+//! A larger value lives in two value buffers and a head naming the current
+//! one (see [`ReservoirSlot`]). A record takes the slot's claim by one
+//! compare-and-swap, fills the buffer the head does not name and makes it
+//! current with one store of the head; a read copies the buffer the head
+//! names and checks the head again, retrying only when a record landed
+//! during the copy, and never waits on a writer. Records racing on one slot
+//! take its claim in turn, and a recorder that dies holding it is taken over.
 
 use std::cell::Cell;
 use std::fs::File;
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{align_of, size_of, MaybeUninit};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
-pub const RESERVOIR_MAGIC: u64 = 0x4150_5253_4D50_4C31;
+use crate::slot_pair::{self, SlotGeometry};
+use crate::vec_core::{word_from, word_into};
+
+pub const RESERVOIR_MAGIC: u64 = 0x4150_5253_4D50_4C32;
 pub const RESERVOIR_SLOT_PAYLOAD: usize = 56;
 
 #[repr(C, align(64))]
@@ -48,31 +58,75 @@ pub struct ReservoirHeader {
     _pad: [u8; 40],
 }
 
+/// The slot of a value too large for a word: the head names the current
+/// buffer in bit 0 and counts the records that landed above it, and the
+/// claim is 0 while no record holds the slot, else the recorder's pid and
+/// process start stamp.
 #[repr(C, align(64))]
 pub struct ReservoirSlot {
-    pub version: AtomicU32,
-    _pad: [u8; 4],
-    pub payload: [u8; RESERVOIR_SLOT_PAYLOAD],
+    pub head: AtomicU64,
+    pub claim: AtomicU64,
+    pub buffers: [[u8; RESERVOIR_SLOT_PAYLOAD]; 2],
 }
 
 const _: () = {
     assert!(size_of::<ReservoirHeader>() == 64);
-    assert!(size_of::<ReservoirSlot>() == 64);
+    assert!(size_of::<ReservoirSlot>() == 128);
+    assert!(std::mem::offset_of!(ReservoirSlot, buffers) == slot_pair::SLOT_PREFIX);
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a slot's parts lie for a value of `size` bytes, at most
+/// [`RESERVOIR_SLOT_PAYLOAD`]: the buffers of [`ReservoirSlot`] whatever
+/// the size.
+const fn reservoir_geometry(size: usize) -> SlotGeometry {
+    SlotGeometry { size, ..SlotGeometry::new(RESERVOIR_SLOT_PAYLOAD, 8) }
+}
+
+#[derive(Debug)]
 pub enum ReservoirError {
     PayloadTooLarge,
-    LayoutMismatch,
-    IoError(std::io::ErrorKind),
+    LayoutMismatch(crate::layout::Mismatch),
+    /// The operating system refused to open, size or map the file; the
+    /// error carries its code and message.
+    IoError(std::io::Error),
+}
+
+impl std::fmt::Display for ReservoirError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PayloadTooLarge => write!(f, "the value type is larger than a slot"),
+            Self::LayoutMismatch(m) => write!(f, "a reservoir of another shape: {m}"),
+            Self::IoError(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ReservoirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(e) => Some(e),
+            Self::PayloadTooLarge | Self::LayoutMismatch(_) => None,
+        }
+    }
 }
 
 impl From<std::io::Error> for ReservoirError {
-    fn from(e: std::io::Error) -> Self { Self::IoError(e.kind()) }
+    fn from(e: std::io::Error) -> Self { Self::IoError(e) }
 }
 
-pub fn reservoir_file_size(capacity: usize) -> usize {
-    size_of::<ReservoirHeader>() + capacity * size_of::<ReservoirSlot>()
+/// Whether a value of `T` lives in one atomic word.
+const fn in_a_word<T>() -> bool {
+    size_of::<T>() <= 8 && align_of::<T>() <= 8
+}
+
+/// Bytes from one slot to the next for a value of `T`.
+const fn slot_stride<T>() -> usize {
+    if in_a_word::<T>() { size_of::<AtomicU64>() } else { size_of::<ReservoirSlot>() }
+}
+
+/// Bytes a sampler of `capacity` values of `T` takes.
+pub fn reservoir_file_size<T>(capacity: usize) -> usize {
+    size_of::<ReservoirHeader>() + capacity * slot_stride::<T>()
 }
 
 thread_local! {
@@ -99,7 +153,7 @@ fn next_random_u64() -> u64 {
 }
 
 pub struct SharedReservoirSampler<T: Copy + 'static> {
-    _file: File,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     capacity: usize,
     _phantom: PhantomData<T>,
@@ -119,6 +173,9 @@ impl<T: Copy + Send + Sync + 'static> subetha_sidecar::AdaptiveInstance for Shar
 }
 
 impl<T: Copy + 'static> SharedReservoirSampler<T> {
+    /// Where the parts of a slot lie for a value too large for a word.
+    const GEOMETRY: SlotGeometry = reservoir_geometry(size_of::<T>());
+
     /// Obtain the sampler at `path`, initializing an empty one if the
     /// path does not yet exist and attaching to it if it does.
     /// Attaching leaves the live sample set and `total_seen` in place;
@@ -134,9 +191,10 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
         assert!(capacity >= 1);
         let (file, mmap) = crate::mmf_attach::create_or_attach(
             path.as_ref(),
-            reservoir_file_size(capacity),
+            reservoir_file_size::<T>(capacity),
             |ptr| unsafe { Self::init_region(ptr, capacity) },
-            |ptr| unsafe { (*(ptr as *const ReservoirHeader)).magic == RESERVOIR_MAGIC },
+            |ptr| unsafe { (*(ptr as *const ReservoirHeader)).magic },
+            RESERVOIR_MAGIC,
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, ReservoirError::LayoutMismatch))?;
         Self::from_region(file, mmap, capacity)
@@ -147,7 +205,7 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
     /// slot array and `total_seen` 0.
     ///
     /// # Safety
-    /// `ptr` addresses at least `reservoir_file_size(capacity)`
+    /// `ptr` addresses at least `reservoir_file_size::<T>(capacity)`
     /// writable zeroed bytes.
     unsafe fn init_region(ptr: *mut u8, capacity: usize) {
         let hdr = ptr as *mut ReservoirHeader;
@@ -166,14 +224,14 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
         capacity: usize,
     ) -> Result<Self, ReservoirError> {
         let hdr = unsafe { &*(mmap.as_ptr() as *const ReservoirHeader) };
-        if hdr.magic != RESERVOIR_MAGIC
-            || hdr.capacity != capacity as u32
-            || hdr.slot_size != size_of::<T>() as u32
-        {
-            return Err(ReservoirError::LayoutMismatch);
-        }
+        crate::layout::Mismatch::first(&[
+            ("magic", hdr.magic, RESERVOIR_MAGIC),
+            ("capacity", u64::from(hdr.capacity), capacity as u64),
+            ("value size", u64::from(hdr.slot_size), size_of::<T>() as u64),
+        ])
+        .map_err(ReservoirError::LayoutMismatch)?;
         Ok(Self {
-            _file: file, mmap, capacity, _phantom: PhantomData,
+            _file: crate::region_file::MappedFile::kept(file), mmap, capacity, _phantom: PhantomData,
             header_sidecar: subetha_core::HandshakeHeader::new(),
             ring_sidecar: Box::new(subetha_core::ObservationRing::new()),
         })
@@ -185,10 +243,15 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
         if size_of::<T>() > RESERVOIR_SLOT_PAYLOAD {
             return Err(ReservoirError::PayloadTooLarge);
         }
-        let total = reservoir_file_size(expected_capacity);
+        let total = reservoir_file_size::<T>(expected_capacity);
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if file.metadata()?.len() < total as u64 {
-            return Err(ReservoirError::LayoutMismatch);
+        let len = file.metadata()?.len();
+        if len < total as u64 {
+            return Err(ReservoirError::LayoutMismatch(crate::layout::Mismatch::new(
+                "length",
+                len,
+                total as u64,
+            )));
         }
         let mmap = unsafe { MmapOptions::new().len(total).map_mut(&file)? };
         Self::from_region(file, mmap, expected_capacity)
@@ -205,61 +268,62 @@ impl<T: Copy + 'static> SharedReservoirSampler<T> {
         unsafe { &*(self.mmap.as_ptr() as *const ReservoirHeader) }
     }
 
-    fn slot(&self, i: usize) -> &ReservoirSlot {
-        let base = unsafe { self.mmap.as_ptr().add(size_of::<ReservoirHeader>()) };
-        unsafe { &*(base.add(i * size_of::<ReservoirSlot>()) as *const ReservoirSlot) }
+    /// The start of slot `i`. Panics, in every build, when `i` is not below
+    /// the capacity: past it the offset leaves the mapping.
+    #[inline]
+    fn slot(&self, i: usize) -> *const u8 {
+        assert!(i < self.capacity, "slot {i} is past the {} the reservoir holds", self.capacity);
+        // SAFETY: the mapping holds the header and then `capacity` slots,
+        // and `i` is below the capacity.
+        unsafe { self.mmap.as_ptr().add(size_of::<ReservoirHeader>() + i * slot_stride::<T>()) }
     }
 
-    /// SeqLock-write a payload into a slot.
+    /// Write `value` into slot `idx`: one store of its word, or its idle
+    /// buffer under the slot's claim, made current with one store of the head.
+    #[inline(always)]
     fn write_slot(&self, idx: usize, value: T) {
         let slot = self.slot(idx);
-        slot.version.fetch_add(1, Ordering::AcqRel); // odd
-        let dst = unsafe {
-            let base = self.mmap.as_ptr().add(size_of::<ReservoirHeader>())
-                .add(idx * size_of::<ReservoirSlot>())
-                .add(std::mem::offset_of!(ReservoirSlot, payload));
-            base as *mut u8
-        };
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &value as *const T as *const u8,
-                dst,
-                size_of::<T>(),
-            );
+        if in_a_word::<T>() {
+            // SAFETY: the slot is an 8-byte-aligned word of this mapping, and
+            // `value` is `size_of::<T>()` readable bytes, at most 8.
+            unsafe {
+                let word = word_from((&raw const value).cast(), size_of::<T>());
+                (*(slot as *const AtomicU64)).store(word, Ordering::Release);
+            }
+        } else {
+            // SAFETY: the slot lies in this writable mapping, laid out as a
+            // ReservoirSlot, whose buffers hold a T (checked at open).
+            unsafe { slot_pair::store(slot, &Self::GEOMETRY, &value) };
         }
-        slot.version.fetch_add(1, Ordering::AcqRel); // even
     }
 
-    /// SeqLock-read a payload from a slot.
+    /// Read slot `idx`: one load of its word, or a copy of the buffer its head
+    /// names, confirmed whole by the head, retried only when a record landed
+    /// during it.
+    #[inline]
     fn read_slot(&self, idx: usize) -> T {
         let slot = self.slot(idx);
-        loop {
-            let v1 = slot.version.load(Ordering::Acquire);
-            if v1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let mut out = std::mem::MaybeUninit::<T>::uninit();
-            let src = unsafe {
-                self.mmap.as_ptr().add(size_of::<ReservoirHeader>())
-                    .add(idx * size_of::<ReservoirSlot>())
-                    .add(std::mem::offset_of!(ReservoirSlot, payload))
-            };
+        if in_a_word::<T>() {
+            let mut value = MaybeUninit::<T>::uninit();
+            // SAFETY: the slot is an 8-byte-aligned word of this mapping, and
+            // the first `size_of::<T>()` bytes of every word written hold a
+            // T, as does the zero of a fresh slot.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src, out.as_mut_ptr() as *mut u8, size_of::<T>(),
-                );
+                let word = (*(slot as *const AtomicU64)).load(Ordering::Acquire);
+                word_into(word, value.as_mut_ptr().cast(), size_of::<T>());
+                value.assume_init()
             }
-            let v2 = slot.version.load(Ordering::Acquire);
-            if v1 == v2 {
-                return unsafe { out.assume_init() };
-            }
+        } else {
+            // SAFETY: as in `write_slot`; every value written to a slot is a
+            // T, as is the zero a fresh slot holds.
+            unsafe { slot_pair::load(slot, &Self::GEOMETRY) }.1
         }
     }
 
     /// Record a value. Returns the slot index it landed in, or
     /// None if the value was rejected (the reservoir kept its
     /// existing sample for this position).
+    #[inline(always)]
     pub fn record(&self, value: T) -> Option<usize> {
         let prev = self.header().total_seen.fetch_add(1, Ordering::AcqRel);
         let n = prev + 1; // 1-indexed item number
@@ -360,7 +424,7 @@ mod tests {
         assert_eq!(r2.snapshot().len(), 3);
         assert!(matches!(
             SharedReservoirSampler::<u32>::create(&p, 4),
-            Err(ReservoirError::LayoutMismatch),
+            Err(ReservoirError::LayoutMismatch(crate::layout::Mismatch { field: "capacity", found: 5, wanted: 4 })),
         ));
 
         r2.reset();
@@ -404,14 +468,11 @@ mod tests {
         // reservoir with probability 1/100. Over 1000 trials, each
         // item should appear ~10 times. Bin into 10 buckets and
         // check no bucket is hugely off.
-        let p = tmp("uniform");
         let n_trials = 1000;
         let n_items = 100u32;
         let mut counts = [0u32; 10];
         for trial in 0..n_trials {
-            let path = std::env::temp_dir().join(
-                format!("subetha-reservoir-uniform-{trial}-{}.bin", std::process::id()),
-            );
+            let path = tmp(&format!("uniform-{trial}"));
             let r: SharedReservoirSampler<u32>
                 = SharedReservoirSampler::create(&path, 1).unwrap();
             for i in 0..n_items { r.record(i); }
@@ -425,7 +486,120 @@ mod tests {
             assert!((30..=200).contains(&c),
                 "bucket {i} count {c} is way out of expected ~100");
         }
-        let _p = p;
+    }
+
+    /// Two recorders writing one slot each land whole: every value a reader
+    /// takes from the slot agrees with itself.
+    #[test]
+    fn two_recorders_on_one_slot_never_tear_a_value() {
+        let p = tmp("two-recorders");
+        let r: Arc<SharedReservoirSampler<[u64; 7]>> = Arc::new(SharedReservoirSampler::create(&p, 2).unwrap());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (r, done) = (r.clone(), done.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let value = r.read_slot(1);
+                    assert!(value.iter().all(|&w| w == value[0]), "a torn value: {value:x?}");
+                }
+            })
+        };
+        let writers: Vec<_> = (0..2u64)
+            .map(|w| {
+                let r = r.clone();
+                thread::spawn(move || {
+                    for round in 0..10_000u64 {
+                        r.write_slot(1, [(w << 32) | round; 7]);
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+    }
+
+    /// Recorders racing on one word slot leave a value one of them wrote, and
+    /// a reader meets nothing else.
+    #[test]
+    fn recorders_on_a_word_slot_leave_a_written_value() {
+        let p = tmp("word-recorders");
+        let r: Arc<SharedReservoirSampler<u64>> = Arc::new(SharedReservoirSampler::create(&p, 2).unwrap());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (r, done) = (r.clone(), done.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    let value = r.read_slot(1);
+                    assert!(value == 0 || value >> 32 == 1 || value >> 32 == 2, "a value no recorder wrote: {value:x}");
+                }
+            })
+        };
+        let writers: Vec<_> = (1..=2u64)
+            .map(|w| {
+                let r = r.clone();
+                thread::spawn(move || {
+                    for round in 0..10_000u64 {
+                        r.write_slot(1, (w << 32) | round);
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+        assert_eq!(r.read_slot(1) & 0xFFFF_FFFF, 9_999);
+    }
+
+    /// Values of every size a word holds come back as recorded, and a value
+    /// too large for a word takes a whole slot.
+    #[test]
+    fn a_word_holds_every_value_of_up_to_eight_bytes() {
+        fn round_trip<T: Copy + PartialEq + std::fmt::Debug + 'static>(name: &str, values: [T; 2]) {
+            let p = tmp(name);
+            let r: SharedReservoirSampler<T> = SharedReservoirSampler::create(&p, 2).unwrap();
+            r.record(values[0]);
+            r.record(values[1]);
+            assert_eq!(r.snapshot(), values.to_vec());
+        }
+        round_trip("word-u8", [1u8, 0xFF]);
+        round_trip("word-u16", [1u16, 0xFFFF]);
+        round_trip("word-array3", [[1u8, 2, 3], [0xFD, 0xFE, 0xFF]]);
+        round_trip("word-u32", [1u32, u32::MAX]);
+        round_trip("word-array5", [[1u8, 2, 3, 4, 5], [0xFB, 0xFC, 0xFD, 0xFE, 0xFF]]);
+        round_trip("word-tuple", [(1u16, 2u32), (0xFFFF, u32::MAX)]);
+        round_trip("word-u64", [1u64, u64::MAX]);
+        round_trip("word-f64", [1.5f64, -2.5]);
+        assert_eq!(reservoir_file_size::<u64>(3), size_of::<ReservoirHeader>() + 3 * 8);
+        assert_eq!(reservoir_file_size::<[u64; 2]>(3), size_of::<ReservoirHeader>() + 3 * 128);
+    }
+
+    /// A recorder that died holding a slot's claim leaves the sample
+    /// readable, and the next record into that slot takes the claim over.
+    #[test]
+    fn a_claim_left_by_a_dead_recorder_is_taken_over() {
+        let p = tmp("dead-recorder");
+        let r: SharedReservoirSampler<[u64; 2]> = SharedReservoirSampler::create(&p, 2).unwrap();
+        r.record([1, 1]);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "exit_watch::tests::sleeper_never_runs_on_its_own", "--ignored", "--nocapture"])
+            .env("SUBETHA_EXIT_WATCH_SLEEP", "1")
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // SAFETY: slot 0 lies in the mapping, laid out as a ReservoirSlot.
+        let slot = unsafe { &*(r.slot(0) as *const ReservoirSlot) };
+        slot.claim.store(crate::process_identity::holder(dead, 0), Ordering::Release);
+        assert_eq!(r.snapshot(), vec![[1, 1]], "a read does not wait on the dead recorder");
+        r.write_slot(0, [2, 2]);
+        assert_eq!(r.snapshot(), vec![[2, 2]]);
+        assert_eq!(slot.claim.load(Ordering::Acquire), 0, "the record freed the claim it took over");
     }
 
     #[test]
@@ -457,10 +631,10 @@ mod tests {
         impl Copy for Big {}
         impl Clone for Big { fn clone(&self) -> Self { *self } }
         let p = tmp("too-large");
-        assert_eq!(
+        assert!(matches!(
             SharedReservoirSampler::<Big>::create(&p, 4).err(),
             Some(ReservoirError::PayloadTooLarge)
-        );
+        ));
     }
 
     #[test]

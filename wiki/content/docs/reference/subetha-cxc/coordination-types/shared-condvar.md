@@ -122,6 +122,3 @@ waiter.join().unwrap();
 
 - [`CrossProcessWaker`]({{< ref "cross-process-waker" >}}): the
   underlying wake / park primitive.
-- [`BlockingSemaphore`]({{< ref "blocking-semaphore" >}}) /
-  [`BlockingRWLock`]({{< ref "blocking-rw-lock" >}}): siblings
-  that use the same waker substrate.

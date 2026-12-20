@@ -20,15 +20,13 @@
 //! - Round-tripping: `unmarshal(&buf)` after `marshal(&v, &mut buf)`
 //!   produces a value indistinguishable from `v` for every value `v`.
 //!
-//! # Why `unsafe`
+//! # Implementing it
 //!
-//! Correctness depends on every reachable byte of the value being
-//! position-independent across address spaces. The compiler cannot
-//! check this for arbitrary user types - a type with an inner
-//! `Box<u8>` plus a manual `marshal` impl that copies the box's
-//! *raw bytes* compiles cleanly and crashes at runtime. The trait is
-//! therefore `unsafe` to implement; the implementer asserts the
-//! contract holds.
+//! The trait is `unsafe` to implement: the implementer asserts that every
+//! byte of the marshaled form is position-independent across address
+//! spaces, which the compiler cannot check. A type holding a `Box<u8>`
+//! whose `marshal` copies the box's raw bytes compiles and crashes at
+//! runtime.
 //!
 //! # Auto-impls
 //!
@@ -39,15 +37,12 @@
 //! argument blob, a `(u32, u32)` pair) without requiring any unsafe code
 //! at the call site.
 //!
-//! # Connection to `pass_registry`
+//! # Closures across processes
 //!
-//! `subetha_cxc::pass_registry` solves the same problem (closures
-//! that need to execute in another process) at the *runtime* layer,
-//! by registering closure handlers by integer ID. `Marshal` is the
-//! *compile-time* counterpart: a closure whose captured environment
-//! reduces to a `Marshal` payload can be shipped across processes by
-//! marshaling the payload and looking up the handler by ID. Both
-//! layers cooperate to make cross-process execution byte-safe.
+//! A closure does not cross: its code is a function pointer and its
+//! captures are of any type. `subetha_cxc::pass_registry` runs closures
+//! every process registered under the same id, with their arguments
+//! serialized beside the id; it does not use `Marshal`.
 
 use core::fmt;
 
@@ -93,6 +88,8 @@ impl std::error::Error for MarshalError {}
 /// - The marshaled bytes contain no pointers, references, file
 ///   descriptors, or other handles that mean different things in
 ///   different address spaces.
+/// - An override of [`marshal_prefix`](Self::marshal_prefix) writes the
+///   bytes [`marshal`](Self::marshal) writes at those positions.
 pub unsafe trait Marshal: Sized {
     /// Exact byte width of the marshaled form.
     const PAYLOAD_BYTES: usize;
@@ -112,6 +109,37 @@ pub unsafe trait Marshal: Sized {
     /// [`MarshalError::InvalidEncoding`] when the bytes do not encode
     /// a valid value (e.g. an out-of-range discriminant).
     fn unmarshal(src: &[u8]) -> Result<Self, MarshalError>;
+
+    /// Write the first `dst.len()` bytes of the marshaled form, or all of
+    /// it when it is shorter, leaving the rest of `dst` unmodified.
+    ///
+    /// The provided body builds the whole form, on the stack up to 256
+    /// bytes and in a heap buffer above that. A long form that starts with
+    /// something it can write directly overrides this, as arrays and pairs
+    /// do, so its first bytes do not cost an encoding of the rest.
+    #[inline]
+    fn marshal_prefix(&self, dst: &mut [u8]) {
+        let mut small = [0u8; 256];
+        let mut large = Vec::new();
+        let encoded: &mut [u8] = if Self::PAYLOAD_BYTES <= small.len() {
+            &mut small[..Self::PAYLOAD_BYTES]
+        } else {
+            large.resize(Self::PAYLOAD_BYTES, 0);
+            &mut large
+        };
+        self.marshal(encoded);
+        let n = dst.len().min(encoded.len());
+        dst[..n].copy_from_slice(&encoded[..n]);
+    }
+}
+
+/// The first 4 bytes of `value`'s marshaled form as a little-endian
+/// `u32`, zero-filled when the form is shorter.
+#[inline]
+pub fn encoded_prefix<T: Marshal>(value: &T) -> u32 {
+    let mut bytes = [0u8; 4];
+    value.marshal_prefix(&mut bytes);
+    u32::from_le_bytes(bytes)
 }
 
 // ---------------------------------------------------------------
@@ -209,6 +237,15 @@ unsafe impl<T: Marshal + Copy + Default, const N: usize> Marshal for [T; N] {
         }
         Ok(out)
     }
+    #[inline]
+    fn marshal_prefix(&self, dst: &mut [u8]) {
+        if T::PAYLOAD_BYTES == 0 {
+            return;
+        }
+        for (item, chunk) in self.iter().zip(dst.chunks_mut(T::PAYLOAD_BYTES)) {
+            item.marshal_prefix(chunk);
+        }
+    }
 }
 
 // SAFETY: tuple of two Marshal values is Marshal by component-wise
@@ -227,6 +264,13 @@ unsafe impl<A: Marshal, B: Marshal> Marshal for (A, B) {
         let a = A::unmarshal(&src[..A::PAYLOAD_BYTES])?;
         let b = B::unmarshal(&src[A::PAYLOAD_BYTES..need])?;
         Ok((a, b))
+    }
+    #[inline]
+    fn marshal_prefix(&self, dst: &mut [u8]) {
+        self.0.marshal_prefix(dst);
+        if let Some(rest) = dst.get_mut(A::PAYLOAD_BYTES..) {
+            self.1.marshal_prefix(rest);
+        }
     }
 }
 
@@ -292,5 +336,84 @@ mod tests {
         assert_eq!(u128::PAYLOAD_BYTES, 16);
         assert_eq!(<[u64; 8]>::PAYLOAD_BYTES, 64);
         assert_eq!(<(u32, u64)>::PAYLOAD_BYTES, 12);
+    }
+
+    #[test]
+    fn encoded_prefix_takes_the_first_four_bytes() {
+        assert_eq!(encoded_prefix(&0x1122_3344_u32), 0x1122_3344);
+        assert_eq!(encoded_prefix(&0x1122_3344_5566_7788_u64), 0x5566_7788);
+    }
+
+    #[test]
+    fn encoded_prefix_zero_fills_a_short_form() {
+        assert_eq!(encoded_prefix(&()), 0);
+        assert_eq!(encoded_prefix(&0xAB_u8), 0xAB);
+        assert_eq!(encoded_prefix(&0xABCD_u16), 0xABCD);
+    }
+
+    /// In memory `(u8, u32)` holds three padding bytes after the `u8`; its
+    /// marshaled form holds none.
+    #[test]
+    fn encoded_prefix_reads_a_pair_without_its_padding() {
+        assert_eq!(encoded_prefix(&(0xAB_u8, 0x0403_0201_u32)), 0x0302_01AB);
+    }
+
+    /// Takes the provided `marshal_prefix`, past its stack buffer.
+    #[derive(Clone, Copy)]
+    struct Long([u8; 300]);
+
+    // SAFETY: the form is the array's.
+    unsafe impl Marshal for Long {
+        const PAYLOAD_BYTES: usize = 300;
+        fn marshal(&self, dst: &mut [u8]) {
+            self.0.marshal(dst);
+        }
+        fn unmarshal(src: &[u8]) -> Result<Self, MarshalError> {
+            <[u8; 300]>::unmarshal(src).map(Self)
+        }
+    }
+
+    #[test]
+    fn encoded_prefix_of_a_long_form_is_its_first_bytes() {
+        let mut bytes = [0x11_u8; 300];
+        bytes[..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(encoded_prefix(&bytes), 0x0403_0201);
+        assert_eq!(encoded_prefix(&Long(bytes)), 0x0403_0201);
+    }
+
+    /// `marshal_prefix` writes what `marshal` writes, at every length up to
+    /// past the end of the form, and nothing beyond it.
+    fn prefix_agrees_with_the_form<T: Marshal>(value: &T) {
+        let mut form = vec![0u8; T::PAYLOAD_BYTES];
+        value.marshal(&mut form);
+        for len in 0..=T::PAYLOAD_BYTES + 2 {
+            let mut dst = vec![0xEE_u8; len];
+            value.marshal_prefix(&mut dst);
+            let written = len.min(T::PAYLOAD_BYTES);
+            assert_eq!(&dst[..written], &form[..written], "at length {len}");
+            assert!(dst[written..].iter().all(|&b| b == 0xEE), "past the form at length {len}");
+        }
+    }
+
+    #[test]
+    fn marshal_prefix_agrees_with_marshal() {
+        prefix_agrees_with_the_form(&());
+        prefix_agrees_with_the_form(&true);
+        prefix_agrees_with_the_form(&0xAB_u8);
+        prefix_agrees_with_the_form(&0x1122_3344_5566_7788_u64);
+        prefix_agrees_with_the_form(&u128::MAX);
+        prefix_agrees_with_the_form(&-1.5_f64);
+        prefix_agrees_with_the_form(&[(); 3]);
+        prefix_agrees_with_the_form(&[0x1122_u16, 0x3344, 0x5566]);
+        prefix_agrees_with_the_form(&(0xAB_u8, 0x0403_0201_u32));
+        prefix_agrees_with_the_form(&((), 0x0403_0201_u32));
+        prefix_agrees_with_the_form(&((0xAB_u8, 0xCDEF_u16), [1_u8, 2, 3]));
+        prefix_agrees_with_the_form(&[(0xAB_u8, 0xCDEF_u16); 4]);
+        let mut long = [0_u8; 300];
+        for (i, byte) in long.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        prefix_agrees_with_the_form(&long);
+        prefix_agrees_with_the_form(&Long(long));
     }
 }

@@ -10,6 +10,8 @@
 //! Workloads:
 //! - push_back hot
 //! - pop_front hot
+//! - push_back + pop_front on a list held at 64 values
+//! - push_back into a full list, and into lists nobody has popped from
 //! - iter_forward 100-element list
 //! - remove from middle by handle (vs scan-and-remove)
 
@@ -22,7 +24,7 @@ use std::sync::Mutex;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 
-use subetha_cxc::{NodeHandle, SharedLinkedList};
+use subetha_cxc::{LinkedListError, NodeHandle, RegionError, SharedLinkedList};
 
 fn tmp(name: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -35,28 +37,53 @@ fn tmp(name: &str) -> std::path::PathBuf {
 // push_back hot
 // =========================================================
 
+/// Nodes the push_back list can hold, its sentinel's slot among them.
+const PUSH_CAP: usize = 1 << 20;
+
 fn push_back_hot(c: &mut Criterion) {
     let p = tmp("push-back");
-    let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, 1 << 20).unwrap();
+    let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, PUSH_CAP).unwrap();
     c.bench_function("linkedlist.push_back/mmf", |b| {
         b.iter(|| {
             match l.push_back(black_box(42)) {
                 Ok(h) => black_box(h),
-                Err(_) => { l.pop_front(); l.push_back(42).unwrap() }
+                // Once full, take from the front until a push fits: one pop for
+                // a list that frees a node at a time, more for one that frees
+                // a chunk at a time.
+                Err(_) => loop {
+                    l.pop_front();
+                    if let Ok(h) = l.push_back(42) {
+                        break h;
+                    }
+                },
             }
         });
     });
     drop(l);
     std::fs::remove_file(&p).ok();
 
-    let v: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::with_capacity(1 << 20));
+    // The baselines hold as many values as the list, and like it take one
+    // from the front before each push once full.
+    let v: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::with_capacity(PUSH_CAP));
     c.bench_function("linkedlist.push_back/mutex_vecdeque", |b| {
-        b.iter(|| v.lock().unwrap().push_back(black_box(42)));
+        b.iter(|| {
+            let mut g = v.lock().unwrap();
+            if g.len() >= PUSH_CAP - 1 {
+                black_box(g.pop_front());
+            }
+            g.push_back(black_box(42))
+        });
     });
 
     let s: Mutex<LinkedList<u32>> = Mutex::new(LinkedList::new());
     c.bench_function("linkedlist.push_back/mutex_std_linkedlist", |b| {
-        b.iter(|| s.lock().unwrap().push_back(black_box(42)));
+        b.iter(|| {
+            let mut g = s.lock().unwrap();
+            if g.len() >= PUSH_CAP - 1 {
+                black_box(g.pop_front());
+            }
+            g.push_back(black_box(42))
+        });
     });
 }
 
@@ -86,6 +113,141 @@ fn pop_front_hot(c: &mut Criterion) {
                 for i in 0..1000u32 { g.push_back(i); }
             }
             black_box(v.lock().unwrap().pop_front())
+        });
+    });
+}
+
+// =========================================================
+// push_back + pop_front on a list that stays at 64 values
+// =========================================================
+
+fn push_pop_64(c: &mut Criterion) {
+    let p = tmp("push-pop");
+    let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, 256).unwrap();
+    for i in 0..64u32 { l.push_back(i).unwrap(); }
+    c.bench_function("linkedlist.push_pop_64/mmf", |b| {
+        b.iter(|| {
+            black_box(l.push_back(black_box(42)).unwrap());
+            black_box(l.pop_front())
+        });
+    });
+    // The same pairs in a plain timed loop on the same list, the shape of
+    // the ops_profile harness's list_push_pop.
+    c.bench_function("linkedlist.push_pop_64/mmf_loop", |b| {
+        b.iter_custom(|iters| {
+            let start = std::time::Instant::now();
+            for i in 0..iters {
+                black_box(l.push_back(black_box(i as u32)).unwrap());
+                black_box(l.pop_front());
+            }
+            start.elapsed()
+        });
+    });
+    // The same pairs under criterion's loop, the popped value handed to
+    // criterion's own black_box alone.
+    c.bench_function("linkedlist.push_pop_64/mmf_once", |b| {
+        b.iter(|| {
+            black_box(l.push_back(black_box(42)).unwrap());
+            l.pop_front()
+        });
+    });
+    drop(l);
+    if let Err(e) = std::fs::remove_file(&p) {
+        eprintln!("bench cleanup: {} not removed: {e}", p.display());
+    }
+
+    let v: Mutex<VecDeque<u32>> = Mutex::new((0..64u32).collect());
+    c.bench_function("linkedlist.push_pop_64/mutex_vecdeque", |b| {
+        b.iter(|| {
+            let mut g = v.lock().unwrap();
+            g.push_back(black_box(42));
+            black_box(g.pop_front())
+        });
+    });
+}
+
+// =========================================================
+// push_back into a full list, and into fresh lists
+// =========================================================
+
+/// A push into a full list: the refusal at the free stack and the node
+/// counter. The control refuses at a length check under its lock.
+fn push_refused(c: &mut Criterion) {
+    let p = tmp("refused");
+    let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, 64).unwrap();
+    loop {
+        match l.push_back(0) {
+            Ok(_) => {}
+            Err(LinkedListError::Region(RegionError::Full)) => break,
+            Err(e) => panic!("filling the list: {e}"),
+        }
+    }
+    c.bench_function("linkedlist.push_refused/mmf", |b| {
+        b.iter(|| black_box(l.push_back(black_box(42))));
+    });
+    drop(l);
+    if let Err(e) = std::fs::remove_file(&p) {
+        eprintln!("bench cleanup: {} not removed: {e}", p.display());
+    }
+
+    // As many values as the list holds, its sentinel's slot aside.
+    let v: Mutex<VecDeque<u32>> = Mutex::new((0..63u32).collect());
+    c.bench_function("linkedlist.push_refused/mutex_vecdeque", |b| {
+        b.iter(|| {
+            let mut g = v.lock().unwrap();
+            let full = g.len() >= 63;
+            if !full {
+                g.push_back(black_box(42));
+            }
+            black_box(full)
+        });
+    });
+}
+
+/// Nodes in each list the fresh cell makes, its sentinel's slot among them.
+const FRESH_NODES: u64 = 1024;
+
+/// A push into a list nobody has popped from, its node a fresh one from the
+/// node counter: lists made afresh, the making, the unmapping and the
+/// file's removal outside the timing.
+fn push_fresh(c: &mut Criterion) {
+    let p = tmp("fresh");
+    c.bench_function("linkedlist.push_fresh/mmf", |b| {
+        b.iter_custom(|iters| {
+            let mut timed = std::time::Duration::ZERO;
+            let mut left = iters;
+            while left > 0 {
+                let n = left.min(FRESH_NODES - 1);
+                let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, FRESH_NODES as usize).unwrap();
+                let start = std::time::Instant::now();
+                for i in 0..n {
+                    black_box(l.push_back(black_box(i as u32)).unwrap());
+                }
+                timed += start.elapsed();
+                drop(l);
+                std::fs::remove_file(&p).expect("the fresh list's file is removed before the next is made");
+                left -= n;
+            }
+            timed
+        });
+    });
+
+    c.bench_function("linkedlist.push_fresh/mutex_vecdeque", |b| {
+        b.iter_custom(|iters| {
+            let mut timed = std::time::Duration::ZERO;
+            let mut left = iters;
+            while left > 0 {
+                let n = left.min(FRESH_NODES - 1);
+                let v: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::with_capacity(FRESH_NODES as usize - 1));
+                let start = std::time::Instant::now();
+                for i in 0..n {
+                    v.lock().unwrap().push_back(black_box(i as u32));
+                }
+                timed += start.elapsed();
+                drop(v);
+                left -= n;
+            }
+            timed
         });
     });
 }
@@ -154,8 +316,8 @@ fn remove_middle(c: &mut Criterion) {
             next_to_remove = next_to_remove.saturating_sub(1);
         });
         drop(l);
+        std::fs::remove_file(&p).ok();
     });
-    std::fs::remove_file(&p).ok();
 
     c.bench_function("linkedlist.remove_middle_100/std_linkedlist_scan", |b| {
         // Std LinkedList has no O(1) remove-by-iterator (cursor is
@@ -186,16 +348,25 @@ fn remove_middle(c: &mut Criterion) {
 // =========================================================
 
 fn storage(c: &mut Criterion) {
-    let mmf_node_size = std::mem::size_of::<subetha_cxc::LinkedListNode<u32>>();
-    eprintln!("[storage] SharedLinkedList Node<u32> = {mmf_node_size} bytes (value + next + prev)");
+    const NODES: usize = 1 << 12;
+    let p = tmp("storage");
+    let l: SharedLinkedList<u32> = SharedLinkedList::create(&p, NODES).unwrap();
+    let file_bytes = std::fs::metadata(&p).unwrap().len() as usize;
+    drop(l);
+    std::fs::remove_file(&p).ok();
+    let per_node = file_bytes / NODES;
+    eprintln!("[storage] SharedLinkedList<u32> file = {per_node} bytes per node of capacity");
     c.bench_function("linkedlist.storage_witness", |b| {
-        b.iter(|| black_box(mmf_node_size));
+        b.iter(|| black_box(per_node));
     });
 }
 
 criterion_group!(benches,
     push_back_hot,
     pop_front_hot,
+    push_pop_64,
+    push_refused,
+    push_fresh,
     iter_100,
     remove_middle,
     storage,

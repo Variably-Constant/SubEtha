@@ -1,9 +1,9 @@
 //! Python bindings for SubEtha, bound to the Rust directly.
 //!
-//! A Python call costs between eighty and a hundred and twenty times what
-//! the C ABI boundary costs, so the shapes that earn their place here are
-//! the ones that do not pay per item: a batch call carrying many items,
-//! and a buffer the interpreter reads with no call at all. The per-call
+//! An atomic load through this binding costs 30 to 37 ns against 7.1 ns
+//! through the C ABI on a Ryzen 9 7900X, so the shapes that earn their
+//! place here are the ones that do not pay per item: a batch call carrying
+//! many items, and a buffer the interpreter reads with no call at all. The per-call
 //! surface exists because some operations are genuinely one call, not
 //! because it is the way to move data.
 //!
@@ -31,10 +31,10 @@ use std::time::Duration;
 /// `Bound`, which is a handle on a Python object and is what every other
 /// mention of that word here means.
 use std::ops::Bound as RangeEnd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use pyo3::exceptions::{PyBaseException, PyOSError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBaseException, PyIndexError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::{ffi, PyResult};
 
@@ -45,10 +45,21 @@ use subetha_sidecar::{
 };
 use subetha_cxc::raw_region::RawRegion;
 use subetha_cxc::raw_treiber_stack::ElementLayout;
-use subetha_cxc::shared_atomic::SharedAtomicU64;
+use subetha_cxc::shared_atomic::{SharedAtomicBool, SharedAtomicU32, SharedAtomicU64};
 use subetha_cxc::adaptive_ring::{
-    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, SCAN_INTERVAL_DEFAULT_US,
+    AdaptiveRing, AdaptiveRingSidecar, DefaultRingShapePolicy, RingItem, SCAN_INTERVAL_DEFAULT_US,
 };
+use subetha_cxc::blocking_adaptive_ring::{BlockingAdaptiveRing, MAX_WAITERS_DEFAULT};
+use subetha_cxc::blocking_broadcast_ring::BlockingBroadcastRing;
+use subetha_cxc::blocking_capacity_ring::BlockingCapacityRing;
+use subetha_cxc::blocking_deque::BlockingDeque;
+use subetha_cxc::blocking_locale_ring::BlockingLocaleRing;
+use subetha_cxc::blocking_stack::BlockingStack;
+use subetha_cxc::blocking_vyukov_ring::BlockingVyukovRing;
+use subetha_cxc::blocking_wait::BlockingWaitError;
+use subetha_cxc::blocking_spsc_ring::BlockingError;
+use subetha_cxc::byte_value::{ByteValue, LeaseValue, SlotValue, LEASE_VALUE_BYTES, SLOT_VALUE_BYTES};
+use subetha_cxc::frame_ring::{FrameClass, LayoutHint};
 use subetha_cxc::capacity_adaptive_ring::{
     CapacityAdaptiveRing, CapacityAdaptiveRingSidecar, DefaultCapacityPolicy,
 };
@@ -57,20 +68,17 @@ use subetha_cxc::locale_adaptive_ring::{
     DefaultLocalePolicy, Locale, LocaleAdaptiveRing, LocaleAdaptiveRingSidecar,
 };
 use subetha_cxc::ordering::{StampKind, STAMPED_PAYLOAD_BYTES};
-use subetha_cxc::owner_lease::{LeaseError, OwnerLease as SubethaOwnerLease};
 use subetha_cxc::shared_blocked_bloom_filter::SharedBlockedBloomFilter;
 use subetha_cxc::shared_handle_table::{
     Handle as SubethaHandle, HandleTableError, SharedHandleTable,
 };
-use subetha_cxc::shared_epochs::PinGuard as SubethaPinGuard;
+use subetha_cxc::shared_epochs::{EpochTicket as SubethaEpochTicket, PinGuard as SubethaPinGuard};
 use subetha_cxc::api::{
     ApiError, AutoIpc, Channel as SubethaChannel, KvMap as SubethaKvMap,
     WorkStealQueue as SubethaWorkStealQueue,
 };
 use subetha_pointers::bloom_pointer::{Bloom64, BloomFine};
 use subetha_pointers::versioned_pointer::{HybridLogicalClock, VectorClock};
-use subetha_cxc::blocking_rw_lock::{BlockingRWLock, BlockingRWLockError};
-use subetha_cxc::blocking_semaphore::{BlockingSemaphore, BlockingSemaphoreError};
 use subetha_cxc::adaptive_ipc::AdaptiveIpc as SubethaAdaptiveIpc;
 use subetha_cxc::burst_model_sensor::BurstModel;
 use subetha_cxc::forecast_sensor::ArrivalForecast;
@@ -87,7 +95,7 @@ use subetha_cxc::qos_policy::{
     Durability, History, Ordering as OrderingNeed, QosPolicy as SubethaQosPolicy,
     QosSnapshot as SubethaQosSnapshot, Reliability,
 };
-use subetha_cxc::raw_k_tower::{RawKTower, RawTowerError};
+use subetha_cxc::raw_k_tower::RawKTower;
 #[cfg(feature = "quic-bridge")]
 use subetha_cxc::quic_bridge::{
     self, QuicBridgeClient as SubethaQuicClient, QuicBridgeServer as SubethaQuicServer,
@@ -106,7 +114,9 @@ use subetha_cxc::shared_topology_map::{
 };
 use subetha_cxc::shared_universal::{SharedUniversal, Strategy};
 use subetha_cxc::shared_versioned_chain::SharedVersionedChain;
-use subetha_cxc::shared_versioned_slab::SharedVersionedSlab;
+use subetha_cxc::raw_shared_versioned_index::RawSharedVersionedIndex;
+use subetha_cxc::shared_versioned_index::{IndexError, SharedVersionedIndex, DEFAULT_CHUNK_BITS};
+use subetha_cxc::shared_versioned_slab::{SharedVersionedSlab, VersionedSlabError};
 use subetha_cxc::laned_versioned_map::{
     LanedError, LanedVersionedMap, LaneGuard as SubethaLaneGuard,
 };
@@ -129,6 +139,10 @@ use subetha_cxc::raw_treiber_stack::RawTreiberStack;
 use subetha_cxc::shared_deque::DequeError;
 use subetha_cxc::shared_treiber_stack::StackError;
 use subetha_cxc::shared_string_arena::{ArenaError, SharedStringArena, StringRef};
+use subetha_cxc::claim::Claim;
+use subetha_cxc::fork_arena::{
+    ArenaConfig, ArenaError as ForkArenaError, RawForkArena, RawFrozen, RawHandle, RawSharedHandle,
+};
 use subetha_cxc::raw_vec::RawVec;
 use subetha_cxc::shared_btree_map::BTreeError;
 use subetha_cxc::shared_arc::{LastHolder, SharedArcDyn};
@@ -152,12 +166,49 @@ use subetha_cxc::shared_hyper_log_log::{
 use subetha_cxc::shared_broadcast_ring::{SharedBroadcastRing, BROADCAST_PAYLOAD_BYTES};
 use subetha_cxc::shared_histogram::SharedHistogram;
 use subetha_cxc::shared_rate_limiter::{RateLimiterError, SharedRateLimiter};
-use subetha_cxc::shared_rw_lock::{RWLockError, SharedRWLock};
-use subetha_cxc::shared_semaphore::{SemaphoreError, SharedSemaphore};
 use subetha_cxc::shared_hash_map::{InsertOutcome, MapError};
 use subetha_cxc::shared_vec::VecError;
-use subetha_cxc::shared_ring::{Consumer, Producer, RingError, SharedRingSpsc};
+use subetha_cxc::shared_ring::{
+    ring_file_size, Consumer, Producer, RingError, SharedRing, SharedRingSpsc, PAYLOAD_BYTES as VYUKOV_PAYLOAD_BYTES,
+};
+use subetha_cxc::shm_file::{ContainerSid, ShmFile, ShmNamespace};
+use subetha_cxc::adaptive_ring::UnlinkReport;
 use subetha_cxc::spsc_ring::{SpscRingCore, SPSC_PAYLOAD_BYTES};
+
+mod failure;
+use failure::{open_err, os_err, LayoutMismatch, NotAFrame};
+
+/// The shared-memory namespace a caller names: `"session"`, `"machine"`,
+/// or `"appcontainer"` with the container's SID in `container_sid`, as
+/// the C ABI's `SUBETHA_SHM_*` constants name them.
+fn shm_namespace(namespace: &str, container_sid: Option<&str>) -> PyResult<ShmNamespace> {
+    match namespace {
+        "session" => Ok(ShmNamespace::Session),
+        "machine" => Ok(ShmNamespace::Machine),
+        "appcontainer" => {
+            let sid = container_sid
+                .ok_or_else(|| PyValueError::new_err("the appcontainer namespace needs container_sid"))?;
+            sid.parse::<ContainerSid>()
+                .map(ShmNamespace::AppContainer)
+                .map_err(|e| PyValueError::new_err(format!("container_sid: {e}")))
+        }
+        other => Err(PyValueError::new_err(format!(
+            "{other:?} is not a namespace: use \"session\", \"machine\" or \"appcontainer\""
+        ))),
+    }
+}
+
+/// The named shared-memory region `name` of `size` bytes, made with `sddl`
+/// as its security descriptor when `create` and opened otherwise.
+fn shm_region(name: &str, size: usize, namespace: ShmNamespace, sddl: Option<&str>, create: bool) -> PyResult<ShmFile> {
+    if create {
+        ShmFile::create_named_secured(name, size, namespace, sddl)
+            .map_err(|e| open_err("making the shared-memory region", name, e))
+    } else {
+        ShmFile::open_named_secured(name, size, namespace, sddl)
+            .map_err(|e| open_err("attaching to the shared-memory region", name, e))
+    }
+}
 
 /// Map a memory ordering named in Python onto the Rust one. Names rather
 /// than integers, so a caller reads what it asked for.
@@ -174,9 +225,27 @@ fn ordering(name: &str) -> PyResult<Ordering> {
     }
 }
 
-fn os_err(what: &str, e: impl std::fmt::Debug) -> PyErr {
-    PyOSError::new_err(format!("{what}: {e:?}"))
+/// The ordering a load takes: a store-only ordering has no meaning for a
+/// read, and the standard library panics rather than reporting it.
+fn load_ordering(name: &str) -> PyResult<Ordering> {
+    match ordering(name)? {
+        Ordering::Release | Ordering::AcqRel => Err(PyValueError::new_err(format!(
+            "a load cannot be {name}; use relaxed, acquire or seq_cst"
+        ))),
+        ord => Ok(ord),
+    }
 }
+
+/// The ordering a store takes: an acquire has no meaning for a write.
+fn store_ordering(name: &str) -> PyResult<Ordering> {
+    match ordering(name)? {
+        Ordering::Acquire | Ordering::AcqRel => Err(PyValueError::new_err(format!(
+            "a store cannot be {name}; use relaxed, release or seq_cst"
+        ))),
+        ord => Ok(ord),
+    }
+}
+
 
 /// A 64-bit integer in a file every process maps.
 ///
@@ -205,7 +274,7 @@ impl Atomic {
     fn new(path: &str, init: u64) -> PyResult<Self> {
         SharedAtomicU64::create(path, init)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the atomic", e))
+            .map_err(|e| open_err("opening the atomic", path, e))
     }
 
     /// Attach to an atomic that already exists, leaving its value alone.
@@ -213,25 +282,39 @@ impl Atomic {
     fn open(path: &str) -> PyResult<Self> {
         SharedAtomicU64::open(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the atomic", e))
+            .map_err(|e| open_err("attaching to the atomic", path, e))
+    }
+
+    /// Make the file at `path` a fresh atomic holding `init`, whatever it
+    /// held, for a caller that owns the path. On Windows this fails while
+    /// any process still maps the file.
+    #[staticmethod]
+    #[pyo3(signature = (path, init = 0))]
+    fn reset(path: &str, init: u64) -> PyResult<Self> {
+        SharedAtomicU64::reset(path, init)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("resetting the atomic", path, e))
     }
 
     /// Read the value.
     ///
     /// `order` names how this read is ordered against the rest of the
-    /// calling thread's work: `relaxed`, `acquire`, `release`, `acq_rel`
-    /// or `seq_cst`. Any other name is a `ValueError`.
+    /// calling thread's work: `relaxed`, `acquire` or `seq_cst`. `release`
+    /// and `acq_rel` order a write, so a load refuses them, and any of
+    /// those or another name is a `ValueError`.
     #[pyo3(signature = (order = "seq_cst"))]
     fn load(&self, order: &str) -> PyResult<u64> {
-        Ok(self.inner.load(ordering(order)?))
+        Ok(self.inner.load(load_ordering(order)?))
     }
 
     /// Write the value, discarding whatever was there without reading it.
     /// Use `swap` when the previous value matters, or `compare_exchange`
     /// when the write should land only if nobody else got there first.
+    /// `order` is `relaxed`, `release` or `seq_cst`; a store refuses
+    /// `acquire` and `acq_rel` with a `ValueError`.
     #[pyo3(signature = (value, order = "seq_cst"))]
     fn store(&self, value: u64, order: &str) -> PyResult<()> {
-        self.inner.store(value, ordering(order)?);
+        self.inner.store(value, store_ordering(order)?);
         Ok(())
     }
 
@@ -333,6 +416,230 @@ impl Atomic {
     }
 }
 
+/// A 32-bit integer in a file every process maps: `Atomic` at half the
+/// width, for a file a C or Rust program built at 32 bits shares.
+#[pyclass(module = "subetha")]
+struct AtomicU32 {
+    inner: Box<SharedAtomicU32>,
+}
+
+#[pymethods]
+impl AtomicU32 {
+    /// Register this object with the process's sidecar; see
+    /// `Registration`.
+    #[pyo3(signature = (policy = None))]
+    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
+        let held = slf.borrow();
+        observe_instance(slf.as_any(), &*held.inner, policy)
+    }
+
+    /// Obtain the atomic at `path`, creating it holding `init` when the
+    /// file does not exist and attaching to its live value when it does.
+    #[new]
+    #[pyo3(signature = (path, init = 0))]
+    fn new(path: &str, init: u32) -> PyResult<Self> {
+        SharedAtomicU32::create(path, init)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the atomic", path, e))
+    }
+
+    /// Attach to an atomic that already exists, leaving its value alone.
+    #[staticmethod]
+    fn open(path: &str) -> PyResult<Self> {
+        SharedAtomicU32::open(path)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("attaching to the atomic", path, e))
+    }
+
+    /// Make the file at `path` a fresh 32-bit atomic holding `init`,
+    /// whatever it held, for a caller that owns the path. On Windows this
+    /// fails while any process still maps the file.
+    #[staticmethod]
+    #[pyo3(signature = (path, init = 0))]
+    fn reset(path: &str, init: u32) -> PyResult<Self> {
+        SharedAtomicU32::reset(path, init)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("resetting the atomic", path, e))
+    }
+
+    /// Read the value. `order` is `relaxed`, `acquire` or `seq_cst`, as
+    /// on `Atomic`.
+    #[pyo3(signature = (order = "seq_cst"))]
+    fn load(&self, order: &str) -> PyResult<u32> {
+        Ok(self.inner.load(load_ordering(order)?))
+    }
+
+    /// Write the value, discarding whatever was there without reading it.
+    /// `order` is `relaxed`, `release` or `seq_cst`.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn store(&self, value: u32, order: &str) -> PyResult<()> {
+        self.inner.store(value, store_ordering(order)?);
+        Ok(())
+    }
+
+    /// Add, and answer what the value was before. Adding past what a
+    /// thirty-two bit number holds wraps round, as it does in Rust and in
+    /// C.
+    #[pyo3(signature = (value = 1, order = "seq_cst"))]
+    fn fetch_add(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.fetch_add(value, ordering(order)?))
+    }
+
+    /// Subtract, and answer what the value was before. Taking more than
+    /// the value holds wraps round to the top.
+    #[pyo3(signature = (value = 1, order = "seq_cst"))]
+    fn fetch_sub(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.fetch_sub(value, ordering(order)?))
+    }
+
+    /// Set every bit that is set in `value`, and answer what the value
+    /// was before.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn fetch_or(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.fetch_or(value, ordering(order)?))
+    }
+
+    /// Clear every bit that is not set in `value`, and answer what the
+    /// value was before.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn fetch_and(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.fetch_and(value, ordering(order)?))
+    }
+
+    /// Flip every bit that is set in `value`, and answer what the value
+    /// was before.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn fetch_xor(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.fetch_xor(value, ordering(order)?))
+    }
+
+    /// Put `value` in and answer what was there, in one step nothing
+    /// else can get between.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn swap(&self, value: u32, order: &str) -> PyResult<u32> {
+        Ok(self.inner.swap(value, ordering(order)?))
+    }
+
+    /// Put `new` in only if the value is still `expected`, and answer
+    /// what was there either way; the answer being `expected` is how a
+    /// caller knows it won.
+    #[pyo3(signature = (expected, new, order = "seq_cst"))]
+    fn compare_exchange(&self, expected: u32, new: u32, order: &str) -> PyResult<u32> {
+        let ord = ordering(order)?;
+        match self.inner.compare_exchange(expected, new, ord, ordering("acquire")?) {
+            Ok(won) => Ok(won),
+            // A refusal is an ordinary answer: the value it carries is what
+            // the caller compares against next time round.
+            Err(found) => Ok(found),
+        }
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Leave the block without closing anything, and let an exception
+    /// through. The mapping goes when the last reference to this object
+    /// goes, and the file outlives the process either way.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<subetha.AtomicU32 value={}>", self.inner.load(Ordering::Relaxed))
+    }
+}
+
+/// A flag in a file every process maps: one process sets it and every
+/// other reads it, as `stop` or `ready` across processes.
+#[pyclass(module = "subetha")]
+struct AtomicBool {
+    inner: Box<SharedAtomicBool>,
+}
+
+#[pymethods]
+impl AtomicBool {
+    /// Register this object with the process's sidecar; see
+    /// `Registration`.
+    #[pyo3(signature = (policy = None))]
+    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
+        let held = slf.borrow();
+        observe_instance(slf.as_any(), &*held.inner, policy)
+    }
+
+    /// Obtain the flag at `path`, creating it holding `init` when the
+    /// file does not exist and attaching to its live value when it does,
+    /// so a racing peer never resets a flag another process already set.
+    #[new]
+    #[pyo3(signature = (path, init = false))]
+    fn new(path: &str, init: bool) -> PyResult<Self> {
+        SharedAtomicBool::create(path, init)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the flag", path, e))
+    }
+
+    /// Attach to a flag that already exists, leaving its value alone.
+    #[staticmethod]
+    fn open(path: &str) -> PyResult<Self> {
+        SharedAtomicBool::open(path)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("attaching to the flag", path, e))
+    }
+
+    /// Make the file at `path` a fresh flag holding `init`, whatever it
+    /// held, for a caller that owns the path. On Windows this fails while
+    /// any process still maps the file.
+    #[staticmethod]
+    #[pyo3(signature = (path, init = false))]
+    fn reset(path: &str, init: bool) -> PyResult<Self> {
+        SharedAtomicBool::reset(path, init)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("resetting the flag", path, e))
+    }
+
+    /// Read the flag. `order` is `relaxed`, `acquire` or `seq_cst`, as on
+    /// `Atomic`.
+    #[pyo3(signature = (order = "seq_cst"))]
+    fn load(&self, order: &str) -> PyResult<bool> {
+        Ok(self.inner.load(load_ordering(order)?))
+    }
+
+    /// Set the flag to `value`. `order` is `relaxed`, `release` or
+    /// `seq_cst`.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn store(&self, value: bool, order: &str) -> PyResult<()> {
+        self.inner.store(value, store_ordering(order)?);
+        Ok(())
+    }
+
+    /// Set the flag to `value` and answer what it was, in one step
+    /// nothing else can get between: the caller that sees `False` come
+    /// back is the one that set it.
+    #[pyo3(signature = (value, order = "seq_cst"))]
+    fn swap(&self, value: bool, order: &str) -> PyResult<bool> {
+        Ok(self.inner.swap(value, ordering(order)?))
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Leave the block without closing anything, and let an exception
+    /// through. The mapping goes when the last reference to this object
+    /// goes, and the file outlives the process either way.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<subetha.AtomicBool value={}>", self.inner.load(Ordering::Relaxed))
+    }
+}
+
 /// A fixed-capacity arena of equal-sized slots in a file every process
 /// maps, exposed to Python as a buffer.
 ///
@@ -360,7 +667,7 @@ impl Region {
     fn new(path: &str, capacity: usize, slot_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
         let layout = ElementLayout { slot_size, alignment, tag };
         let inner = Box::new(
-            RawRegion::create(path, capacity, layout).map_err(|e| os_err("opening the region", e))?,
+            RawRegion::create(path, capacity, layout).map_err(|e| open_err("opening the region", path, e))?,
         );
         let span = Self::measure_span(&inner, capacity, slot_size)?;
         Ok(Self { inner, span, exports: 0 })
@@ -370,6 +677,27 @@ impl Region {
     #[getter]
     fn capacity(&self) -> usize {
         self.inner.capacity()
+    }
+
+    /// The bytes one slot holds.
+    #[getter]
+    fn slot_size(&self) -> usize {
+        self.inner.layout().slot_size
+    }
+
+    /// The alignment of each slot, a power of two, as the layout written
+    /// into the file records it; a constructor attaching to the region must
+    /// be given the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.inner.layout().alignment
+    }
+
+    /// The tag the layout written into the file records; a constructor
+    /// attaching to the region must be given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.inner.layout().tag
     }
 
     /// How many slots are allocated.
@@ -506,7 +834,7 @@ impl SpscRing {
     fn new(path: &str, capacity: usize) -> PyResult<Self> {
         SpscRingCore::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the ring", e))
+            .map_err(|e| open_err("opening the ring", path, e))
     }
 
     /// Attach to a ring that already exists. `capacity` must be the one
@@ -515,7 +843,7 @@ impl SpscRing {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SpscRingCore::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the ring", e))
+            .map_err(|e| open_err("attaching to the ring", path, e))
     }
 
     /// How many slots the ring holds.
@@ -642,7 +970,19 @@ impl SpscRing {
 /// A consumer registers to get its own position, and reads with that.
 #[pyclass(module = "subetha")]
 struct BroadcastRing {
-    inner: Box<SharedBroadcastRing>,
+    /// The ring with the two wakers beside its file. Every push and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    inner: Box<BlockingBroadcastRing>,
+}
+
+impl BroadcastRing {
+    /// Hold `ring`, made or opened at `path`, with its wakers beside it.
+    fn beside(ring: SharedBroadcastRing, path: &str) -> PyResult<Self> {
+        let inner = BlockingBroadcastRing::beside_file(Arc::new(ring), path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("opening the broadcast ring's wakers", path, e))?;
+        Ok(Self { inner: Box::new(inner) })
+    }
 }
 
 #[pymethods]
@@ -652,7 +992,7 @@ impl BroadcastRing {
     #[pyo3(signature = (policy = None))]
     fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
         let held = slf.borrow();
-        observe_instance(slf.as_any(), &*held.inner, policy)
+        observe_instance(slf.as_any(), &**held.inner.ring(), policy)
     }
 
     /// Obtain the broadcast ring at `path` holding `capacity` slots,
@@ -660,23 +1000,23 @@ impl BroadcastRing {
     /// already there when it does.
     #[new]
     fn new(path: &str, capacity: usize) -> PyResult<Self> {
-        SharedBroadcastRing::create(path, capacity)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the broadcast ring", e))
+        let ring = SharedBroadcastRing::create(path, capacity)
+            .map_err(|e| open_err("opening the broadcast ring", path, e))?;
+        Self::beside(ring, path)
     }
 
     /// Attach to a broadcast ring that already exists, raising `OSError`
     /// when it does not. `capacity` must be the one it was created with.
     #[staticmethod]
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
-        SharedBroadcastRing::open(path, capacity)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the broadcast ring", e))
+        let ring = SharedBroadcastRing::open(path, capacity)
+            .map_err(|e| open_err("attaching to the broadcast ring", path, e))?;
+        Self::beside(ring, path)
     }
 
     #[getter]
     fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.inner.ring().capacity()
     }
 
     #[getter]
@@ -688,12 +1028,13 @@ impl BroadcastRing {
     /// item published after it registered.
     fn register_consumer(&self) -> PyResult<usize> {
         self.inner
+            .ring()
             .register_consumer()
             .map_err(|e| os_err("registering a consumer", e))
     }
 
     /// Give up a consumer position, so the producer stops holding slots
-    /// for it.
+    /// for it, and a producer waiting for room wakes.
     ///
     /// This matters more than it looks: a consumer that goes away without
     /// calling it keeps its position registered, and once the producer is
@@ -718,17 +1059,17 @@ impl BroadcastRing {
     /// `producer_position` at the moment you register to learn how much
     /// you will never see.
     fn lag(&self, consumer: usize) -> Option<u64> {
-        self.inner.try_lag(consumer)
+        self.inner.ring().try_lag(consumer)
     }
 
     #[getter]
     fn producer_position(&self) -> u64 {
-        self.inner.producer_position()
+        self.inner.ring().producer_position()
     }
 
     #[getter]
     fn active_consumers(&self) -> usize {
-        self.inner.active_consumer_count()
+        self.inner.ring().active_consumer_count()
     }
 
     /// Wait until `want` consumers have registered, and answer how many
@@ -754,7 +1095,7 @@ impl BroadcastRing {
         if timeout.is_nan() || timeout <= 0.0 {
             return Err(PyValueError::new_err("the timeout must be positive"));
         }
-        let ring: &SharedBroadcastRing = &self.inner;
+        let ring: &SharedBroadcastRing = self.inner.ring();
         let wait = std::time::Duration::from_secs_f64(timeout);
         Ok(py.detach(|| ring.wait_for_consumers(want, wait)))
     }
@@ -834,14 +1175,302 @@ impl BroadcastRing {
     fn __repr__(&self) -> String {
         format!(
             "<subetha.BroadcastRing capacity={} consumers={}>",
-            self.inner.capacity(),
-            self.inner.active_consumer_count()
+            self.inner.ring().capacity(),
+            self.inner.ring().active_consumer_count()
         )
     }
 }
 
-/// One fixed-size value in a file every process maps, with a version
-/// that steps on each write so a reader can tell a change from a repeat.
+/// A bounded queue any number of producers and consumers share, each item
+/// taken by exactly one consumer: the Vyukov ring.
+///
+/// A slot stores no length, so every item comes back `payload_size` bytes
+/// long, zero past what was pushed.
+#[pyclass(module = "subetha")]
+struct VyukovRing {
+    /// The ring with the two wakers beside it. Every push and pop goes
+    /// through it, so a waiter in any process wakes on them, whichever
+    /// surface it waits from.
+    inner: Box<BlockingVyukovRing>,
+}
+
+impl VyukovRing {
+    fn capacity_checked(capacity: usize) -> PyResult<usize> {
+        if capacity < 2 || !capacity.is_power_of_two() {
+            return Err(PyValueError::new_err("capacity must be a power of two of at least 2"));
+        }
+        Ok(capacity)
+    }
+
+    /// Hold `ring`, made or opened at `path`, with its wakers beside it.
+    fn beside(ring: SharedRing, path: &str) -> PyResult<Self> {
+        BlockingVyukovRing::beside_file(Arc::new(ring), path, MAX_WAITERS_DEFAULT)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the Vyukov ring's wakers", path, e))
+    }
+
+    fn shm(name: &str, capacity: usize, namespace: &str, container_sid: Option<&str>, sddl: Option<&str>, create: bool) -> PyResult<Self> {
+        let capacity = Self::capacity_checked(capacity)?;
+        let namespace = shm_namespace(namespace, container_sid)?;
+        let region = shm_region(name, ring_file_size(capacity), namespace, sddl, create)?;
+        let ring = if create { SharedRing::create_from_shm(region, capacity) } else { SharedRing::open_from_shm(region, capacity) }
+            .map_err(|e| open_err("opening the Vyukov ring", name, e))?;
+        BlockingVyukovRing::beside_shm(Arc::new(ring), name, namespace, create, sddl, MAX_WAITERS_DEFAULT)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the Vyukov ring's wakers", name, e))
+    }
+
+    fn ring(&self) -> &SharedRing {
+        self.inner.ring()
+    }
+}
+
+#[pymethods]
+impl VyukovRing {
+    /// Register this object with the process's sidecar; see
+    /// `Registration`.
+    #[pyo3(signature = (policy = None))]
+    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
+        let held = slf.borrow();
+        observe_instance(slf.as_any(), &**held.inner.ring(), policy)
+    }
+
+    /// Obtain the ring at `path` holding `capacity` slots, creating it
+    /// when the file does not exist and attaching to what is already there
+    /// when it does. `capacity` is a power of two of at least 2.
+    #[new]
+    fn new(path: &str, capacity: usize) -> PyResult<Self> {
+        let capacity = Self::capacity_checked(capacity)?;
+        let ring = SharedRing::create_or_attach(path, capacity).map_err(|e| open_err("opening the Vyukov ring", path, e))?;
+        Self::beside(ring, path)
+    }
+
+    /// Attach to a ring that already exists, raising `OSError` when it
+    /// does not. `capacity` must be the one it was created with.
+    #[staticmethod]
+    fn open(path: &str, capacity: usize) -> PyResult<Self> {
+        let capacity = Self::capacity_checked(capacity)?;
+        let ring = SharedRing::open(path, capacity).map_err(|e| open_err("attaching to the Vyukov ring", path, e))?;
+        Self::beside(ring, path)
+    }
+
+    /// A ring in memory this process alone maps, for threads.
+    #[staticmethod]
+    fn anon(capacity: usize) -> PyResult<Self> {
+        let capacity = Self::capacity_checked(capacity)?;
+        let ring = SharedRing::create_anon(capacity).map_err(|e| os_err("making the Vyukov ring", e))?;
+        BlockingVyukovRing::anon(Arc::new(ring), MAX_WAITERS_DEFAULT)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| os_err("making the Vyukov ring's wakers", e))
+    }
+
+    /// Make a ring in the named shared-memory region `name`, with its
+    /// wakers in `{name}_cwaker` and `{name}_pwaker`. `namespace` is
+    /// `"session"`, `"machine"` or `"appcontainer"`, which also takes
+    /// `container_sid`; `sddl` is the regions' security descriptor.
+    #[staticmethod]
+    #[pyo3(signature = (name, capacity, namespace = "session", container_sid = None, sddl = None))]
+    fn create_shm(name: &str, capacity: usize, namespace: &str, container_sid: Option<&str>, sddl: Option<&str>) -> PyResult<Self> {
+        Self::shm(name, capacity, namespace, container_sid, sddl, true)
+    }
+
+    /// Attach to a ring another process made in the named shared-memory
+    /// region `name`, in the namespace it was made in.
+    #[staticmethod]
+    #[pyo3(signature = (name, capacity, namespace = "session", container_sid = None, sddl = None))]
+    fn open_shm(name: &str, capacity: usize, namespace: &str, container_sid: Option<&str>, sddl: Option<&str>) -> PyResult<Self> {
+        Self::shm(name, capacity, namespace, container_sid, sddl, false)
+    }
+
+    /// Remove the ring file at `path` and its two waker files, answering
+    /// how many were removed and how many were not there. A removal the
+    /// operating system refuses raises `OSError` whose `filename` is the
+    /// first file refused.
+    #[staticmethod]
+    fn unlink<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let mut found = UnlinkReport::default();
+        found.remove(std::path::PathBuf::from(path));
+        for suffix in [".cwaker.bin", ".pwaker.bin"] {
+            let mut p = std::ffi::OsString::from(path);
+            p.push(suffix);
+            found.remove(std::path::PathBuf::from(p));
+        }
+        unlink_outcome(py, "the Vyukov ring's files", found)
+    }
+
+    #[getter]
+    fn capacity(&self) -> usize {
+        self.ring().capacity()
+    }
+
+    #[getter]
+    fn payload_size(&self) -> usize {
+        VYUKOV_PAYLOAD_BYTES
+    }
+
+    /// Items waiting, read without a lock, so it may be stale by the time
+    /// it is read.
+    #[getter]
+    fn approx_len(&self) -> usize {
+        self.ring().approx_len()
+    }
+
+    /// The ring's counters: `capacity`, `producer_seq` (slots claimed so
+    /// far), `consumer_seq` (slots drained so far), `approx_len`, and
+    /// `waiters_full` (waits through this handle refused because every
+    /// waiter slot was in use).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let ring = self.ring();
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("capacity", ring.capacity())?;
+        dict.set_item("producer_seq", ring.producer_seq())?;
+        dict.set_item("consumer_seq", ring.consumer_seq())?;
+        dict.set_item("approx_len", ring.approx_len())?;
+        dict.set_item("waiters_full", self.inner.waiters_full())?;
+        Ok(dict)
+    }
+
+    /// Push one item of at most `payload_size` bytes. `False` means the
+    /// ring is full.
+    fn push(&self, item: &[u8]) -> PyResult<bool> {
+        match self.inner.try_push(item) {
+            Ok(()) => Ok(true),
+            Err(RingError::Full) => Ok(false),
+            Err(e) => Err(os_err("pushing", e)),
+        }
+    }
+
+    /// Push a run of items, stopping at the first that will not fit, and
+    /// answer how many landed.
+    fn push_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
+        let mut pushed = 0;
+        for item in &items {
+            match self.inner.try_push(item) {
+                Ok(()) => pushed += 1,
+                Err(RingError::Full) => break,
+                Err(e) => return Err(os_err("pushing", e)),
+            }
+        }
+        Ok(pushed)
+    }
+
+    /// Push one item, waiting for room until `timeout` seconds have
+    /// passed; None waits as long as it takes. Answers False on a timeout.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (item, timeout = None))]
+    fn push_for(&self, py: Python<'_>, item: &[u8], timeout: Option<f64>) -> PyResult<bool> {
+        let wait = optional_duration(timeout)?;
+        match py.detach(|| self.inner.push_blocking(item, wait)) {
+            Ok(()) => Ok(true),
+            Err(BlockingWaitError::Timeout) => Ok(false),
+            Err(e) => Err(os_err("pushing", e)),
+        }
+    }
+
+    /// Take one item, or `None` when the ring is empty.
+    fn pop(&self) -> PyResult<Option<Vec<u8>>> {
+        let mut out = vec![0u8; VYUKOV_PAYLOAD_BYTES];
+        match self.inner.try_pop(&mut out) {
+            Ok(_) => Ok(Some(out)),
+            Err(RingError::Empty) => Ok(None),
+            Err(e) => Err(os_err("popping", e)),
+        }
+    }
+
+    /// Take up to `max_items` in one call, stopping early when the ring
+    /// runs out.
+    fn pop_many(&self, max_items: usize) -> PyResult<Vec<Vec<u8>>> {
+        let mut taken = Vec::new();
+        for _ in 0..max_items {
+            let mut out = vec![0u8; VYUKOV_PAYLOAD_BYTES];
+            match self.inner.try_pop(&mut out) {
+                Ok(_) => taken.push(out),
+                Err(RingError::Empty) => break,
+                Err(e) => return Err(os_err("popping", e)),
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Take one item, waiting until one arrives or `timeout` seconds have
+    /// passed; None waits as long as it takes. Answers None on a timeout.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (timeout = None))]
+    fn pop_for(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Vec<u8>>> {
+        let wait = optional_duration(timeout)?;
+        let mut out = vec![0u8; VYUKOV_PAYLOAD_BYTES];
+        match py.detach(|| self.inner.pop_blocking(&mut out, wait)) {
+            Ok(_) => Ok(Some(out)),
+            Err(BlockingWaitError::Timeout) => Ok(None),
+            Err(e) => Err(os_err("popping", e)),
+        }
+    }
+
+    /// The first slot at or after `start` that a producer claimed and never
+    /// published, which is what a producer that died mid-push leaves
+    /// behind, or None. A watchdog calls this once it knows a producer is
+    /// dead; the data path never does.
+    #[pyo3(signature = (start = 0))]
+    fn next_stuck_slot(&self, start: u64) -> Option<u64> {
+        self.ring().next_stuck_slot(start)
+    }
+
+    /// Publish the slot at `position` for a producer that died after
+    /// claiming it. The next consumer drains whatever the slot held: what
+    /// that producer wrote, else the item an earlier lap left there, or
+    /// zeros on the slot's first lap. False when the slot was not stuck.
+    /// Call it only once that producer is known to be dead: a live one
+    /// racing it publishes the same slot, and the consumer then drains a
+    /// write it never finished.
+    fn heal_stuck_slot(&self, position: u64) -> PyResult<bool> {
+        self.ring().heal_stuck_slot(position).map_err(|e| os_err("healing the slot", e))
+    }
+
+    /// Wake every thread parked in a wait on this ring, in any process;
+    /// each looks again and parks again unless it finds what it waited for.
+    fn wake_all(&self) {
+        self.inner.consumer_waker().wake_all();
+        self.inner.producer_waker().wake_all();
+    }
+
+    /// End every wait through this handle, now and from here on: a wait
+    /// that would sleep raises `OSError` instead, while one that finds
+    /// its item or its room at once still takes it. Waits through other
+    /// handles carry on.
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    /// Ask the operating system to write the mapping back to its file,
+    /// and wait for it. Nothing to do for a ring in shared or private
+    /// memory.
+    fn flush(&self) -> PyResult<()> {
+        self.ring().flush().map_err(|e| os_err("flushing the Vyukov ring", e))
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Leave the block without closing anything, and let an exception
+    /// through. Items in the ring stay there for whoever attaches next.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<subetha.VyukovRing about {} of {}>", self.ring().approx_len(), self.ring().capacity())
+    }
+}
+
+/// One fixed-size value in a file every process maps, which any number of
+/// processes write and read at once without waiting on each other, with a
+/// version that counts the writes that landed so a reader can tell a
+/// change from a repeat.
 #[pyclass(module = "subetha")]
 struct Cell {
     inner: Box<RawCell>,
@@ -856,7 +1485,7 @@ impl Cell {
     fn new(path: &str, value_size: usize) -> PyResult<Self> {
         RawCell::create(path, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the cell", e))
+            .map_err(|e| open_err("opening the cell", path, e))
     }
 
     /// Attach to a cell that already exists, raising `OSError` when it
@@ -866,7 +1495,7 @@ impl Cell {
     fn open(path: &str, value_size: usize) -> PyResult<Self> {
         RawCell::open(path, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the cell", e))
+            .map_err(|e| open_err("attaching to the cell", path, e))
     }
 
     #[getter]
@@ -874,18 +1503,17 @@ impl Cell {
         self.inner.value_size()
     }
 
-    /// Steps on every write. A reader that sees the same version twice
-    /// saw no write between.
+    /// How many writes have landed. A reader that sees the same version
+    /// twice saw no write between.
     #[getter]
-    fn version(&self) -> u32 {
+    fn version(&self) -> u64 {
         self.inner.version()
     }
 
     /// Read the value, always `value_size` bytes.
     ///
-    /// Read `version` either side when it matters whether what you got
-    /// was written since you last looked: the same version twice means
-    /// nothing was written between.
+    /// Use `load` when it matters whether what you got was written since
+    /// you last looked: it answers the version with the value.
     fn get(&self) -> PyResult<Vec<u8>> {
         let mut out = vec![0u8; self.inner.value_size()];
         self.inner
@@ -894,12 +1522,35 @@ impl Cell {
         Ok(out)
     }
 
-    /// Replace the value and step `version`, so a reader watching that
-    /// number sees this write happened.
-    fn set(&self, value: &[u8]) -> PyResult<()> {
+    /// Read the value and the version that made it current, as
+    /// `(version, value)`.
+    fn load(&self) -> PyResult<(u64, Vec<u8>)> {
+        let mut out = vec![0u8; self.inner.value_size()];
+        let version = self
+            .inner
+            .load(&mut out)
+            .map_err(|e| os_err("reading the cell", e))?;
+        Ok((version, out))
+    }
+
+    /// Replace the value, after any write that lands first, and answer the
+    /// version this write made.
+    fn set(&self, value: &[u8]) -> PyResult<u64> {
         self.inner
             .set(value)
             .map_err(|e| os_err("writing the cell", e))
+    }
+
+    /// Replace the value only if the version is still `seen`, the version
+    /// `load` answered. Answers `(True, version)` with the version this
+    /// write made, or `(False, version)` with the version a write that
+    /// landed first made, in which case `value` was never seen.
+    fn compare_and_set(&self, seen: u64, value: &[u8]) -> PyResult<(bool, u64)> {
+        match self.inner.compare_and_set(seen, value) {
+            Ok(Ok(version)) => Ok((true, version)),
+            Ok(Err(won)) => Ok((false, won)),
+            Err(e) => Err(os_err("writing the cell", e)),
+        }
     }
 
     /// Ask the operating system to write the mapping back to its file,
@@ -939,14 +1590,18 @@ impl Cell {
 ///
 /// # Why this has no buffer and `Region` does
 ///
-/// Each element here sits under a seqlock: the slot carries a version,
-/// a writer steps it either side of the copy, and a reader retries while
-/// it is odd or has moved. Handing Python a `memoryview` over the span
-/// would hand it a pointer past that protocol, and a read racing a write
-/// would return a torn element rather than retrying. So the bulk path
-/// here is `read_range`, which crosses the boundary once and does the
-/// reading in Rust, where the seqlock is honored. A `Region` has no such
-/// protocol over its slots, which is why a view of one is sound.
+/// Each slot here holds its element beside a state word that says whether
+/// the slot holds one, or, for an element over 8 bytes, two copies of it
+/// and a head naming the current one. A writer publishes with one
+/// compare-and-swap, and a reader checks the state or the head and retries
+/// when a write landed meanwhile. Handing Python a `memoryview` over the
+/// span would hand it a pointer past that protocol: a read racing a write
+/// would return a torn element, a slot a pop took would read as an
+/// element, and a view stays on whichever copy was current when it was
+/// made. So the bulk path here is `read_range`, which crosses the boundary
+/// once and does the reading in Rust, where the protocol is honored. A
+/// `Region` has no such protocol over its slots, which is why a view of
+/// one is sound.
 #[pyclass(module = "subetha", name = "Vec")]
 struct Vec_ {
     inner: Box<RawVec>,
@@ -955,33 +1610,38 @@ struct Vec_ {
 #[pymethods]
 impl Vec_ {
     /// Obtain the vec at `path` holding up to `capacity` elements of
-    /// `element_size` bytes, creating it when the file does not exist and
-    /// attaching to what is already there when it does.
+    /// `element_size` bytes, with a writer table of `writers` entries,
+    /// creating it when the file does not exist and attaching to what is
+    /// already there when it does.
     ///
     /// The capacity is fixed at creation. This grows up to it and never
     /// past it, which is what lets every process work out where an
-    /// element lives without asking anyone. `alignment` and `tag` are
-    /// part of the layout written into the file, so attaching to an
+    /// element lives without asking anyone. `writers` is one entry per
+    /// handle that writes the vec at the same time; a handle past them
+    /// writes all the same, and if its process dies without closing it the
+    /// vec stays correct but slower until it is reset. `writers`,
+    /// `alignment` and `tag` are written into the file, so attaching to an
     /// existing vec means matching them rather than requesting them.
     #[new]
-    #[pyo3(signature = (path, capacity, element_size, alignment = 1, tag = 0))]
-    fn new(path: &str, capacity: usize, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
+    #[pyo3(signature = (path, capacity, writers, element_size, alignment = 1, tag = 0))]
+    fn new(path: &str, capacity: usize, writers: usize, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         let inner = Box::new(
-            RawVec::create(path, capacity, layout).map_err(|e| os_err("opening the vec", e))?,
+            RawVec::create(path, capacity, writers, layout).map_err(|e| open_err("opening the vec", path, e))?,
         );
         Ok(Self { inner })
     }
 
     /// Attach to a vec that already exists, raising `OSError` when it
-    /// does not. Every layout argument must be the one it was created
-    /// with: they describe the file rather than asking anything of it.
+    /// does not. The writer table and every layout argument must be the
+    /// ones it was created with: they describe the file rather than asking
+    /// anything of it.
     #[staticmethod]
-    #[pyo3(signature = (path, capacity, element_size, alignment = 1, tag = 0))]
-    fn open(path: &str, capacity: usize, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
+    #[pyo3(signature = (path, capacity, writers, element_size, alignment = 1, tag = 0))]
+    fn open(path: &str, capacity: usize, writers: usize, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         let inner = Box::new(
-            RawVec::open(path, capacity, layout).map_err(|e| os_err("attaching to the vec", e))?,
+            RawVec::open(path, capacity, writers, layout).map_err(|e| open_err("attaching to the vec", path, e))?,
         );
         Ok(Self { inner })
     }
@@ -991,9 +1651,30 @@ impl Vec_ {
         self.inner.capacity()
     }
 
+    /// Entries in the writer table, as the vec was created with them;
+    /// `open` must be given the same.
+    #[getter]
+    fn writers(&self) -> usize {
+        self.inner.writer_slots()
+    }
+
     #[getter]
     fn element_size(&self) -> usize {
         self.inner.layout().slot_size
+    }
+
+    /// The alignment of each element, a power of two, as the layout written
+    /// into the file records it; `open` must be given the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.inner.layout().alignment
+    }
+
+    /// The tag the layout written into the file records; `open` must be
+    /// given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.inner.layout().tag
     }
 
     #[getter]
@@ -1001,8 +1682,10 @@ impl Vec_ {
         self.inner.is_writable()
     }
 
-    /// How many elements are live, which is not the capacity. A vec that
-    /// has never been pushed to is empty, and `bool(vec)` is `False`.
+    /// The vec's length, which is not the capacity: each slot below it holds
+    /// an element or is a hole `get` answers `None` for, a slot a pop took
+    /// or one a push has reserved and not yet written. A vec that has never
+    /// been pushed to is empty, and `bool(vec)` is `False`.
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -1040,12 +1723,14 @@ impl Vec_ {
         }
     }
 
-    /// Read element `index`, or `None` when it is past what is live.
+    /// Read element `index`, or `None` when it is at or past the length or
+    /// is a hole: a slot a pop took, or one a push has reserved and not
+    /// yet written.
     ///
-    /// The read goes through the slot's seqlock, so a writer racing it
-    /// loses to a retry rather than handing back a torn element. Use
-    /// `read_range` for a run: it crosses the boundary once instead of
-    /// once per element.
+    /// The read is checked against the slot's state, so a writer racing it
+    /// costs a retry rather than handing back a torn element, and the read
+    /// never waits on a writer. Use `read_range` for a run: it crosses the
+    /// boundary once instead of once per element.
     fn get(&self, index: usize) -> PyResult<Option<Vec<u8>>> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
         match self.inner.get(index, &mut out) {
@@ -1055,13 +1740,13 @@ impl Vec_ {
         }
     }
 
-    /// Overwrite element `index`, stepping its seqlock either side so a
+    /// Overwrite element `index` by one compare-and-swap on its slot, so a
     /// reader racing this retries instead of seeing half of each value.
     ///
-    /// The index must be below the length, not merely below the capacity:
+    /// The index must hold an element, not merely lie below the capacity:
     /// this writes over an element that is already there and cannot
-    /// append. An index past what is live is an `OSError`; `push` is what
-    /// adds.
+    /// append. An index at or past the length, or a hole, is an
+    /// `IndexError`; `push` is what adds.
     fn set(&self, index: usize, value: &[u8]) -> PyResult<()> {
         self.inner
             .set(index, value)
@@ -1105,31 +1790,25 @@ impl Vec_ {
         )
     }
 
-    /// Read `count` elements from `start`, packed end to end into one
-    /// object. Stops at the end of what is live.
+    /// Read the elements of the `count` slots from `start`, packed end to
+    /// end into one object, stopping at the length as this call finds it.
     ///
     /// This is the bulk path: one crossing, no Python object per
-    /// element, and each element read through the seqlock, so a writer
-    /// racing this loses to a retry rather than handing over a torn
-    /// element.
-    fn read_range(&self, start: usize, count: usize) -> PyResult<Vec<u8>> {
+    /// element, and each element checked against its slot's state, so a
+    /// writer racing this costs a retry rather than handing over a torn
+    /// element. A hole, a slot a pop took or one a push has reserved and
+    /// not yet written, is left out, so past one an element's place in
+    /// the result is not its index; `get` reads one index.
+    fn read_range(&self, start: usize, count: usize) -> Vec<u8> {
         let size = self.inner.layout().slot_size;
-        let mut packed = vec![0u8; count * size];
-        let mut taken = 0;
-        for i in 0..count {
-            let at = taken * size;
-            match self.inner.get(start + i, &mut packed[at..at + size]) {
-                Ok(true) => taken += 1,
-                Ok(false) => break,
-                Err(e) => return Err(os_err("reading a range", e)),
-            }
-        }
-        packed.truncate(taken * size);
-        Ok(packed)
+        let mut packed = Vec::with_capacity(count.min(self.inner.len().saturating_sub(start)) * size);
+        self.inner.for_each_range(start, start.saturating_add(count), |_, element| packed.extend_from_slice(element));
+        packed
     }
 
     /// Write elements packed end to end into consecutive slots from
-    /// `start`, and return how many landed.
+    /// `start`, and return how many landed, stopping at the first slot that
+    /// holds no element: the length, or a hole below it.
     fn write_range(&self, start: usize, data: &[u8]) -> PyResult<usize> {
         let size = self.inner.layout().slot_size;
         if size == 0 || !data.len().is_multiple_of(size) {
@@ -1165,7 +1844,7 @@ impl NotifierSet {
     fn new(path: &str) -> PyResult<Self> {
         SubethaNotifierSet::file(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the notifier set", e))
+            .map_err(|e| open_err("opening the notifier set", path, e))
     }
 
     /// How many notifiers are attached.
@@ -1293,7 +1972,7 @@ impl SharedArc {
         }
         SharedArcDyn::create(path, value, max_holders, Self::policy(keep_on_last))
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the shared value", e))
+            .map_err(|e| open_err("opening the shared value", path, e))
     }
 
     /// Attach to a shared value that already exists, counting this
@@ -1311,7 +1990,7 @@ impl SharedArc {
         }
         SharedArcDyn::open(path, value_bytes, max_holders, Self::policy(keep_on_last))
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the shared value", e))
+            .map_err(|e| open_err("attaching to the shared value", path, e))
     }
 
     /// How many processes hold it right now.
@@ -1331,7 +2010,8 @@ impl SharedArc {
     }
 
     /// Part of the value, for a caller that wants a field rather than
-    /// the whole of a large record.
+    /// the whole of a large record. A range running past the end of the
+    /// value is an `IndexError`.
     fn read_at(&self, offset: usize, length: usize) -> PyResult<Vec<u8>> {
         let mut out = vec![0u8; length];
         self.inner
@@ -1341,7 +2021,7 @@ impl SharedArc {
     }
 
     /// Overwrite as many bytes as `value` carries, starting at `offset`.
-    /// A range running past the end of the value is an `OSError` rather
+    /// A range running past the end of the value is an `IndexError` rather
     /// than a short write. The partner of `read_at`, for a caller that
     /// wants one field of a large record rather than all of it.
     fn write_at(&self, offset: usize, value: &[u8]) -> PyResult<()> {
@@ -1410,7 +2090,7 @@ impl LeaderElection {
     fn new(path: &str) -> PyResult<Self> {
         SharedLeaderElection::create(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the election", e))
+            .map_err(|e| open_err("opening the election", path, e))
     }
 
     /// Attach to an election that already exists, raising `OSError` when
@@ -1419,7 +2099,7 @@ impl LeaderElection {
     fn open(path: &str) -> PyResult<Self> {
         SharedLeaderElection::open(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the election", e))
+            .map_err(|e| open_err("attaching to the election", path, e))
     }
 
     /// Try to take the role. `True` means this process now holds it and
@@ -1491,6 +2171,30 @@ impl LeaderElection {
     }
 }
 
+/// `slot` itself when it is below `capacity`, else an `IndexError` naming
+/// both, as the C ABI refuses the same slot with a code of its own.
+fn slot_below(slot: usize, capacity: usize, what: &str) -> PyResult<usize> {
+    if slot < capacity {
+        Ok(slot)
+    } else {
+        Err(PyIndexError::new_err(format!("slot {slot} is past the {capacity} the {what} holds")))
+    }
+}
+
+/// `payload` itself unless it is one of the two states a holder table
+/// keeps for its own slots, which a `ValueError` refuses.
+fn holder_payload(payload: u64) -> PyResult<u64> {
+    match payload {
+        subetha_cxc::holder_table::HOLDER_FREE => {
+            Err(PyValueError::new_err("a payload of 0 would make the slot read as unheld"))
+        }
+        subetha_cxc::holder_table::HOLDER_RESERVED => {
+            Err(PyValueError::new_err("a payload of 2**64 - 1 would make the slot read as still being decided"))
+        }
+        payload => Ok(payload),
+    }
+}
+
 /// A table of slots each holding a 64-bit payload, taken and given back
 /// by any process that maps it.
 #[pyclass(module = "subetha")]
@@ -1510,7 +2214,7 @@ impl HolderTable {
         }
         SharedHolderTable::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the holder table", e))
+            .map_err(|e| open_err("opening the holder table", path, e))
     }
 
     /// Attach to a holder table that already exists, raising `OSError`
@@ -1519,7 +2223,7 @@ impl HolderTable {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedHolderTable::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the holder table", e))
+            .map_err(|e| open_err("attaching to the holder table", path, e))
     }
 
     #[getter]
@@ -1534,9 +2238,10 @@ impl HolderTable {
     }
 
     /// Take a slot and put `payload` in it, or `None` when every slot is
-    /// taken.
-    fn claim(&self, payload: u64) -> Option<usize> {
-        self.inner.claim(payload)
+    /// taken. A payload of 0 or 2**64 - 1, the two states the table keeps
+    /// for its own slots, raises `ValueError`.
+    fn claim(&self, payload: u64) -> PyResult<Option<usize>> {
+        Ok(self.inner.claim(holder_payload(payload)?))
     }
 
     /// Take a slot without publishing anything into it yet.
@@ -1544,21 +2249,28 @@ impl HolderTable {
         self.inner.reserve()
     }
 
-    /// Put a payload in a slot this caller already holds.
-    fn publish(&self, slot: usize, payload: u64) {
-        self.inner.publish(slot, payload);
+    /// Put a payload in a slot this caller already holds. A slot past the
+    /// capacity raises `IndexError`, and a payload of 0 or 2**64 - 1
+    /// `ValueError`.
+    fn publish(&self, slot: usize, payload: u64) -> PyResult<()> {
+        let slot = slot_below(slot, self.inner.capacity(), "table")?;
+        self.inner.publish(slot, holder_payload(payload)?);
+        Ok(())
     }
 
-    /// What a slot holds, or `None` when nobody holds it.
-    fn payload(&self, slot: usize) -> Option<u64> {
-        self.inner.payload(slot)
+    /// What a slot holds, or `None` when nobody holds it. A slot past the
+    /// capacity raises `IndexError`.
+    fn payload(&self, slot: usize) -> PyResult<Option<u64>> {
+        Ok(self.inner.payload(slot_below(slot, self.inner.capacity(), "table")?))
     }
 
     /// Give a slot back, so the next `claim` or `reserve` can hand it to
     /// somebody else. A process that exits without releasing leaves its
-    /// slot held, and nothing here reclaims it.
-    fn release(&self, slot: usize) {
-        self.inner.release(slot);
+    /// slot held, and nothing here reclaims it. A slot past the capacity
+    /// raises `IndexError`.
+    fn release(&self, slot: usize) -> PyResult<()> {
+        self.inner.release(slot_below(slot, self.inner.capacity(), "table")?);
+        Ok(())
     }
 
     fn __repr__(&self) -> String {
@@ -1603,7 +2315,7 @@ impl Heartbeat {
         }
         HeartbeatTable::create(path, capacity)
             .map(|inner| Self { inner: Arc::new(inner) })
-            .map_err(|e| os_err("opening the heartbeat table", e))
+            .map_err(|e| open_err("opening the heartbeat table", path, e))
     }
 
     /// Attach to a heartbeat table that already exists, raising `OSError`
@@ -1612,7 +2324,7 @@ impl Heartbeat {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         HeartbeatTable::open(path, capacity)
             .map(|inner| Self { inner: Arc::new(inner) })
-            .map_err(|e| os_err("attaching to the heartbeat table", e))
+            .map_err(|e| open_err("attaching to the heartbeat table", path, e))
     }
 
     #[getter]
@@ -1630,21 +2342,25 @@ impl Heartbeat {
             .map_err(|e| os_err("registering", e))
     }
 
-    /// Give a slot back, so another process can register into it.
+    /// Give a slot back, so another process can register into it. A slot
+    /// past the capacity raises `IndexError`.
     ///
     /// A process that exits without this leaves its slot registered, and
     /// that is the mechanism rather than a leak: the slot stops beating,
     /// and once its last beat is further back than the grace period
     /// everyone else reads it as dead. Unregistering is the tidy exit
     /// that skips the wait.
-    fn unregister(&self, slot: usize) {
-        self.inner.unregister(slot);
+    fn unregister(&self, slot: usize) -> PyResult<()> {
+        self.inner.unregister(slot_below(slot, self.inner.capacity(), "table")?);
+        Ok(())
     }
 
     /// Say this slot is still alive. A slot that stops beating for
-    /// longer than the grace period counts as dead.
-    fn beat(&self, slot: usize) {
-        self.inner.beat(slot);
+    /// longer than the grace period counts as dead. A slot past the
+    /// capacity raises `IndexError`.
+    fn beat(&self, slot: usize) -> PyResult<()> {
+        self.inner.beat(slot_below(slot, self.inner.capacity(), "table")?);
+        Ok(())
     }
 
     #[getter]
@@ -1662,12 +2378,13 @@ impl Heartbeat {
     }
 
     /// What a slot currently says about itself, or `None` when nothing
-    /// holds it.
+    /// holds it. A slot past the capacity raises `IndexError`.
     fn snapshot<'py>(
         &self,
         slot: usize,
         py: Python<'py>,
     ) -> PyResult<Option<Bound<'py, pyo3::types::PyDict>>> {
+        let slot = slot_below(slot, self.inner.capacity(), "table")?;
         let Some(s) = self.inner.snapshot(slot) else {
             return Ok(None);
         };
@@ -1720,7 +2437,7 @@ impl EpochBarrier {
     fn new(path: &str, heartbeat: PyRef<'_, Heartbeat>, grace_epochs: u64) -> PyResult<Self> {
         SubethaEpochBarrier::create(path, Arc::clone(&heartbeat.inner), grace_epochs)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the barrier", e))
+            .map_err(|e| open_err("opening the barrier", path, e))
     }
 
     /// Attach to a barrier that already exists, raising `OSError` when it
@@ -1731,7 +2448,7 @@ impl EpochBarrier {
     fn open(path: &str, heartbeat: PyRef<'_, Heartbeat>, grace_epochs: u64) -> PyResult<Self> {
         SubethaEpochBarrier::open(path, Arc::clone(&heartbeat.inner), grace_epochs)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the barrier", e))
+            .map_err(|e| open_err("attaching to the barrier", path, e))
     }
 
     /// How many participants are still beating.
@@ -1819,7 +2536,7 @@ impl Condvar {
     fn new(path: &str) -> PyResult<Self> {
         SharedCondvar::create(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the condition", e))
+            .map_err(|e| open_err("opening the condition", path, e))
     }
 
     /// Attach to a condition that already exists, raising `OSError` when
@@ -1828,7 +2545,7 @@ impl Condvar {
     fn open(path: &str) -> PyResult<Self> {
         SharedCondvar::open(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the condition", e))
+            .map_err(|e| open_err("attaching to the condition", path, e))
     }
 
     /// Steps on every notify. A waiter that sees the same value twice
@@ -1944,7 +2661,8 @@ impl Drop for FirstError {
 /// The protocol has three steps rather than one, because "compute this
 /// once across processes" cannot be a single call: a process `claim`s
 /// the right to initialize, computes, and `publish`es. Everyone else
-/// reads, or waits.
+/// reads it with `get`, which never blocks and returns `None` until the
+/// value is published.
 #[pyclass(module = "subetha")]
 struct LazyValue {
     inner: Box<SharedOnceCellDyn>,
@@ -1957,8 +2675,7 @@ impl LazyValue {
     /// `ValueError`.
     ///
     /// Creating it publishes nothing. The value arrives when some process
-    /// wins `claim` and calls `publish`; everyone else reads `get` or
-    /// blocks in `wait`.
+    /// wins `claim` and calls `publish`; everyone else reads `get`.
     #[new]
     fn new(path: &str, value_bytes: usize) -> PyResult<Self> {
         if value_bytes == 0 {
@@ -1966,7 +2683,7 @@ impl LazyValue {
         }
         SharedOnceCellDyn::create(path, value_bytes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the lazy value", e))
+            .map_err(|e| open_err("opening the lazy value", path, e))
     }
 
     /// Attach to a lazy value that already exists, raising `OSError` when
@@ -1977,7 +2694,7 @@ impl LazyValue {
     fn open(path: &str, value_bytes: usize) -> PyResult<Self> {
         SharedOnceCellDyn::open(path, value_bytes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the lazy value", e))
+            .map_err(|e| open_err("attaching to the lazy value", path, e))
     }
 
     #[getter]
@@ -2003,8 +2720,9 @@ impl LazyValue {
     }
 
     /// Claim the right to compute the value. `True` means this caller
-    /// won and must publish; `False` means someone else is doing it and
-    /// this caller should wait.
+    /// won and must publish; `False` means a live process holds the claim
+    /// or the value is already published, and this caller reads it with
+    /// `get`. A claim whose process is gone is taken over by this call.
     #[pyo3(signature = (pid = None))]
     fn claim(&self, pid: Option<u32>) -> bool {
         self.inner.claim(pid.unwrap_or_else(std::process::id))
@@ -2021,22 +2739,6 @@ impl LazyValue {
             )));
         }
         Ok(self.inner.publish(pid.unwrap_or_else(std::process::id), value))
-    }
-
-    /// Wait for whoever claimed it to publish, up to `timeout` seconds.
-    /// The interpreter is detached while waiting.
-    #[pyo3(signature = (timeout = 30.0))]
-    fn wait(&self, py: Python<'_>, timeout: f64) -> PyResult<Vec<u8>> {
-        if timeout.is_nan() || timeout <= 0.0 {
-            return Err(PyValueError::new_err("the timeout must be positive"));
-        }
-        let len = self.inner.value_len();
-        let cell: &SharedOnceCellDyn = &self.inner;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(timeout);
-        let mut out = vec![0u8; len];
-        py.detach(|| cell.wait(&mut out, deadline))
-            .map_err(|e| os_err("waiting for the value", e))?;
-        Ok(out)
     }
 
     fn __repr__(&self) -> String {
@@ -2083,7 +2785,7 @@ impl FenceClock {
         }
         SharedFenceClock::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the clock", e))
+            .map_err(|e| open_err("opening the clock", path, e))
     }
 
     /// Attach to a clock that already exists, raising `OSError` when it
@@ -2092,7 +2794,7 @@ impl FenceClock {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedFenceClock::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the clock", e))
+            .map_err(|e| open_err("attaching to the clock", path, e))
     }
 
     #[getter]
@@ -2116,28 +2818,46 @@ impl FenceClock {
     /// Give a participant slot back, so another process can take it. The
     /// readings it contributed stay in the shared clock: giving up the
     /// slot stops this participant advancing, it does not rewind what it
-    /// already published.
-    fn unregister(&self, slot: usize) {
-        self.inner.unregister(slot);
+    /// already published. A slot past the capacity raises `IndexError`.
+    fn unregister(&self, slot: usize) -> PyResult<()> {
+        self.inner.unregister(slot_below(slot, self.inner.capacity(), "clock")?);
+        Ok(())
     }
 
     /// Move this participant's clock on and return the new reading.
-    fn tick(&self, slot: usize) -> (u64, u64) {
-        let hlc = self.inner.tick(slot);
-        (hlc.physical_us, hlc.logical)
+    /// Raises `OverflowError`, with the clock left as it was, when its
+    /// logical count is already 2**64 - 1 and the shared clock has not
+    /// moved past its physical part, and `IndexError` for a slot past the
+    /// capacity.
+    fn tick(&self, slot: usize) -> PyResult<(u64, u64)> {
+        let slot = slot_below(slot, self.inner.capacity(), "clock")?;
+        let hlc = self.inner.checked_tick(slot).ok_or_else(|| {
+            PyOverflowError::new_err(format!(
+                "slot {slot}'s logical count is at 2**64 - 1, so no reading orders after it"
+            ))
+        })?;
+        Ok((hlc.physical_us, hlc.logical))
     }
 
     /// Fold a reading received from elsewhere into this participant's
     /// clock, which is what makes the ordering hold across processes.
-    fn merge(&self, slot: usize, physical_us: u64, logical: u64) -> (u64, u64) {
-        let merged = self.inner.merge(slot, Hlc { physical_us, logical });
-        (merged.physical_us, merged.logical)
+    /// Raises `OverflowError`, with the clock left as it was, when the
+    /// logical count the merge steps is already 2**64 - 1, which a
+    /// received reading can carry, and `IndexError` for a slot past the
+    /// capacity.
+    fn merge(&self, slot: usize, physical_us: u64, logical: u64) -> PyResult<(u64, u64)> {
+        let slot = slot_below(slot, self.inner.capacity(), "clock")?;
+        let merged = self.inner.checked_merge(slot, Hlc { physical_us, logical }).ok_or_else(|| {
+            PyOverflowError::new_err("the logical count the merge steps is at 2**64 - 1, so no reading orders after it")
+        })?;
+        Ok((merged.physical_us, merged.logical))
     }
 
-    /// This participant's current reading, without moving it.
-    fn get_local(&self, slot: usize) -> (u64, u64) {
-        let hlc = self.inner.get_local(slot);
-        (hlc.physical_us, hlc.logical)
+    /// This participant's current reading, without moving it. A slot past
+    /// the capacity raises `IndexError`.
+    fn get_local(&self, slot: usize) -> PyResult<(u64, u64)> {
+        let hlc = self.inner.get_local(slot_below(slot, self.inner.capacity(), "clock")?);
+        Ok((hlc.physical_us, hlc.logical))
     }
 
     /// The latest reading across every live participant: every event any
@@ -2190,7 +2910,7 @@ impl BloomFilter {
         }
         SharedBloomFilter::create(path, n_bits, n_hashes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the filter", e))
+            .map_err(|e| open_err("opening the filter", path, e))
     }
 
     /// Attach to a filter that already exists, raising `OSError` when it
@@ -2200,7 +2920,7 @@ impl BloomFilter {
     fn open(path: &str, n_bits: usize, n_hashes: u32) -> PyResult<Self> {
         SharedBloomFilter::open(path, n_bits, n_hashes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the filter", e))
+            .map_err(|e| open_err("attaching to the filter", path, e))
     }
 
     /// The bits and hash count for `n_items` at a false-positive rate of
@@ -2319,15 +3039,22 @@ impl BloomFilter {
 #[pyclass(module = "subetha")]
 struct CapacityRing {
     inner: Arc<CapacityAdaptiveRing>,
+    /// The ring with the two wakers beside its files. Every send and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    waiting: Box<BlockingCapacityRing>,
     /// The capacity sidecar of a managed ring; none on a strict one.
     sidecar: Option<CapacityAdaptiveRingSidecar>,
 }
 
 impl CapacityRing {
-    /// Hold `ring`, with a capacity sidecar scanning it every `cadence`
-    /// when there is one.
-    fn run(ring: CapacityAdaptiveRing, cadence: Option<Duration>) -> Self {
+    /// Hold `ring`, made or opened under `path`, with its wakers beside it
+    /// and a capacity sidecar scanning it every `cadence` when there is
+    /// one.
+    fn run(ring: CapacityAdaptiveRing, path: &str, cadence: Option<Duration>) -> PyResult<Self> {
         let inner = Arc::new(ring);
+        let waiting = BlockingCapacityRing::beside_file(Arc::clone(&inner), path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("opening the ring's wakers", path, e))?;
         let sidecar = cadence.map(|every| {
             CapacityAdaptiveRingSidecar::spawn(
                 Arc::clone(&inner),
@@ -2335,7 +3062,7 @@ impl CapacityRing {
                 every,
             )
         });
-        Self { inner, sidecar }
+        Ok(Self { inner, waiting: Box::new(waiting), sidecar })
     }
 }
 
@@ -2385,9 +3112,8 @@ impl CapacityRing {
         } else {
             CapacityAdaptiveRing::create(path, max_producers, max_consumers, capacity)
         };
-        built
-            .map(|ring| Self::run(ring, cadence))
-            .map_err(|e| os_err("opening the ring", e))
+        let ring = built.map_err(|e| open_err("opening the ring", path, e))?;
+        Self::run(ring, path, cadence)
     }
 
     /// `stamped` must match how the ring was created: a stamped ring
@@ -2411,9 +3137,9 @@ impl CapacityRing {
             ));
         }
         let cadence = scan_cadence(managed, scan_interval_us, None, "capacity ring")?;
-        CapacityAdaptiveRing::open(path, max_producers, max_consumers, capacity, stamped)
-            .map(|ring| Self::run(ring, cadence))
-            .map_err(|e| os_err("attaching to the ring", e))
+        let ring = CapacityAdaptiveRing::open(path, max_producers, max_consumers, capacity, stamped)
+            .map_err(|e| open_err("attaching to the ring", path, e))?;
+        Self::run(ring, path, cadence)
     }
 
     /// Whether this handle runs a capacity sidecar, set by `managed`.
@@ -2472,7 +3198,7 @@ impl CapacityRing {
     /// which is an answer rather than a failure; an item too long for a
     /// slot raises.
     fn send(&self, producer: usize, item: &[u8]) -> PyResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(os_err("sending", e)),
@@ -2486,7 +3212,7 @@ impl CapacityRing {
     fn send_many(&self, producer: usize, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut sent = 0;
         for item in &items {
-            match self.inner.try_send(producer, item) {
+            match self.waiting.try_send(producer, item) {
                 Ok(()) => sent += 1,
                 Err(RingError::Full) => break,
                 Err(e) => return Err(os_err("sending", e)),
@@ -2503,7 +3229,7 @@ impl CapacityRing {
     /// arrives, and `stale_pops` counts how many came that way.
     fn recv(&self, consumer: usize) -> PyResult<Option<Vec<u8>>> {
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
-        match self.inner.try_recv(consumer, &mut out) {
+        match self.waiting.try_recv(consumer, &mut out) {
             Ok(n) => {
                 out.truncate(n);
                 Ok(Some(out))
@@ -2520,7 +3246,7 @@ impl CapacityRing {
         let mut taken = Vec::new();
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
         for _ in 0..max_items {
-            match self.inner.try_recv(consumer, &mut out) {
+            match self.waiting.try_recv(consumer, &mut out) {
                 Ok(n) => taken.push(out[..n].to_vec()),
                 Err(RingError::Empty) => break,
                 Err(e) => return Err(os_err("receiving", e)),
@@ -2669,19 +3395,25 @@ fn ordering_mode_from_name(name: &str) -> PyResult<OrderingMode> {
 #[pyclass(module = "subetha")]
 struct LocaleRing {
     inner: Arc<LocaleAdaptiveRing>,
+    /// The ring with the two wakers beside its files. Every send and
+    /// receive goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    waiting: Box<BlockingLocaleRing>,
     /// The locale sidecar of a managed ring; none on a strict one.
     sidecar: Option<LocaleAdaptiveRingSidecar>,
 }
 
 impl LocaleRing {
-    /// Hold `ring`, with a locale sidecar scanning it every `cadence`
-    /// when there is one.
-    fn run(ring: LocaleAdaptiveRing, cadence: Option<Duration>) -> Self {
+    /// Hold `ring`, made or opened under `path`, with its wakers beside it
+    /// and a locale sidecar scanning it every `cadence` when there is one.
+    fn run(ring: LocaleAdaptiveRing, path: &str, cadence: Option<Duration>) -> PyResult<Self> {
         let inner = Arc::new(ring);
+        let waiting = BlockingLocaleRing::beside_file(Arc::clone(&inner), path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("opening the ring's wakers", path, e))?;
         let sidecar = cadence.map(|every| {
             LocaleAdaptiveRingSidecar::spawn(Arc::clone(&inner), DefaultLocalePolicy::default(), every)
         });
-        Self { inner, sidecar }
+        Ok(Self { inner, waiting: Box::new(waiting), sidecar })
     }
 }
 
@@ -2737,9 +3469,8 @@ impl LocaleRing {
         } else {
             LocaleAdaptiveRing::create(path, max_producers, max_consumers, capacity)
         };
-        built
-            .map(|ring| Self::run(ring, cadence))
-            .map_err(|e| os_err("opening the ring", e))
+        let ring = built.map_err(|e| open_err("opening the ring", path, e))?;
+        Self::run(ring, path, cadence)
     }
 
     /// Attach to a ring another holder created. The counts, the
@@ -2763,9 +3494,9 @@ impl LocaleRing {
             ));
         }
         let cadence = scan_cadence(managed, scan_interval_us, None, "locale ring")?;
-        LocaleAdaptiveRing::open(path, max_producers, max_consumers, capacity, stamped)
-            .map(|ring| Self::run(ring, cadence))
-            .map_err(|e| os_err("attaching to the ring", e))
+        let ring = LocaleAdaptiveRing::open(path, max_producers, max_consumers, capacity, stamped)
+            .map_err(|e| open_err("attaching to the ring", path, e))?;
+        Self::run(ring, path, cadence)
     }
 
     /// Whether this handle runs a locale sidecar, set by `managed`.
@@ -2831,11 +3562,27 @@ impl LocaleRing {
             .map_err(|e| os_err("registering a consumer", e))
     }
 
+    /// Give back a producer id `register_producer` returned, on all three
+    /// backings. The id is handed out again; what the producer sent stays
+    /// until a consumer receives it.
+    fn unregister_producer(&self, producer: usize) {
+        self.inner.unregister_producer(producer);
+    }
+
+    /// Give back a consumer position, on all three backings. The rings the
+    /// consumer owned pass to the consumers that remain, which wake if they
+    /// are waiting, so their items go on being received; the id is handed
+    /// out again. A position past the consumer table is ignored rather
+    /// than raising.
+    fn unregister_consumer(&self, consumer: usize) {
+        self.inner.unregister_consumer(consumer);
+    }
+
     /// Send one item from `producer` into whichever locale is live.
     /// `False` means the ring is full, which is an answer rather than a
     /// failure; an item too long for a slot raises.
     fn send(&self, producer: usize, item: &[u8]) -> PyResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(os_err("sending", e)),
@@ -2849,7 +3596,7 @@ impl LocaleRing {
     fn send_many(&self, producer: usize, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut sent = 0;
         for item in &items {
-            match self.inner.try_send(producer, item) {
+            match self.waiting.try_send(producer, item) {
                 Ok(()) => sent += 1,
                 Err(RingError::Full) => break,
                 Err(e) => return Err(os_err("sending", e)),
@@ -2866,7 +3613,7 @@ impl LocaleRing {
     /// the new locale, and this keeps reading.
     fn recv(&self, consumer: usize) -> PyResult<Option<Vec<u8>>> {
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
-        match self.inner.try_recv(consumer, &mut out) {
+        match self.waiting.try_recv(consumer, &mut out) {
             Ok(n) => {
                 out.truncate(n);
                 Ok(Some(out))
@@ -2883,7 +3630,7 @@ impl LocaleRing {
         let mut taken = Vec::new();
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
         for _ in 0..max_items {
-            match self.inner.try_recv(consumer, &mut out) {
+            match self.waiting.try_recv(consumer, &mut out) {
                 Ok(n) => taken.push(out[..n].to_vec()),
                 Err(RingError::Empty) => break,
                 Err(e) => return Err(os_err("receiving", e)),
@@ -3009,7 +3756,7 @@ impl Epochs {
         }
         SharedEpochs::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the epochs", e))
+            .map_err(|e| open_err("opening the epochs", path, e))
     }
 
     /// Attach to an epoch table that already exists, raising `OSError`
@@ -3018,7 +3765,7 @@ impl Epochs {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedEpochs::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the epochs", e))
+            .map_err(|e| open_err("attaching to the epochs", path, e))
     }
 
     #[getter]
@@ -3066,9 +3813,10 @@ impl Epochs {
             .map_err(|e| os_err("claiming a ticket", e))
     }
 
-    /// Give a ticket back.
-    fn publish_ticket(&self, slot: usize) {
-        self.inner.publish_ticket(slot);
+    /// Give a ticket back. A slot past the capacity raises `IndexError`.
+    fn publish_ticket(&self, slot: usize) -> PyResult<()> {
+        self.inner.publish_ticket(slot_below(slot, self.inner.capacity(), "table")?);
+        Ok(())
     }
 
     /// The epochs of tickets whose holders are gone, which is what makes
@@ -3091,12 +3839,15 @@ impl Epochs {
     }
 }
 
-/// A least-recently-used cache in a mapped file, shared by every process
-/// that opens it.
+/// A cache in a mapped file, shared by every process that opens it, any
+/// number of which read and write it at once without waiting on another.
 ///
-/// Reading through `get` does not count as use; `get_and_touch` does.
-/// The two are separate because a cache that is inspected by a monitor
-/// should not have its eviction order rearranged by being looked at.
+/// A put or a touch counts an entry as used, and eviction passes a used
+/// entry once, so the entry it evicts is close to the least recently used
+/// one rather than exactly it. Reading through `get` does not count as use;
+/// `get_and_touch` does. The two are separate because a cache that is
+/// inspected by a monitor should not have its eviction order rearranged by
+/// being looked at.
 #[pyclass(module = "subetha")]
 struct LruCache {
     inner: Box<RawLruCache>,
@@ -3110,8 +3861,8 @@ impl LruCache {
     ///
     /// Both widths are fixed: they are part of the layout every process
     /// reads out of the file, not a maximum this one is willing to store.
-    /// The cache never grows past the capacity, so a `put` into a full
-    /// one evicts the least recently used entry.
+    /// The cache never grows past the capacity, so a `put` of a new key
+    /// into a full one evicts an entry first.
     #[new]
     fn new(path: &str, capacity: u32, key_size: usize, value_size: usize) -> PyResult<Self> {
         if capacity == 0 {
@@ -3119,7 +3870,7 @@ impl LruCache {
         }
         RawLruCache::create(path, capacity, key_size, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the cache", e))
+            .map_err(|e| open_err("opening the cache", path, e))
     }
 
     /// Attach to a cache that already exists, raising `OSError` when it
@@ -3129,7 +3880,7 @@ impl LruCache {
     fn open(path: &str, capacity: u32, key_size: usize, value_size: usize) -> PyResult<Self> {
         RawLruCache::open(path, capacity, key_size, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the cache", e))
+            .map_err(|e| open_err("attaching to the cache", path, e))
     }
 
     #[getter]
@@ -3200,9 +3951,9 @@ impl LruCache {
             .map_err(|e| os_err("looking up", e))
     }
 
-    /// Put a key in at the most recent end, evicting the least recently
-    /// used first if the cache is full. `True` means the key was already
-    /// present and its value was replaced.
+    /// Put a key in, counted as used, evicting an entry first if the cache
+    /// is full and the key is new. `True` means the key was already present
+    /// and its value was replaced.
     fn put(&self, key: &[u8], value: &[u8]) -> PyResult<bool> {
         self.inner
             .put(key, value)
@@ -3214,8 +3965,8 @@ impl LruCache {
     /// Unlike the batch forms on the rings, this does not stop early: a
     /// cache always has room because a full one evicts instead of
     /// refusing, so the answer is always the length of what was handed
-    /// in. Put more pairs than the capacity and the earlier ones in the
-    /// same call are the ones evicted.
+    /// in. Put more pairs than the capacity and the cache keeps at most the
+    /// capacity of them, evicting as it goes.
     fn put_many(&self, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> PyResult<usize> {
         for (key, value) in &pairs {
             self.inner
@@ -3287,7 +4038,7 @@ impl HyperLogLog {
         }
         SharedHyperLogLog::create(path, precision)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the counter", e))
+            .map_err(|e| open_err("opening the counter", path, e))
     }
 
     /// Attach to a counter that already exists, raising `OSError` when it
@@ -3298,7 +4049,7 @@ impl HyperLogLog {
     fn open(path: &str, precision: u8) -> PyResult<Self> {
         SharedHyperLogLog::open(path, precision)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the counter", e))
+            .map_err(|e| open_err("attaching to the counter", path, e))
     }
 
     #[getter]
@@ -3393,7 +4144,7 @@ impl CountMinSketch {
         }
         SharedCountMinSketch::create(path, depth, width)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the sketch", e))
+            .map_err(|e| open_err("opening the sketch", path, e))
     }
 
     /// Attach to a sketch that already exists, raising `OSError` when it
@@ -3403,7 +4154,7 @@ impl CountMinSketch {
     fn open(path: &str, depth: u32, width: u32) -> PyResult<Self> {
         SharedCountMinSketch::open(path, depth, width)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the sketch", e))
+            .map_err(|e| open_err("attaching to the sketch", path, e))
     }
 
     /// The depth and width for an error of `epsilon` with confidence
@@ -3513,7 +4264,7 @@ impl BitVec {
         }
         SharedBitVec::create(path, capacity_bits)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the bit vector", e))
+            .map_err(|e| open_err("opening the bit vector", path, e))
     }
 
     /// Attach to a bit vector that already exists, raising `OSError` when
@@ -3522,7 +4273,7 @@ impl BitVec {
     fn open(path: &str, capacity_bits: usize) -> PyResult<Self> {
         SharedBitVec::open(path, capacity_bits)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the bit vector", e))
+            .map_err(|e| open_err("attaching to the bit vector", path, e))
     }
 
     #[getter]
@@ -3561,7 +4312,7 @@ impl BitVec {
     }
 
     /// Whether bit `index` is set, without changing it. An index past the
-    /// capacity is an `OSError`.
+    /// capacity is an `IndexError`.
     fn get(&self, index: usize) -> PyResult<bool> {
         self.inner.get(index).map_err(|e| os_err("reading a bit", e))
     }
@@ -3614,7 +4365,7 @@ impl Histogram {
         }
         SharedHistogram::create(path, &boundaries)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the histogram", e))
+            .map_err(|e| open_err("opening the histogram", path, e))
     }
 
     /// Attach to a histogram that already exists, raising `OSError` when
@@ -3625,7 +4376,7 @@ impl Histogram {
     fn open(path: &str, boundaries: Vec<u64>) -> PyResult<Self> {
         SharedHistogram::open(path, &boundaries)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the histogram", e))
+            .map_err(|e| open_err("attaching to the histogram", path, e))
     }
 
     #[getter]
@@ -3664,7 +4415,7 @@ impl Histogram {
     }
 
     /// How many values fell in one bucket, by its index. A bucket past
-    /// `n_buckets` is an `OSError`. Use `counts` when you want them all:
+    /// `n_buckets` is an `IndexError`. Use `counts` when you want them all:
     /// it costs one crossing rather than one per bucket.
     fn count(&self, bucket: usize) -> PyResult<u64> {
         self.inner
@@ -3725,7 +4476,7 @@ impl RateLimiter {
         }
         SharedRateLimiter::create(path, capacity, refill_per_second)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the limiter", e))
+            .map_err(|e| open_err("opening the limiter", path, e))
     }
 
     /// Attach to a limiter that already exists, raising `OSError` when it
@@ -3735,7 +4486,7 @@ impl RateLimiter {
     fn open(path: &str, capacity: u32, refill_per_second: u32) -> PyResult<Self> {
         SharedRateLimiter::open(path, capacity, refill_per_second)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the limiter", e))
+            .map_err(|e| open_err("attaching to the limiter", path, e))
     }
 
     #[getter]
@@ -3811,19 +4562,25 @@ impl RateLimiter {
 #[pyclass(module = "subetha")]
 struct Ring {
     inner: Arc<AdaptiveRing>,
+    /// The ring with the two wakers and the notify record beside its
+    /// files. Every send and receive goes through it, so a waiter in any
+    /// process wakes on them, whichever surface it waits from.
+    waiting: Box<BlockingAdaptiveRing>,
     /// The shape sidecar of a managed ring; none on a strict one.
     sidecar: Option<AdaptiveRingSidecar>,
 }
 
 impl Ring {
-    /// Hold `ring`, with a shape sidecar scanning it every `cadence`
-    /// when there is one.
-    fn run(ring: AdaptiveRing, cadence: Option<Duration>) -> Self {
+    /// Hold `ring`, made or opened at `path`, with its wakers beside it
+    /// and a shape sidecar scanning it every `cadence` when there is one.
+    fn run(ring: AdaptiveRing, path: &str, cadence: Option<Duration>) -> PyResult<Self> {
         let inner = Arc::new(ring);
+        let waiting = BlockingAdaptiveRing::beside_files(Arc::clone(&inner), path, MAX_WAITERS_DEFAULT)
+            .map_err(|e| open_err("opening the ring's wakers", path, e))?;
         let sidecar = cadence.map(|every| {
             AdaptiveRingSidecar::spawn(Arc::clone(&inner), DefaultRingShapePolicy::default(), every)
         });
-        Self { inner, sidecar }
+        Ok(Self { inner, waiting: Box::new(waiting), sidecar })
     }
 }
 
@@ -3867,9 +4624,9 @@ impl Ring {
         }
         let cadence = scan_cadence(managed, scan_interval_us, Some(SCAN_INTERVAL_DEFAULT_US), "ring")?;
         let ring = AdaptiveRing::create(path, max_producers, max_consumers, capacity)
-            .map_err(|e| os_err("opening the ring", e))?;
+            .map_err(|e| open_err("opening the ring", path, e))?;
         let ring = apply_stamps(ring, stamps)?;
-        Ok(Self::run(ring, cadence))
+        Self::run(ring, path, cadence)
     }
 
     /// Attach to a ring another holder created. `stamps` must be the
@@ -3893,9 +4650,9 @@ impl Ring {
         }
         let cadence = scan_cadence(managed, scan_interval_us, Some(SCAN_INTERVAL_DEFAULT_US), "ring")?;
         let ring = AdaptiveRing::open(path, max_producers, max_consumers, capacity)
-            .map_err(|e| os_err("attaching to the ring", e))?;
+            .map_err(|e| open_err("attaching to the ring", path, e))?;
         let ring = apply_stamps(ring, stamps)?;
-        Ok(Self::run(ring, cadence))
+        Self::run(ring, path, cadence)
     }
 
     /// Whether this handle runs a shape sidecar, set by `managed`.
@@ -3987,11 +4744,28 @@ impl Ring {
         self.inner.is_empty()
     }
 
-    /// Send one item as `producer`. `False` means the ring was full.
+    /// Send one item as `producer`. `False` means the ring was full. A
+    /// receiver waiting on the ring, in this process or another and
+    /// through any surface, wakes on it.
     fn send(&self, producer: usize, item: &[u8]) -> PyResult<bool> {
-        match self.inner.try_send(producer, item) {
+        match self.waiting.try_send(producer, item) {
             Ok(()) => Ok(true),
             Err(RingError::Full) => Ok(false),
+            Err(e) => Err(os_err("sending", e)),
+        }
+    }
+
+    /// Send one item as `producer`, waiting for room until `timeout`
+    /// seconds have passed; None waits as long as it takes. Answers
+    /// False on a timeout.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (producer, item, timeout = None))]
+    fn send_for(&self, py: Python<'_>, producer: usize, item: &[u8], timeout: Option<f64>) -> PyResult<bool> {
+        let wait = optional_duration(timeout)?;
+        match py.detach(|| self.waiting.send_blocking(producer, item, wait)) {
+            Ok(()) => Ok(true),
+            Err(BlockingError::Timeout) => Ok(false),
             Err(e) => Err(os_err("sending", e)),
         }
     }
@@ -4000,7 +4774,7 @@ impl Ring {
     fn send_many(&self, producer: usize, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut sent = 0;
         for item in &items {
-            match self.inner.try_send(producer, item) {
+            match self.waiting.try_send(producer, item) {
                 Ok(()) => sent += 1,
                 Err(RingError::Full) => break,
                 Err(e) => return Err(os_err("sending", e)),
@@ -4017,7 +4791,7 @@ impl Ring {
         }
         let mut sent = 0;
         for chunk in data.chunks(item_len) {
-            match self.inner.try_send(producer, chunk) {
+            match self.waiting.try_send(producer, chunk) {
                 Ok(()) => sent += 1,
                 Err(RingError::Full) => break,
                 Err(e) => return Err(os_err("sending", e)),
@@ -4027,9 +4801,10 @@ impl Ring {
     }
 
     /// Receive one item as `consumer`, or `None` when the ring is empty.
+    /// A sender waiting for room wakes on it.
     fn recv(&self, consumer: usize) -> PyResult<Option<Vec<u8>>> {
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
-        match self.inner.try_recv(consumer, &mut out) {
+        match self.waiting.try_recv(consumer, &mut out) {
             Ok(n) => {
                 out.truncate(n);
                 Ok(Some(out))
@@ -4039,12 +4814,32 @@ impl Ring {
         }
     }
 
+    /// Receive one item as `consumer`, waiting until one arrives or
+    /// `timeout` seconds have passed; None waits as long as it takes.
+    /// Answers None on a timeout. A send from any process wakes it,
+    /// whichever surface sent.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (consumer, timeout = None))]
+    fn recv_for(&self, py: Python<'_>, consumer: usize, timeout: Option<f64>) -> PyResult<Option<Vec<u8>>> {
+        let wait = optional_duration(timeout)?;
+        let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
+        match py.detach(|| self.waiting.recv_blocking(consumer, &mut out, wait)) {
+            Ok(n) => {
+                out.truncate(n);
+                Ok(Some(out))
+            }
+            Err(BlockingError::Timeout) => Ok(None),
+            Err(e) => Err(os_err("receiving", e)),
+        }
+    }
+
     /// Receive up to `max_items` in one crossing.
     fn recv_many(&self, consumer: usize, max_items: usize) -> PyResult<Vec<Vec<u8>>> {
         let mut taken = Vec::new();
         let mut out = vec![0u8; SPSC_PAYLOAD_BYTES];
         for _ in 0..max_items {
-            match self.inner.try_recv(consumer, &mut out) {
+            match self.waiting.try_recv(consumer, &mut out) {
                 Ok(n) => taken.push(out[..n].to_vec()),
                 Err(RingError::Empty) => break,
                 Err(e) => return Err(os_err("receiving", e)),
@@ -4053,22 +4848,101 @@ impl Ring {
         Ok(taken)
     }
 
+    /// Receive up to `max_items` into one buffer packed end to end, a
+    /// slot's width each, and return it with how many it holds. Nothing
+    /// is built per item.
+    fn recv_buffer(&self, consumer: usize, max_items: usize) -> PyResult<(Vec<u8>, usize)> {
+        let mut packed = vec![0u8; max_items.saturating_mul(SPSC_PAYLOAD_BYTES)];
+        let mut taken = 0;
+        for i in 0..max_items {
+            let at = i * SPSC_PAYLOAD_BYTES;
+            match self.waiting.try_recv(consumer, &mut packed[at..at + SPSC_PAYLOAD_BYTES]) {
+                Ok(_) => taken += 1,
+                Err(RingError::Empty) => break,
+                Err(e) => return Err(os_err("receiving", e)),
+            }
+        }
+        packed.truncate(taken * SPSC_PAYLOAD_BYTES);
+        Ok((packed, taken))
+    }
+
     /// Send a payload longer than a slot, carried in frames.
     fn send_frame(&self, producer: usize, payload: &[u8]) -> PyResult<bool> {
-        match self.inner.send_frame(producer, payload) {
+        match self.waiting.send_frame_as(producer, payload, LayoutHint::Auto) {
             Ok(_) => Ok(true),
             Err(RingError::Full) => Ok(false),
             Err(e) => Err(os_err("sending a frame", e)),
         }
     }
 
-    /// Receive a framed payload, or `None` when there is none waiting.
+    /// Send a payload longer than a slot, carried in frames, waiting for
+    /// room until `timeout` seconds have passed; None waits as long as it
+    /// takes. Answers False on a timeout. A receive from any process wakes
+    /// it, whichever surface received, and `close` ends the wait.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (producer, payload, timeout = None))]
+    fn send_frame_for(&self, py: Python<'_>, producer: usize, payload: &[u8], timeout: Option<f64>) -> PyResult<bool> {
+        let wait = optional_duration(timeout)?;
+        match py.detach(|| self.waiting.send_frame_blocking(producer, payload, LayoutHint::Auto, wait)) {
+            Ok(_) => Ok(true),
+            Err(BlockingError::Timeout) => Ok(false),
+            Err(e) => Err(os_err("sending a frame", e)),
+        }
+    }
+
+    /// End every wait through this handle, now and from here on: a wait
+    /// that would sleep raises `OSError` instead, while one that finds its
+    /// item or its room at once still takes it. Waits through other
+    /// handles carry on.
+    fn close(&self) {
+        self.waiting.close();
+    }
+
+    /// Receive a framed payload, or `None` when there is none waiting. A
+    /// plain item next on the ring stays there and raises `NotAFrame`;
+    /// `recv_any` takes it.
     fn recv_frame(&self, consumer: usize) -> PyResult<Option<Vec<u8>>> {
         let mut out = Vec::new();
-        match self.inner.recv_frame(consumer, &mut out) {
+        match self.waiting.recv_frame(consumer, &mut out) {
             Ok(_) => Ok(Some(out)),
             Err(RingError::Empty) => Ok(None),
             Err(e) => Err(os_err("receiving a frame", e)),
+        }
+    }
+
+    /// Receive the next item as `consumer`, a plain item or a frame, as
+    /// `(data, kind)` with `kind` one of "plain", "frame_inline" and
+    /// "frame_offset"; `None` when the ring is empty. A plain item's data
+    /// is its slot's payload, 63 bytes in a shape built of single-producer
+    /// cores and 56 in the Vyukov shape; a frame's is the payload it was
+    /// sent with. A sender waiting for room wakes on it.
+    fn recv_any(&self, consumer: usize) -> PyResult<Option<(Vec<u8>, &'static str)>> {
+        let mut out = Vec::new();
+        match self.waiting.recv_any(consumer, &mut out) {
+            Ok(item) => Ok(Some((out, item_kind_name(item)))),
+            Err(RingError::Empty) => Ok(None),
+            Err(e) => Err(os_err("receiving", e)),
+        }
+    }
+
+    /// `recv_any`, waiting until an item arrives or `timeout` seconds have
+    /// passed; None waits as long as it takes. Answers None on a timeout.
+    ///
+    /// Other Python threads run while this waits.
+    #[pyo3(signature = (consumer, timeout = None))]
+    fn recv_any_for(
+        &self,
+        py: Python<'_>,
+        consumer: usize,
+        timeout: Option<f64>,
+    ) -> PyResult<Option<(Vec<u8>, &'static str)>> {
+        let wait = optional_duration(timeout)?;
+        let mut out = Vec::new();
+        match py.detach(|| self.waiting.recv_any_blocking(consumer, &mut out, wait)) {
+            Ok(item) => Ok(Some((out, item_kind_name(item)))),
+            Err(BlockingError::Timeout) => Ok(None),
+            Err(e) => Err(os_err("receiving", e)),
         }
     }
 
@@ -4093,23 +4967,24 @@ impl Ring {
     /// without them it would have nothing to read and would hand back
     /// nothing at all.
     fn ordered_receiver(slf: Bound<'_, Self>, consumer: usize) -> PyResult<OrderedReceiver> {
-        // The ring sits in a box the Ring object owns, so its address
-        // does not change for as long as that object lives, and the
-        // handle held here keeps it alive at least as long as the
-        // receiver. That is what makes the borrow the receiver takes
-        // good for the receiver's whole life.
+        // The waiting ring sits in a box the Ring object owns and never
+        // replaces, so its address does not change for as long as that
+        // object lives, and the handle held here keeps it alive at least
+        // as long as the receiver. That is what makes the borrow the
+        // receiver takes good for the receiver's whole life. Popping
+        // through it wakes a sender waiting for room, as `recv` does.
         let held = slf.borrow();
-        let ring: *const AdaptiveRing = &*held.inner;
-        let ring: &'static AdaptiveRing = unsafe { &*ring };
+        let waiting: *const BlockingAdaptiveRing = &*held.waiting;
+        let waiting: &'static BlockingAdaptiveRing = unsafe { &*waiting };
         drop(held);
-        if !ring.is_stamped() {
+        if !waiting.ring().is_stamped() {
             return Err(PyValueError::new_err(
                 "an ordered receiver needs a ring built with stamps, \
                  such as Ring(path, capacity, stamps='counter')",
             ));
         }
         Ok(OrderedReceiver {
-            inner: AdaptiveOrderedReceiver::new(ring, consumer),
+            inner: AdaptiveOrderedReceiver::over_blocking(waiting, consumer),
             _owner: slf.unbind(),
         })
     }
@@ -4135,6 +5010,14 @@ impl Ring {
             self.inner.approx_len(),
             self.inner.sub_ring_capacity()
         )
+    }
+}
+
+fn item_kind_name(item: RingItem) -> &'static str {
+    match item {
+        RingItem::Plain => "plain",
+        RingItem::Frame(FrameClass::Inline) => "frame_inline",
+        RingItem::Frame(FrameClass::Offset) => "frame_offset",
     }
 }
 
@@ -4393,7 +5276,23 @@ fn check_layout(element_size: usize, alignment: usize) -> PyResult<()> {
 /// A last-in first-out stack in a mapped file, shared between processes.
 #[pyclass(module = "subetha")]
 struct Stack {
-    inner: Box<RawTreiberStack>,
+    /// The stack with the two wakers beside its file. Every push and pop
+    /// goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    inner: Box<BlockingStack>,
+}
+
+impl Stack {
+    /// Hold `stack`, made or opened at `path`, with its wakers beside it.
+    fn beside(stack: RawTreiberStack, path: &str) -> PyResult<Self> {
+        BlockingStack::beside_file(stack, path, MAX_WAITERS_DEFAULT)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the stack's wakers", path, e))
+    }
+
+    fn stack(&self) -> &RawTreiberStack {
+        self.inner.stack()
+    }
 }
 
 #[pymethods]
@@ -4414,9 +5313,8 @@ impl Stack {
         }
         check_layout(element_size, alignment)?;
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
-        RawTreiberStack::create(path, capacity, layout)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the stack", e))
+        let stack = RawTreiberStack::create(path, capacity, layout).map_err(|e| open_err("opening the stack", path, e))?;
+        Self::beside(stack, path)
     }
 
     /// Attach to a stack that already exists, raising `OSError` when it
@@ -4431,26 +5329,39 @@ impl Stack {
         }
         check_layout(element_size, alignment)?;
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
-        RawTreiberStack::open(path, capacity, layout)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the stack", e))
+        let stack = RawTreiberStack::open(path, capacity, layout).map_err(|e| open_err("attaching to the stack", path, e))?;
+        Self::beside(stack, path)
     }
 
     #[getter]
     fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.stack().capacity()
     }
 
     #[getter]
     fn element_size(&self) -> usize {
-        self.inner.slot_size()
+        self.stack().slot_size()
+    }
+
+    /// The alignment of each item, a power of two, as the layout written
+    /// into the file records it; `open` must be given the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.stack().layout().alignment
+    }
+
+    /// The tag the layout written into the file records; `open` must be
+    /// given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.stack().layout().tag
     }
 
     /// How many items are on it, read without stopping anyone, so it is
     /// a sighting rather than a promise.
     #[getter]
     fn approx_len(&self) -> usize {
-        self.inner.approx_len()
+        self.stack().approx_len()
     }
 
     /// Whether the stack looked empty when asked. Read without stopping
@@ -4458,12 +5369,12 @@ impl Stack {
     /// land the instant after. Treat `None` from `pop` as the real
     /// answer, and use this for reporting.
     fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.stack().is_empty()
     }
 
     /// Push one item. `False` means the stack is full.
     fn push(&self, item: &[u8]) -> PyResult<bool> {
-        match self.inner.push(item) {
+        match self.inner.try_push(item) {
             Ok(()) => Ok(true),
             Err(StackError::Full) => Ok(false),
             Err(e) => Err(os_err("pushing", e)),
@@ -4476,7 +5387,7 @@ impl Stack {
     fn push_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut pushed = 0;
         for item in &items {
-            match self.inner.push(item) {
+            match self.inner.try_push(item) {
                 Ok(()) => pushed += 1,
                 Err(StackError::Full) => break,
                 Err(e) => return Err(os_err("pushing", e)),
@@ -4487,8 +5398,8 @@ impl Stack {
 
     /// Take the top item, or `None` when it is empty.
     fn pop(&self) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; self.inner.slot_size()];
-        self.inner.pop(&mut out).map(|n| {
+        let mut out = vec![0u8; self.stack().slot_size()];
+        self.inner.try_pop(&mut out).map(|n| {
             out.truncate(n);
             out
         })
@@ -4511,8 +5422,8 @@ impl Stack {
     /// Look at the top without taking it. The bytes are a snapshot: a
     /// concurrent pop can retire the slot while this reads it.
     fn peek(&self) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; self.inner.slot_size()];
-        self.inner.peek(&mut out).map(|n| {
+        let mut out = vec![0u8; self.stack().slot_size()];
+        self.stack().peek(&mut out).map(|n| {
             out.truncate(n);
             out
         })
@@ -4523,7 +5434,7 @@ impl Stack {
     /// writes without this; flushing is about surviving a machine that
     /// stops.
     fn flush(&self) -> PyResult<()> {
-        self.inner.flush().map_err(|e| os_err("flushing", e))
+        self.stack().flush().map_err(|e| os_err("flushing", e))
     }
 
     /// Answer the same object, so a `with` block can give it a name.
@@ -4542,8 +5453,8 @@ impl Stack {
     fn __repr__(&self) -> String {
         format!(
             "<subetha.Stack about {} of {}>",
-            self.inner.approx_len(),
-            self.inner.capacity()
+            self.stack().approx_len(),
+            self.stack().capacity()
         )
     }
 }
@@ -4552,7 +5463,23 @@ impl Stack {
 /// end, and other processes steal from the other.
 #[pyclass(module = "subetha")]
 struct Deque {
-    inner: Box<RawDeque>,
+    /// The deque with the two wakers beside its file. Every push and
+    /// steal goes through it, so a waiter in any process wakes on them,
+    /// whichever surface it waits from.
+    inner: Box<BlockingDeque>,
+}
+
+impl Deque {
+    /// Hold `deque`, made or opened at `path`, with its wakers beside it.
+    fn beside(deque: RawDeque, path: &str) -> PyResult<Self> {
+        BlockingDeque::beside_file(deque, path, MAX_WAITERS_DEFAULT)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| open_err("opening the deque's wakers", path, e))
+    }
+
+    fn deque(&self) -> &RawDeque {
+        self.inner.deque()
+    }
 }
 
 #[pymethods]
@@ -4568,9 +5495,8 @@ impl Deque {
         }
         check_layout(element_size, alignment)?;
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
-        RawDeque::create(path, capacity, layout)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the deque", e))
+        let deque = RawDeque::create(path, capacity, layout).map_err(|e| open_err("opening the deque", path, e))?;
+        Self::beside(deque, path)
     }
 
     /// Attach as a thief: this handle steals from the deque another
@@ -4583,29 +5509,42 @@ impl Deque {
     fn open_as_thief(path: &str, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
         check_layout(element_size, alignment)?;
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
-        RawDeque::open_as_thief(path, layout)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the deque", e))
+        let deque = RawDeque::open_as_thief(path, layout).map_err(|e| open_err("attaching to the deque", path, e))?;
+        Self::beside(deque, path)
     }
 
     #[getter]
     fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.deque().capacity()
     }
 
     #[getter]
     fn element_size(&self) -> usize {
-        self.inner.layout().slot_size
+        self.deque().layout().slot_size
+    }
+
+    /// The alignment of each item, a power of two, as the layout written
+    /// into the file records it; `open_as_thief` must be given the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.deque().layout().alignment
+    }
+
+    /// The tag the layout written into the file records; `open_as_thief`
+    /// must be given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.deque().layout().tag
     }
 
     #[getter]
     fn approx_len(&self) -> usize {
-        self.inner.approx_len()
+        self.deque().approx_len()
     }
 
     /// Push at the owner's end. `False` means it is full.
     fn push(&self, item: &[u8]) -> PyResult<bool> {
-        match self.inner.push(item) {
+        match self.inner.try_push(item) {
             Ok(()) => Ok(true),
             Err(DequeError::Full) => Ok(false),
             Err(e) => Err(os_err("pushing", e)),
@@ -4618,7 +5557,7 @@ impl Deque {
     fn push_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut pushed = 0;
         for item in &items {
-            match self.inner.push(item) {
+            match self.inner.try_push(item) {
                 Ok(()) => pushed += 1,
                 Err(DequeError::Full) => break,
                 Err(e) => return Err(os_err("pushing", e)),
@@ -4629,8 +5568,8 @@ impl Deque {
 
     /// Take from the owner's end, or `None`.
     fn pop(&self) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; self.inner.layout().slot_size];
-        self.inner.pop(&mut out).map(|n| {
+        let mut out = vec![0u8; self.deque().layout().slot_size];
+        self.inner.try_pop(&mut out).map(|n| {
             out.truncate(n);
             out
         })
@@ -4640,8 +5579,8 @@ impl Deque {
     /// `None` means there was nothing to take, or that another thief won
     /// the race for it.
     fn steal(&self) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; self.inner.layout().slot_size];
-        self.inner.steal(&mut out).map(|n| {
+        let mut out = vec![0u8; self.deque().layout().slot_size];
+        self.inner.try_steal(&mut out).map(|n| {
             out.truncate(n);
             out
         })
@@ -4667,7 +5606,7 @@ impl Deque {
     /// writes without this; flushing is about surviving a machine that
     /// stops.
     fn flush(&self) -> PyResult<()> {
-        self.inner.flush().map_err(|e| os_err("flushing", e))
+        self.deque().flush().map_err(|e| os_err("flushing", e))
     }
 
     /// Answer the same object, so a `with` block can give it a name.
@@ -4687,8 +5626,8 @@ impl Deque {
     fn __repr__(&self) -> String {
         format!(
             "<subetha.Deque about {} of {}>",
-            self.inner.approx_len(),
-            self.inner.capacity()
+            self.deque().approx_len(),
+            self.deque().capacity()
         )
     }
 }
@@ -4725,7 +5664,7 @@ impl PubSub {
     fn new(path: &str, capacity: usize) -> PyResult<Self> {
         PubSubRing::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the pubsub ring", e))
+            .map_err(|e| open_err("opening the pubsub ring", path, e))
     }
 
     /// Attach to a pubsub ring that already exists, raising `OSError`
@@ -4735,7 +5674,7 @@ impl PubSub {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         PubSubRing::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the pubsub ring", e))
+            .map_err(|e| open_err("attaching to the pubsub ring", path, e))
     }
 
     #[getter]
@@ -5028,7 +5967,7 @@ impl LamportConsumer {
 #[pyfunction]
 fn lamport_pair(path: &str, capacity: usize) -> PyResult<(LamportProducer, LamportConsumer)> {
     let (p, c) = SharedRingSpsc::create_pair(path, capacity)
-        .map_err(|e| os_err("building the pair", e))?;
+        .map_err(|e| open_err("building the pair", path, e))?;
     Ok((
         LamportProducer { inner: Box::new(p) },
         LamportConsumer { inner: Box::new(c) },
@@ -5039,7 +5978,7 @@ fn lamport_pair(path: &str, capacity: usize) -> PyResult<(LamportProducer, Lampo
 #[pyfunction]
 fn lamport_pair_open(path: &str, capacity: usize) -> PyResult<(LamportProducer, LamportConsumer)> {
     let (p, c) = SharedRingSpsc::open_pair(path, capacity)
-        .map_err(|e| os_err("attaching to the pair", e))?;
+        .map_err(|e| open_err("attaching to the pair", path, e))?;
     Ok((
         LamportProducer { inner: Box::new(p) },
         LamportConsumer { inner: Box::new(c) },
@@ -5071,7 +6010,7 @@ impl FrameRegion {
     fn new(path: &str, block_size: usize, block_count: usize) -> PyResult<Self> {
         SubetnaFrameRegion::create(path, block_size, block_count)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the frame region", e))
+            .map_err(|e| open_err("opening the frame region", path, e))
     }
 
     /// Attach to a frame region that already exists, raising `OSError`
@@ -5082,7 +6021,7 @@ impl FrameRegion {
     fn open(path: &str, block_size: usize, block_count: usize) -> PyResult<Self> {
         SubetnaFrameRegion::open(path, block_size, block_count)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the frame region", e))
+            .map_err(|e| open_err("attaching to the frame region", path, e))
     }
 
     #[getter]
@@ -5117,7 +6056,10 @@ impl FrameRegion {
         }
         match self.inner.alloc() {
             Some(index) => {
-                self.inner.write_block(index, payload);
+                if !self.inner.write_block(index, payload) {
+                    self.inner.free(index);
+                    return Err(PyValueError::new_err("the payload is longer than a block"));
+                }
                 Ok(Some(index))
             }
             None => Ok(None),
@@ -5128,15 +6070,21 @@ impl FrameRegion {
     ///
     /// A payload longer than `block_size` is a `ValueError` rather than a
     /// truncated write, so a caller cannot lose the tail of a frame
-    /// without being told. A shorter one leaves the rest of the block as
-    /// it was, so a reader has to know how much of the block is its own.
+    /// without being told, and a block past the region is an `IndexError`
+    /// with nothing written. A shorter payload leaves the rest of the block
+    /// as it was, so a reader has to know how much of the block is its own.
     fn write_block(&self, index: u32, payload: &[u8]) -> PyResult<()> {
         if payload.len() > self.inner.block_size() {
             return Err(PyValueError::new_err(
                 "the payload is longer than a block",
             ));
         }
-        self.inner.write_block(index, payload);
+        if !self.inner.write_block(index, payload) {
+            return Err(PyIndexError::new_err(format!(
+                "block {index} is past the {} the region carries",
+                self.inner.block_count()
+            )));
+        }
         Ok(())
     }
 
@@ -5183,364 +6131,31 @@ impl FrameRegion {
     }
 }
 
-/// A reader-writer lock in a mapped file, held across processes.
-///
-/// The C ABI hands a caller a 64-bit token and trusts it to give the
-/// token back. Python has a better answer for the same problem, so this
-/// does not mirror that: `read()` and `write()` return an object that
-/// releases when its `with` block ends, on the way out of an exception
-/// as well as on the way out of a return.
-/// Frozen because every method takes `&self`, which is what lets a hold
-/// reach the lock through `get` without borrowing it from the
-/// interpreter, including from `Drop`.
-/// The lock is held through the parking wrapper, which is the same lock
-/// file with two small ones beside it carrying the wakeups. `inner`
-/// reaches the lock itself, so the waiting forms that spin and the ones
-/// that sleep are two ways at one lock rather than two locks.
-#[pyclass(module = "subetha", frozen)]
-struct RWLock {
-    parked: Box<BlockingRWLock>,
-}
-
-impl RWLock {
-    /// The lock underneath the parking wrapper.
-    fn inner(&self) -> &SharedRWLock {
-        self.parked.inner()
-    }
-}
-
-#[pymethods]
-impl RWLock {
-    /// Register this object with the process's sidecar; see
-    /// `Registration`.
-    #[pyo3(signature = (policy = None))]
-    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
-        let held = slf.borrow();
-        observe_instance(slf.as_any(), &**held.parked.inner(), policy)
-    }
-
-    /// Obtain the lock at `path`, creating it when the file does not
-    /// exist and attaching to the live one when it does.
-    ///
-    /// Creating it takes nothing. A hold comes from `read` or `write`,
-    /// and belongs to the thread that took it.
-    #[new]
-    fn new(path: &str) -> PyResult<Self> {
-        BlockingRWLock::create(path)
-            .map(|parked| Self { parked: Box::new(parked) })
-            .map_err(|e| PyOSError::new_err(format!("opening the lock: {e:?}")))
-    }
-
-    /// Attach to a lock that already exists, raising `OSError` when it
-    /// does not. Attaching takes nothing: `read` and `write` are what
-    /// take a hold.
-    #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
-        BlockingRWLock::open(path)
-            .map(|parked| Self { parked: Box::new(parked) })
-            .map_err(|e| PyOSError::new_err(format!("attaching to the lock: {e:?}")))
-    }
-
-    /// How many readers hold it right now.
-    #[getter]
-    fn readers(&self) -> u32 {
-        self.inner().reader_count()
-    }
-
-    /// Take the read hold, waiting for it. Other readers may hold it at
-    /// the same time; a writer may not.
-    ///
-    /// The interpreter is detached while this waits, so other Python
-    /// threads keep running rather than being held behind a lock this
-    /// thread is only queueing for.
-    fn read(slf: Bound<'_, Self>, py: Python<'_>) -> Hold {
-        let owner = slf.clone().unbind();
-        // Only the lock itself crosses into the detached closure: a
-        // `Bound` carries an interpreter marker and cannot. The guard
-        // borrows the lock and the hold outlives this call, so it is
-        // forgotten on purpose and `Hold` releases instead, which is what
-        // the C ABI does with the same guards.
-        let lock: &SharedRWLock = slf.get().inner();
-        py.detach(|| {
-            let guard = lock.read_lock();
-            std::mem::forget(guard);
-        });
-        Hold { owner, write: false, released: false }
-    }
-
-    /// Take the read hold, giving up after `timeout` seconds and
-    /// answering None.
-    ///
-    /// This one sleeps rather than spinning, so a long wait costs no
-    /// processor. It never waits past the deadline even if whoever holds
-    /// the lock never says it has finished, which is why the waiting
-    /// forms here are the bounded ones only.
-    fn read_for(slf: Bound<'_, Self>, py: Python<'_>, timeout: f64) -> PyResult<Option<Hold>> {
-        let owner = slf.clone().unbind();
-        let wait = duration_from(timeout)?;
-        let parked: &BlockingRWLock = &slf.get().parked;
-        match py.detach(|| parked.read_park_timeout(wait)) {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                Ok(Some(Hold { owner, write: false, released: false }))
-            }
-            Err(BlockingRWLockError::Timeout) => Ok(None),
-            Err(e) => Err(PyOSError::new_err(format!("taking the read hold: {e:?}"))),
-        }
-    }
-
-    /// Take the write hold, giving up after `timeout` seconds and
-    /// answering None.
-    fn write_for(slf: Bound<'_, Self>, py: Python<'_>, timeout: f64) -> PyResult<Option<Hold>> {
-        let owner = slf.clone().unbind();
-        let wait = duration_from(timeout)?;
-        let parked: &BlockingRWLock = &slf.get().parked;
-        match py.detach(|| parked.write_park_timeout(wait)) {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                Ok(Some(Hold { owner, write: true, released: false }))
-            }
-            Err(BlockingRWLockError::Timeout) => Ok(None),
-            Err(e) => Err(PyOSError::new_err(format!("taking the write hold: {e:?}"))),
-        }
-    }
-
-    /// Take the read hold if it is free, or answer `None`. Only a
-    /// contended lock answers `None`; anything else raises, so a broken
-    /// lock never reads as a busy one.
-    fn try_read(slf: Bound<'_, Self>) -> PyResult<Option<Hold>> {
-        let owner = slf.clone().unbind();
-        match slf.get().inner().try_read_lock() {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                Ok(Some(Hold { owner, write: false, released: false }))
-            }
-            Err(RWLockError::WouldBlock) => Ok(None),
-            Err(e) => Err(os_err("taking the read hold", e)),
-        }
-    }
-
-    /// Take the write hold, waiting for it. Nobody else holds it while
-    /// this does.
-    fn write(slf: Bound<'_, Self>, py: Python<'_>) -> Hold {
-        let owner = slf.clone().unbind();
-        let lock: &SharedRWLock = slf.get().inner();
-        py.detach(|| {
-            let guard = lock.write_lock();
-            std::mem::forget(guard);
-        });
-        Hold { owner, write: true, released: false }
-    }
-
-    /// Take the write hold if it is free, or answer `None`.
-    fn try_write(slf: Bound<'_, Self>) -> PyResult<Option<Hold>> {
-        let owner = slf.clone().unbind();
-        match slf.get().inner().try_write_lock() {
-            Ok(guard) => {
-                std::mem::forget(guard);
-                Ok(Some(Hold { owner, write: true, released: false }))
-            }
-            Err(RWLockError::WouldBlock) => Ok(None),
-            Err(e) => Err(os_err("taking the write hold", e)),
-        }
-    }
-
-    fn __repr__(&self) -> String {
-        format!("<subetha.RWLock readers={}>", self.inner().reader_count())
-    }
-}
-
-/// A hold on a lock, given back when its `with` block ends.
-///
-/// It keeps the lock object alive, so the box it points into outlives
-/// it, and it gives the hold back when dropped even if nobody wrote a
-/// `with` block. A hold belongs to the thread that took it, which is
-/// why this is unsendable rather than pretending otherwise.
-#[pyclass(module = "subetha", unsendable)]
-struct Hold {
-    /// The lock this came from, kept alive for as long as the hold is.
-    owner: Py<RWLock>,
-    write: bool,
-    released: bool,
-}
-
-#[pymethods]
-impl Hold {
-    /// Answer the same object, which is why a hold is normally taken as
-    /// `with lock.write() as held:` rather than bound to a name.
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    /// Give the lock back, and let an exception through.
-    ///
-    /// This one really does release, and releasing on the way out is the
-    /// point of taking a hold in a `with` block: an exception inside it
-    /// still gives the lock back, where a hold left to be collected keeps
-    /// every other process waiting until then. The hold belongs to the
-    /// thread that took it, so it must be given back on that thread.
-    #[pyo3(signature = (*_args))]
-    fn __exit__(&mut self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
-        self.give_back();
-        false
-    }
-
-    /// Give the hold back now rather than at the end of a block. Calling
-    /// it twice is harmless.
-    fn release(&mut self) {
-        self.give_back();
-    }
-
-    #[getter]
-    fn held(&self) -> bool {
-        !self.released
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "<subetha.Hold {} {}>",
-            if self.write { "write" } else { "read" },
-            if self.released { "released" } else { "held" }
-        )
-    }
-}
-
-impl Hold {
-    fn give_back(&mut self) {
-        if self.released {
-            return;
-        }
-        // `attach` costs nothing when the interpreter is already held,
-        // which it is on every path here including `Drop`, where Python
-        // is the one destroying this object.
-        Python::attach(|py| {
-            let lock = self.owner.bind(py).get();
-            if self.write {
-                lock.inner().release_write_for_blocking();
-            } else {
-                lock.inner().release_read_for_blocking();
-            }
-            // The hold was taken without keeping the guard that would
-            // do this on the way out, so it is done here. Without it a
-            // thread waiting in `read_for` or `write_for` sleeps to its
-            // deadline with the lock already free.
-            lock.parked.signal_unlock();
-        });
-        self.released = true;
-    }
-}
-
-impl Drop for Hold {
-    /// A hold nobody released is released here, so forgetting a `with`
-    /// block costs nothing worse than a later release.
-    fn drop(&mut self) {
-        self.give_back();
-    }
-}
-
 pyo3::create_exception!(
     subetha,
     Contended,
     pyo3::exceptions::PyException,
-    "Another live process holds the lease and its grace period has not \
-     run out, so this process cannot take it."
+    "Another writer holds the lane this claim needs, or every lane is \
+     held, so the claim could not be taken. Retry rather than writing \
+     elsewhere."
 );
 
-/// The most a lease's value can be. The lease's own region gives 48
-/// bytes to the value; four of them record how long the value is, so
-/// that a value ending in zero bytes comes back as it went in.
-const LEASE_VALUE_BYTES: usize = 44;
-
-/// What the families holding a fixed-size value put in one of their
-/// slots: a length and the bytes.
-///
-/// These families are generic over any value a Rust caller can copy,
-/// and Python has no such type to offer. Bytes are the one thing every
-/// caller has, and the length travels with them because a slot is a
-/// fixed size: without it a value ending in zero bytes would come back
-/// indistinguishable from a shorter one padded out.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Payload<const N: usize> {
-    len: u32,
-    bytes: [u8; N],
+/// Python bytes into the value a structure holds, a value past its room
+/// raised as `ValueError`, and the value back out as Python bytes.
+trait ItemBytes: Sized {
+    fn from_item(value: &[u8]) -> PyResult<Self>;
+    fn to_item(&self) -> Vec<u8>;
 }
 
-impl<const N: usize> Default for Payload<N> {
-    fn default() -> Self {
-        Self::empty()
+impl<const N: usize> ItemBytes for ByteValue<N> {
+    fn from_item(value: &[u8]) -> PyResult<Self> {
+        Self::from_bytes(value).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn to_item(&self) -> Vec<u8> {
+        ByteValue::as_bytes(self).to_vec()
     }
 }
-
-impl<const N: usize> Payload<N> {
-    fn empty() -> Self {
-        Self { len: 0, bytes: [0; N] }
-    }
-
-    fn from_bytes(value: &[u8]) -> PyResult<Self> {
-        if value.len() > N {
-            return Err(PyValueError::new_err(format!(
-                "a value here is at most {N} bytes, got {}",
-                value.len()
-            )));
-        }
-        let mut held = Self::empty();
-        held.len = value.len() as u32;
-        held.bytes[..value.len()].copy_from_slice(value);
-        Ok(held)
-    }
-
-    fn as_bytes(&self) -> Vec<u8> {
-        let len = (self.len as usize).min(N);
-        self.bytes[..len].to_vec()
-    }
-}
-
-/// A payload travels between processes as its length and then its
-/// bytes, little-endian, which is the same in every address space.
-///
-/// # Safety
-///
-/// `marshal` writes exactly `4 + N` bytes and `unmarshal` reads
-/// exactly that many. There are no pointers, handles or descriptors in
-/// it: a length and a run of bytes mean the same thing wherever they
-/// are read. A length larger than `N` cannot name real bytes, so it is
-/// refused as an invalid encoding rather than trusted.
-unsafe impl<const N: usize> subetha_core::Marshal for Payload<N> {
-    const PAYLOAD_BYTES: usize = 4 + N;
-
-    fn marshal(&self, dst: &mut [u8]) {
-        dst[..4].copy_from_slice(&self.len.to_le_bytes());
-        dst[4..4 + N].copy_from_slice(&self.bytes);
-    }
-
-    fn unmarshal(src: &[u8]) -> Result<Self, subetha_core::MarshalError> {
-        if src.len() < 4 + N {
-            return Err(subetha_core::MarshalError::ShortBuffer {
-                expected: 4 + N,
-                got: src.len(),
-            });
-        }
-        let len = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-        if len as usize > N {
-            return Err(subetha_core::MarshalError::InvalidEncoding);
-        }
-        let mut held = Self::empty();
-        held.len = len;
-        held.bytes.copy_from_slice(&src[4..4 + N]);
-        Ok(held)
-    }
-}
-
-/// What a lease holds, sized to the lease's own region.
-type LeaseValue = Payload<LEASE_VALUE_BYTES>;
-
-/// The most a value can be in the families whose slot is 56 bytes,
-/// four of which record the length.
-const SLOT_VALUE_BYTES: usize = 52;
-
-/// What those families hold.
-type SlotValue = Payload<SLOT_VALUE_BYTES>;
 
 /// One slot's versions, newest first, each as its value and the epochs
 /// it was born at and died at. A died of `None` is the current version.
@@ -5549,317 +6164,6 @@ type SlotHistory = Vec<(Vec<u8>, u64, Option<u64>)>;
 /// The entries a scan walked, as key and value, and the key to carry on
 /// from, which is `None` when the walk ran out of entries.
 type ScanPage = (Vec<(u64, u64)>, Option<u64>);
-
-/// One process at a time owns a small shared value, and if that process
-/// dies another takes it over rather than the value being stranded.
-///
-/// Ownership is by process id, and there are two ways to get it, which
-/// a caller has to know apart.
-///
-/// The first is that a lower process id takes the lease from a higher
-/// one on the spot, whether or not that owner is alive or has just
-/// beaten. This is what settles which process leads when several start
-/// at once and all want the same job, and it is deliberate: the answer
-/// is the same whoever asks, so the processes agree without talking. It
-/// also means a claim is not a lock against every other process, only
-/// against the ones with higher ids.
-///
-/// The second is the takeover of a quiet owner. A live owner says it is
-/// still here by calling `beat`. Time is counted in epochs the holders
-/// step themselves with `tick_epoch`, not in seconds: an owner that has
-/// not beaten for more than `grace_epochs` of them is treated as gone
-/// and any process may take over. Nothing steps the epoch on its own, so
-/// a lease whose holders never call `tick_epoch` never expires this way.
-///
-/// Taking a lease this process already holds succeeds and changes
-/// nothing, so a claim is safe to repeat.
-///
-/// The value is at most 44 bytes. It is a token saying who is doing what,
-/// not a place to put data; a `Region` is that.
-#[pyclass(module = "subetha")]
-struct OwnerLease {
-    inner: Box<SubethaOwnerLease<LeaseValue>>,
-}
-
-#[pymethods]
-impl OwnerLease {
-    /// Register this object with the process's sidecar; see
-    /// `Registration`.
-    #[pyo3(signature = (policy = None))]
-    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
-        let held = slf.borrow();
-        observe_instance(slf.as_any(), &*held.inner, policy)
-    }
-
-    /// Take the lease at `path`, creating it with `value` when it is not
-    /// there yet. Attaching to one that exists leaves its owner, its
-    /// term and its value alone, and `value` is then unused.
-    #[new]
-    #[pyo3(signature = (path, value = None))]
-    fn new(path: &str, value: Option<&[u8]>) -> PyResult<Self> {
-        let initial = LeaseValue::from_bytes(value.unwrap_or(&[]))?;
-        SubethaOwnerLease::create(path, initial)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| lease_err("opening the lease", e))
-    }
-
-    /// Attach to a lease that already exists, failing if it does not.
-    #[staticmethod]
-    fn open(path: &str) -> PyResult<Self> {
-        SubethaOwnerLease::open(path)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| lease_err("attaching to the lease", e))
-    }
-
-    /// Strip the lease at `path` back to no owner and this value. This
-    /// throws away a claim another process may still believe it has, so
-    /// it is for a lease known to be wedged rather than for ordinary use.
-    #[staticmethod]
-    #[pyo3(signature = (path, value = None))]
-    fn reset(path: &str, value: Option<&[u8]>) -> PyResult<Self> {
-        let initial = LeaseValue::from_bytes(value.unwrap_or(&[]))?;
-        SubethaOwnerLease::reset(path, initial)
-            .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| lease_err("resetting the lease", e))
-    }
-
-    /// Take the lease, answering False when a process with a lower id
-    /// holds it and has beaten within `grace_epochs`.
-    ///
-    /// It answers True when nobody holds it, when this process already
-    /// does, when the holder's id is higher than this one's, or when the
-    /// holder has been quiet for longer than the grace period.
-    ///
-    /// `pid` names the process claiming it, and defaults to this one.
-    /// Pass another only to stand in for a process that is not here,
-    /// which is what a test of the takeover does.
-    #[pyo3(signature = (grace_epochs = 0, pid = None))]
-    fn try_acquire(&self, grace_epochs: u64, pid: Option<u32>) -> bool {
-        self.inner.try_acquire(pid.unwrap_or_else(std::process::id), grace_epochs)
-    }
-
-    /// Give the lease back, answering False if this process did not hold
-    /// it.
-    #[pyo3(signature = (pid = None))]
-    fn release(&self, pid: Option<u32>) -> bool {
-        self.inner.release(pid.unwrap_or_else(std::process::id))
-    }
-
-    /// Take the lease for the length of a block, giving it back when the
-    /// block ends including on the way out of an exception.
-    ///
-    /// Raises `Contended` when a process with a lower id holds it and
-    /// has beaten within the grace period, because a block has to have
-    /// something to enter. `try_acquire` is the same question asked
-    /// without raising.
-    #[pyo3(signature = (grace_epochs = 0, pid = None))]
-    fn hold(slf: Bound<'_, Self>, grace_epochs: u64, pid: Option<u32>) -> PyResult<LeaseHold> {
-        let claimant = pid.unwrap_or_else(std::process::id);
-        if !slf.borrow().inner.try_acquire(claimant, grace_epochs) {
-            let holder = slf.borrow().inner.current_owner();
-            return Err(Contended::new_err(match holder {
-                Some(other) => format!("process {other} holds this lease"),
-                None => "the lease could not be taken".to_string(),
-            }));
-        }
-        Ok(LeaseHold {
-            owner: slf.unbind(),
-            pid: claimant,
-            released: false,
-        })
-    }
-
-    /// The value, readable only by the process holding the lease. None
-    /// when this process does not hold it.
-    #[pyo3(signature = (pid = None))]
-    fn read(&self, pid: Option<u32>) -> Option<Vec<u8>> {
-        self.inner
-            .read_as_owner(pid.unwrap_or_else(std::process::id))
-            .map(|held| held.as_bytes())
-    }
-
-    /// Write the value, answering False when this process does not hold
-    /// the lease.
-    #[pyo3(signature = (value, pid = None))]
-    fn write(&self, value: &[u8], pid: Option<u32>) -> PyResult<bool> {
-        let held = LeaseValue::from_bytes(value)?;
-        Ok(self
-            .inner
-            .write_as_owner(pid.unwrap_or_else(std::process::id), held))
-    }
-
-    /// Say this process is still here, so its claim does not lapse.
-    /// Answers False once it is no longer the owner.
-    #[pyo3(signature = (pid = None))]
-    fn beat(&self, pid: Option<u32>) -> bool {
-        self.inner.beat(pid.unwrap_or_else(std::process::id))
-    }
-
-    /// Step the epoch every holder measures the grace period in, and
-    /// give back the epoch this reached. Nothing steps it on its own.
-    fn tick_epoch(&self) -> u64 {
-        self.inner.tick_epoch()
-    }
-
-    /// The process holding the lease, or None when nobody does.
-    #[getter]
-    fn owner(&self) -> Option<u32> {
-        self.inner.current_owner()
-    }
-
-    /// Whether this process holds it.
-    #[pyo3(signature = (pid = None))]
-    fn held_by_me(&self, pid: Option<u32>) -> bool {
-        self.inner.am_i_owner(pid.unwrap_or_else(std::process::id))
-    }
-
-    /// Steps every time the lease changes hands, so a holder can tell a
-    /// takeover from an uninterrupted claim.
-    #[getter]
-    fn term(&self) -> u32 {
-        self.inner.lease_term()
-    }
-
-    /// Put the lease's file on the disk, and wait for it.
-    fn flush(&self) -> PyResult<()> {
-        self.inner.flush().map_err(|e| lease_err("flushing", e))
-    }
-
-    /// Ask for the lease's file to reach the disk without waiting.
-    fn flush_async(&self) -> PyResult<()> {
-        self.inner
-            .flush_async()
-            .map_err(|e| lease_err("flushing", e))
-    }
-
-    /// The most a value may be, in bytes.
-    #[classattr]
-    fn max_value_bytes() -> usize {
-        LEASE_VALUE_BYTES
-    }
-
-    fn __repr__(&self) -> String {
-        match self.inner.current_owner() {
-            Some(pid) => format!("<subetha.OwnerLease held by {pid} term={}>", self.inner.lease_term()),
-            None => "<subetha.OwnerLease unheld>".to_string(),
-        }
-    }
-}
-
-fn lease_err(doing: &str, e: LeaseError) -> PyErr {
-    match e {
-        LeaseError::IoError(kind) => {
-            PyOSError::new_err(format!("{doing}: {}", std::io::Error::from(kind)))
-        }
-        LeaseError::LayoutMismatch => PyValueError::new_err(format!(
-            "{doing}: the file is a lease of another shape"
-        )),
-        LeaseError::PayloadTooLarge => {
-            PyValueError::new_err(format!("{doing}: the value does not fit a lease"))
-        }
-        LeaseError::NotOwner => {
-            PyOSError::new_err(format!("{doing}: this process does not hold the lease"))
-        }
-        LeaseError::Contention => Contended::new_err(format!("{doing}: the lease is contended")),
-    }
-}
-
-/// A lease held for the length of a block. It gives the lease back when
-/// the block ends, and when dropped even if nobody wrote a block.
-#[pyclass(module = "subetha", unsendable)]
-struct LeaseHold {
-    /// The lease this came from, kept alive for as long as the hold is.
-    owner: Py<OwnerLease>,
-    pid: u32,
-    released: bool,
-}
-
-#[pymethods]
-impl LeaseHold {
-    /// Answer the same object, which is why a hold is normally taken as
-    /// `with lease.acquire() as held:` rather than bound to a name.
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    /// Give the lease back, and let an exception through.
-    ///
-    /// This one really does release, and that is the point of taking it
-    /// in a `with` block: an exception inside still hands the lease on,
-    /// where a hold left to be collected keeps the next owner waiting for
-    /// the lease to expire instead.
-    #[pyo3(signature = (*_args))]
-    fn __exit__(&mut self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
-        self.give_back();
-        false
-    }
-
-    /// The value under the lease this hold has.
-    fn read(&self, py: Python<'_>) -> Option<Vec<u8>> {
-        self.owner
-            .bind(py)
-            .borrow()
-            .inner
-            .read_as_owner(self.pid)
-            .map(|held| held.as_bytes())
-    }
-
-    /// Write the value under the lease this hold has.
-    fn write(&self, py: Python<'_>, value: &[u8]) -> PyResult<bool> {
-        let held = LeaseValue::from_bytes(value)?;
-        Ok(self
-            .owner
-            .bind(py)
-            .borrow()
-            .inner
-            .write_as_owner(self.pid, held))
-    }
-
-    /// Say this process is still here, so the claim does not lapse
-    /// during a long block.
-    fn beat(&self, py: Python<'_>) -> bool {
-        self.owner.bind(py).borrow().inner.beat(self.pid)
-    }
-
-    /// Give the lease back now rather than at the end of a block.
-    /// Calling it twice is harmless.
-    fn release(&mut self) {
-        self.give_back();
-    }
-
-    #[getter]
-    fn held(&self) -> bool {
-        !self.released
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "<subetha.LeaseHold pid={} {}>",
-            self.pid,
-            if self.released { "released" } else { "held" }
-        )
-    }
-}
-
-impl LeaseHold {
-    fn give_back(&mut self) {
-        if self.released {
-            return;
-        }
-        Python::attach(|py| {
-            self.owner.bind(py).borrow().inner.release(self.pid);
-        });
-        self.released = true;
-    }
-}
-
-impl Drop for LeaseHold {
-    /// A lease nobody gave back is given back here, so forgetting a
-    /// `with` block does not strand it until the grace period.
-    fn drop(&mut self) {
-        self.give_back();
-    }
-}
 
 /// A fixed number of items kept from a stream of any length, each one
 /// as likely to be kept as any other.
@@ -5893,7 +6197,7 @@ impl Reservoir {
         }
         SharedReservoirSampler::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the reservoir", e))
+            .map_err(|e| open_err("opening the reservoir", path, e))
     }
 
     /// Attach to a reservoir another holder made. The capacity must be
@@ -5902,14 +6206,14 @@ impl Reservoir {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedReservoirSampler::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the reservoir", e))
+            .map_err(|e| open_err("attaching to the reservoir", path, e))
     }
 
     /// Offer one value. Answers the place it was kept in, or None when
     /// the sample kept what it already had there instead. Neither answer
     /// is a failure: refusing is how the sample stays unbiased.
     fn record(&self, value: &[u8]) -> PyResult<Option<usize>> {
-        let held = SlotValue::from_bytes(value)?;
+        let held = SlotValue::from_item(value)?;
         Ok(self.inner.record(held))
     }
 
@@ -5918,7 +6222,7 @@ impl Reservoir {
     fn record_many(&self, values: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut kept = 0;
         for value in &values {
-            let held = SlotValue::from_bytes(value)?;
+            let held = SlotValue::from_item(value)?;
             if self.inner.record(held).is_some() {
                 kept += 1;
             }
@@ -5931,7 +6235,7 @@ impl Reservoir {
         self.inner
             .snapshot()
             .iter()
-            .map(|held| held.as_bytes())
+            .map(|held| held.to_item())
             .collect()
     }
 
@@ -6035,7 +6339,7 @@ impl BlockedBloomFilter {
     fn new(path: &str, bits: usize, hashes: u32) -> PyResult<Self> {
         SharedBlockedBloomFilter::create(path, bits, hashes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the filter", e))
+            .map_err(|e| open_err("opening the filter", path, e))
     }
 
     /// Attach to a filter another holder made, with the size and hash
@@ -6044,7 +6348,7 @@ impl BlockedBloomFilter {
     fn open(path: &str, bits: usize, hashes: u32) -> PyResult<Self> {
         SharedBlockedBloomFilter::open(path, bits, hashes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the filter", e))
+            .map_err(|e| open_err("attaching to the filter", path, e))
     }
 
     /// Empty the filter and remake it at this size, throwing away
@@ -6191,7 +6495,7 @@ impl HandleTable {
         }
         SharedHandleTable::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the table", e))
+            .map_err(|e| open_err("opening the table", path, e))
     }
 
     /// Attach to a table another holder made, with the capacity it was
@@ -6200,7 +6504,7 @@ impl HandleTable {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedHandleTable::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the table", e))
+            .map_err(|e| open_err("attaching to the table", path, e))
     }
 
     /// Empty the table and remake it at this capacity.
@@ -6213,7 +6517,7 @@ impl HandleTable {
 
     /// Put a value in and get its handle. Raises when the table is full.
     fn insert(&self, value: &[u8]) -> PyResult<u64> {
-        let held = LeaseValue::from_bytes(value)?;
+        let held = LeaseValue::from_item(value)?;
         self.inner
             .insert(held)
             .map(|handle| handle.raw())
@@ -6226,7 +6530,7 @@ impl HandleTable {
     fn insert_many(&self, values: Vec<Vec<u8>>) -> PyResult<Vec<u64>> {
         let mut handles = Vec::with_capacity(values.len());
         for value in &values {
-            let held = LeaseValue::from_bytes(value)?;
+            let held = LeaseValue::from_item(value)?;
             match self.inner.insert(held) {
                 Ok(handle) => handles.push(handle.raw()),
                 Err(HandleTableError::Full) => break,
@@ -6241,7 +6545,7 @@ impl HandleTable {
     fn get(&self, handle: u64) -> Option<Vec<u8>> {
         self.inner
             .get(handle_from_raw(handle))
-            .map(|held| held.as_bytes())
+            .map(|held| held.to_item())
     }
 
     /// Several values in one crossing, each None where the handle no
@@ -6252,7 +6556,7 @@ impl HandleTable {
             .map(|handle| {
                 self.inner
                     .get(handle_from_raw(handle))
-                    .map(|held| held.as_bytes())
+                    .map(|held| held.to_item())
             })
             .collect()
     }
@@ -6274,7 +6578,7 @@ impl HandleTable {
     fn remove(&self, handle: u64) -> Option<Vec<u8>> {
         self.inner
             .remove(handle_from_raw(handle))
-            .map(|held| held.as_bytes())
+            .map(|held| held.to_item())
     }
 
     #[getter]
@@ -6359,7 +6663,7 @@ impl TimePointTile {
     fn new(path: &str) -> PyResult<Self> {
         SharedTimePointTile::create(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the tile", e))
+            .map_err(|e| open_err("opening the tile", path, e))
     }
 
     /// Attach to a tile another holder made.
@@ -6367,7 +6671,7 @@ impl TimePointTile {
     fn open(path: &str) -> PyResult<Self> {
         SharedTimePointTile::open(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the tile", e))
+            .map_err(|e| open_err("attaching to the tile", path, e))
     }
 
     /// Empty the tile and remake it.
@@ -6381,7 +6685,7 @@ impl TimePointTile {
     /// Write a value at a version and get the place it went in. Raises
     /// when all sixteen places are taken.
     fn insert(&self, version: u64, value: &[u8]) -> PyResult<usize> {
-        let held = SlotValue::from_bytes(value)?;
+        let held = SlotValue::from_item(value)?;
         self.inner
             .insert(version, held)
             .map_err(|e| os_err("inserting", e))
@@ -6408,7 +6712,7 @@ impl TimePointTile {
         Ok(self
             .inner
             .at(lane)
-            .map(|(version, held)| (version, held.as_bytes())))
+            .map(|(version, held)| (version, held.to_item())))
     }
 
     /// Which places a reader at `version` can see, as sixteen bits with
@@ -6431,7 +6735,7 @@ impl TimePointTile {
             .filter_map(|lane| {
                 self.inner
                     .at(lane)
-                    .map(|(at, held)| (at, held.as_bytes()))
+                    .map(|(at, held)| (at, held.to_item()))
             })
             .collect()
     }
@@ -6529,7 +6833,7 @@ impl VersionChain {
         }
         SharedVersionedChain::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the chain", e))
+            .map_err(|e| open_err("opening the chain", path, e))
     }
 
     /// Attach to a chain another holder made, with the capacity it was
@@ -6538,7 +6842,7 @@ impl VersionChain {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedVersionedChain::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the chain", e))
+            .map_err(|e| open_err("attaching to the chain", path, e))
     }
 
     /// Empty the chain and remake it at this capacity.
@@ -6552,7 +6856,7 @@ impl VersionChain {
     /// Write a new version. The version number must be above the one
     /// already at the front, which is what keeps the history in order.
     fn push(&self, version: u64, value: &[u8]) -> PyResult<()> {
-        let held = LeaseValue::from_bytes(value)?;
+        let held = LeaseValue::from_item(value)?;
         self.inner
             .push(version, held)
             .map_err(|e| os_err("writing a version", e))
@@ -6561,7 +6865,7 @@ impl VersionChain {
     /// The value as it stood at `version`, or None when nothing had been
     /// written by then.
     fn read_at(&self, version: u64) -> Option<Vec<u8>> {
-        self.inner.read_at(version).map(|held| held.as_bytes())
+        self.inner.read_at(version).map(|held| held.to_item())
     }
 
     /// The version number and value at the front of the chain, or None
@@ -6570,7 +6874,7 @@ impl VersionChain {
     fn current(&self) -> Option<(u64, Vec<u8>)> {
         self.inner
             .current()
-            .map(|(version, held)| (version, held.as_bytes()))
+            .map(|(version, held)| (version, held.to_item()))
     }
 
     /// Throw away every version.
@@ -6668,7 +6972,10 @@ impl VersionedSlab {
         }
         SharedVersionedSlab::create(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the slab", e))
+            .map_err(|e| {
+                let file = if matches!(e, VersionedSlabError::Epochs(_)) { epochs_path } else { path };
+                open_err("opening the slab", file, e)
+            })
     }
 
     /// Attach to a slab another holder made, with the capacity and pin
@@ -6678,12 +6985,15 @@ impl VersionedSlab {
     fn open(path: &str, capacity: usize, epochs_path: &str, max_pins: usize) -> PyResult<Self> {
         SharedVersionedSlab::open(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the slab", e))
+            .map_err(|e| {
+                let file = if matches!(e, VersionedSlabError::Epochs(_)) { epochs_path } else { path };
+                open_err("attaching to the slab", file, e)
+            })
     }
 
     /// Write a slot, at the next epoch.
     fn set(&self, slot: usize, value: &[u8]) -> PyResult<()> {
-        let held = LeaseValue::from_bytes(value)?;
+        let held = LeaseValue::from_item(value)?;
         self.inner
             .set(slot, held)
             .map_err(|e| os_err("writing a slot", e))
@@ -6692,7 +7002,7 @@ impl VersionedSlab {
     /// Write a slot at a named epoch, for a caller stepping the epochs
     /// itself.
     fn set_at(&self, slot: usize, value: &[u8], born: u64) -> PyResult<()> {
-        let held = LeaseValue::from_bytes(value)?;
+        let held = LeaseValue::from_item(value)?;
         self.inner
             .set_at(slot, held, born)
             .map_err(|e| os_err("writing a slot", e))
@@ -6702,7 +7012,7 @@ impl VersionedSlab {
     fn get(&self, slot: usize) -> PyResult<Option<Vec<u8>>> {
         self.inner
             .get(slot)
-            .map(|found| found.map(|held| held.as_bytes()))
+            .map(|found| found.map(|held| held.to_item()))
             .map_err(|e| os_err("reading a slot", e))
     }
 
@@ -6717,7 +7027,7 @@ impl VersionedSlab {
             .into_iter()
             .map(|version| {
                 let died = if version.is_live() { None } else { Some(version.died) };
-                (version.value.as_bytes(), version.born, died)
+                (version.value.to_item(), version.born, died)
             })
             .collect())
     }
@@ -6727,7 +7037,7 @@ impl VersionedSlab {
     fn retire(&self, slot: usize) -> PyResult<Option<Vec<u8>>> {
         self.inner
             .retire(slot)
-            .map(|gone| gone.map(|held| held.as_bytes()))
+            .map(|gone| gone.map(|held| held.to_item()))
             .map_err(|e| os_err("retiring a slot", e))
     }
 
@@ -6735,7 +7045,7 @@ impl VersionedSlab {
     fn retire_at(&self, slot: usize, died: u64) -> PyResult<Option<Vec<u8>>> {
         self.inner
             .retire_at(slot, died)
-            .map(|gone| gone.map(|held| held.as_bytes()))
+            .map(|gone| gone.map(|held| held.to_item()))
             .map_err(|e| os_err("retiring a slot", e))
     }
 
@@ -6862,7 +7172,7 @@ impl SlabPin {
             .ok_or_else(|| PyValueError::new_err("this pin has been given back"))?;
         self.slab
             .get_at(slot, guard)
-            .map(|found| found.map(|held| held.as_bytes()))
+            .map(|found| found.map(|held| held.to_item()))
             .map_err(|e| os_err("reading a slot", e))
     }
 
@@ -6878,7 +7188,7 @@ impl SlabPin {
             found.push(
                 self.slab
                     .get_at(slot, guard)
-                    .map(|value| value.map(|held| held.as_bytes()))
+                    .map(|value| value.map(|held| held.to_item()))
                     .map_err(|e| os_err("reading a slot", e))?,
             );
         }
@@ -6956,7 +7266,10 @@ impl VersionedMap {
         }
         VersionedBTreeMap::create(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the map", e))
+            .map_err(|e| {
+                let file = if matches!(e, VersionedError::Epochs(_)) { epochs_path } else { path };
+                open_err("opening the map", file, e)
+            })
     }
 
     /// Attach to a map another holder made, with the capacity and pin
@@ -6966,7 +7279,10 @@ impl VersionedMap {
     fn open(path: &str, capacity: usize, epochs_path: &str, max_pins: usize) -> PyResult<Self> {
         VersionedBTreeMap::open(path, capacity, epochs_path, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the map", e))
+            .map_err(|e| {
+                let file = if matches!(e, VersionedError::Epochs(_)) { epochs_path } else { path };
+                open_err("attaching to the map", file, e)
+            })
     }
 
     /// Put an entry in at the next epoch, answering what the key held
@@ -7285,7 +7601,7 @@ impl LanedMap {
         }
         LanedVersionedMap::create(directory, lanes, nodes_per_lane, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(laned_err)
+            .map_err(|e| laned_err("opening the map", Some(directory), e))
     }
 
     /// Attach to a laned map another holder made, with the lane count,
@@ -7295,14 +7611,14 @@ impl LanedMap {
     fn open(directory: &str, lanes: usize, nodes_per_lane: usize, max_pins: usize) -> PyResult<Self> {
         LanedVersionedMap::open(directory, lanes, nodes_per_lane, max_pins)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(laned_err)
+            .map_err(|e| laned_err("attaching to the map", Some(directory), e))
     }
 
     /// Claim a free lane to write keys that are not in the map yet.
     /// Raises `Contended` when every lane is held.
     fn claim_lane(slf: Bound<'_, Self>) -> PyResult<LaneClaim> {
         let map = laned_map_of(&slf);
-        let guard = map.claim_lane().map_err(laned_err)?;
+        let guard = map.claim_lane().map_err(|e| laned_err("claiming a lane", None, e))?;
         Ok(LaneClaim {
             guard: Some(guard),
             _owner: slf.unbind(),
@@ -7315,7 +7631,9 @@ impl LanedMap {
     /// elsewhere: elsewhere is a different tree.
     fn claim_lane_for(slf: Bound<'_, Self>, key: u64) -> PyResult<LaneClaim> {
         let map = laned_map_of(&slf);
-        let guard = map.claim_lane_for(&key).map_err(laned_err)?;
+        let guard = map
+            .claim_lane_for(&key)
+            .map_err(|e| laned_err("claiming the key's lane", None, e))?;
         Ok(LaneClaim {
             guard: Some(guard),
             _owner: slf.unbind(),
@@ -7340,7 +7658,7 @@ impl LanedMap {
     /// Take a pin, fixing one epoch to scan every lane at.
     fn pin(slf: Bound<'_, Self>) -> PyResult<LanedPin> {
         let map = laned_map_of(&slf);
-        let guard = map.pin().map_err(laned_err)?;
+        let guard = map.pin().map_err(|e| laned_err("taking a pin", None, e))?;
         Ok(LanedPin {
             guard: Some(guard),
             map,
@@ -7368,7 +7686,7 @@ impl LanedMap {
         match self.inner.sweep() {
             Ok(freed) => Ok(freed),
             Err(LanedError::Versioned(VersionedError::Full)) => Ok(0),
-            Err(e) => Err(laned_err(e)),
+            Err(e) => Err(laned_err("sweeping", None, e)),
         }
     }
 
@@ -7376,7 +7694,9 @@ impl LanedMap {
     /// answering how many entries were touched. For a writer that died
     /// partway through a change spanning several lanes.
     fn void_epoch(&self, epoch: u64) -> PyResult<usize> {
-        self.inner.void_epoch(epoch).map_err(laned_err)
+        self.inner
+            .void_epoch(epoch)
+            .map_err(|e| laned_err("voiding an epoch", None, e))
     }
 
     /// How many lanes there are.
@@ -7391,7 +7711,7 @@ impl LanedMap {
     /// the entries without this; flushing is about surviving a machine
     /// that stops.
     fn flush(&self) -> PyResult<()> {
-        self.inner.flush().map_err(laned_err)
+        self.inner.flush().map_err(|e| laned_err("flushing", None, e))
     }
 
     /// Entries across every lane, counting the ones marked as no longer
@@ -7433,21 +7753,17 @@ fn laned_map_of(slf: &Bound<'_, LanedMap>) -> &'static LanedVersionedMap<u64, u6
     unsafe { &*map }
 }
 
-fn laned_err(e: LanedError) -> PyErr {
-    match e {
-        LanedError::NoFreeLane => {
-            Contended::new_err("every lane is held by another writer".to_string())
+/// A held lane raises [`Contended`] and a key in another lane
+/// [`WrongLane`]; every other failure raises as any SubEtha failure does,
+/// carrying `path` when the call opened the map's directory.
+fn laned_err(doing: &str, path: Option<&str>, e: LanedError) -> PyErr {
+    match (e, path) {
+        (e @ (LanedError::NoFreeLane | LanedError::LaneBusy(_)), _) => {
+            Contended::new_err(format!("{doing}: {e}"))
         }
-        LanedError::LaneBusy(lane) => {
-            Contended::new_err(format!("lane {lane} is held by another writer"))
-        }
-        LanedError::KeyAbsent => {
-            pyo3::exceptions::PyKeyError::new_err("no lane holds this key".to_string())
-        }
-        LanedError::KeyInAnotherLane(lane) => WrongLane::new_err(format!(
-            "this key belongs to lane {lane} and must be written through that lane"
-        )),
-        other => PyOSError::new_err(format!("{other}")),
+        (e @ LanedError::KeyInAnotherLane(_), _) => WrongLane::new_err(format!("{doing}: {e}")),
+        (e, Some(path)) => open_err(doing, path, e),
+        (e, None) => os_err(doing, e),
     }
 }
 
@@ -7473,13 +7789,17 @@ impl LaneClaim {
     /// Put an entry in this lane at the next epoch, answering what the
     /// key held before.
     fn insert(&self, key: u64, value: u64) -> PyResult<Option<u64>> {
-        self.guard()?.insert(key, value).map_err(laned_err)
+        self.guard()?
+            .insert(key, value)
+            .map_err(|e| laned_err("inserting", None, e))
     }
 
     /// Put an entry in at a named epoch, so every write of one change
     /// becomes visible together.
     fn insert_at(&self, key: u64, value: u64, born: u64) -> PyResult<Option<u64>> {
-        self.guard()?.insert_at(key, value, born).map_err(laned_err)
+        self.guard()?
+            .insert_at(key, value, born)
+            .map_err(|e| laned_err("inserting", None, e))
     }
 
     /// Put a run of entries in this lane in one crossing.
@@ -7487,7 +7807,7 @@ impl LaneClaim {
         let guard = self.guard()?;
         let mut before = Vec::with_capacity(entries.len());
         for (key, value) in entries {
-            before.push(guard.insert(key, value).map_err(laned_err)?);
+            before.push(guard.insert(key, value).map_err(|e| laned_err("inserting", None, e))?);
         }
         Ok(before)
     }
@@ -7495,12 +7815,16 @@ impl LaneClaim {
     /// Mark a key in this lane as no longer current, answering what it
     /// held. Raises `WrongLane` when the key lives in another lane.
     fn remove(&self, key: u64) -> PyResult<Option<u64>> {
-        self.guard()?.remove(&key).map_err(laned_err)
+        self.guard()?
+            .remove(&key)
+            .map_err(|e| laned_err("removing", None, e))
     }
 
     /// As `remove`, at a named epoch.
     fn remove_at(&self, key: u64, died: u64) -> PyResult<Option<u64>> {
-        self.guard()?.remove_at(&key, died).map_err(laned_err)
+        self.guard()?
+            .remove_at(&key, died)
+            .map_err(|e| laned_err("removing", None, e))
     }
 
     /// Give the lane back now rather than at the end of a block. Calling
@@ -7651,6 +7975,399 @@ impl LanedPin {
     }
 }
 
+pyo3::create_exception!(
+    subetha,
+    WriteConflict,
+    pyo3::exceptions::PyException,
+    "A write met a version of its key born after the statement's pin, from \
+     another epoch, which `epoch` names. The statement takes back what it \
+     wrote with `void_epoch` on its own ticket's epoch, publishes, and runs \
+     again under a fresh pin."
+);
+
+/// An ordered map any number of threads and processes write at once,
+/// keeping every version of a key that a pinned reader can still need.
+///
+/// Keys and values are both plain unsigned integers here, as in the other
+/// versioned maps. A statement takes a pin and then a ticket, writes under
+/// the ticket, reads at the pin, and publishes the ticket when it is done,
+/// so everything it wrote appears at once. One compare-and-swap decides each
+/// write, and a writer that loses is refused rather than made to wait: a
+/// key whose newest version was born after the pin by another epoch raises
+/// `WriteConflict`.
+///
+/// A pin or ticket from another index over the same epochs file works here
+/// too, which is how one ticket stamps several structures; one from an epoch
+/// table in another file keeps nothing this index reads in place.
+#[pyclass(module = "subetha")]
+struct VersionedIndex {
+    inner: Box<SharedVersionedIndex<u64, u64>>,
+}
+
+#[pymethods]
+impl VersionedIndex {
+    /// Obtain the index at `path` with its epochs at `epochs_path`, making
+    /// either that is absent and attaching to either that is present.
+    /// `max_pins` is how many pins, and as many tickets, may be held at
+    /// once. `chunk_bits` is the log2 of the slots each chunk file beside
+    /// `path` holds, 4 to 20; an index is attached at the size it was made
+    /// with.
+    #[new]
+    #[pyo3(signature = (path, epochs_path, max_pins = 16, chunk_bits = DEFAULT_CHUNK_BITS))]
+    fn new(path: &str, epochs_path: &str, max_pins: usize, chunk_bits: u32) -> PyResult<Self> {
+        if max_pins < 1 {
+            return Err(PyValueError::new_err("at least one reader must be able to pin"));
+        }
+        SharedVersionedIndex::create_with_chunks(path, epochs_path, max_pins, chunk_bits)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| {
+                let file = if matches!(e, IndexError::Epochs(_)) { epochs_path } else { path };
+                open_err("opening the index", file, e)
+            })
+    }
+
+    /// Attach to an index another holder made, with the pin count it was
+    /// made with.
+    #[staticmethod]
+    #[pyo3(signature = (path, epochs_path, max_pins = 16))]
+    fn open(path: &str, epochs_path: &str, max_pins: usize) -> PyResult<Self> {
+        if max_pins < 1 {
+            return Err(PyValueError::new_err("at least one reader must be able to pin"));
+        }
+        SharedVersionedIndex::open(path, epochs_path, max_pins)
+            .map(|inner| Self { inner: Box::new(inner) })
+            .map_err(|e| {
+                let file = if matches!(e, IndexError::Epochs(_)) { epochs_path } else { path };
+                open_err("attaching to the index", file, e)
+            })
+    }
+
+    /// Remove every file of the index at `path`: its main file and each
+    /// chunk file beside it, answering how many were removed and how many
+    /// were not there. The epochs file stays, since other structures may
+    /// stamp through it. A removal the operating system refuses raises
+    /// `OSError` whose `filename` is the first file refused.
+    #[staticmethod]
+    fn unlink<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        unlink_outcome(py, "the index's files", RawSharedVersionedIndex::unlink(path))
+    }
+
+    /// Take a pin, fixing the epoch a statement reads at. A statement takes
+    /// it before its ticket; give it back when the statement ends, or
+    /// reclaiming cannot move past it.
+    fn pin(slf: Bound<'_, Self>) -> PyResult<IndexPin> {
+        let index = index_of(&slf);
+        let guard = index.epochs().pin().map_err(|e| os_err("taking a pin", e))?;
+        Ok(IndexPin { guard: Some(guard), _owner: slf.unbind() })
+    }
+
+    /// Take a ticket, reserving the epoch a statement's writes are stamped
+    /// with. None of them is seen until it publishes.
+    fn begin(slf: Bound<'_, Self>) -> PyResult<IndexTicket> {
+        let index = index_of(&slf);
+        let guard = index.epochs().begin().map_err(|e| os_err("taking a ticket", e))?;
+        Ok(IndexTicket { guard: Some(guard), _owner: slf.unbind() })
+    }
+
+    /// Make `value` current for `key` in the statement holding `ticket`,
+    /// whose snapshot is `pin`; a `value` of None deletes. A second write
+    /// under the same ticket replaces its own version. Raises
+    /// `WriteConflict` when the key's newest version was born after the pin
+    /// by another epoch.
+    fn write(
+        &self,
+        py: Python<'_>,
+        key: u64,
+        value: Option<u64>,
+        ticket: PyRef<'_, IndexTicket>,
+        pin: PyRef<'_, IndexPin>,
+    ) -> PyResult<()> {
+        let stamp = ticket.guard()?;
+        let at = pin.guard()?;
+        self.inner.write(key, value, stamp, at).map_err(|e| index_err(py, "writing", e))
+    }
+
+    /// Take back what `epoch` wrote to `key`: its version goes and the one
+    /// it superseded is current again. False when the key's newest version
+    /// is not `epoch`'s: once a later version supersedes it, it is history a
+    /// reader may already have seen, and it stays.
+    fn void(&self, key: u64, epoch: u64) -> PyResult<bool> {
+        self.inner.void(&key, epoch).map_err(|e| os_err("voiding a version", e))
+    }
+
+    /// Take back everything `epoch` wrote, key by key, from the write list
+    /// of the ticket holding it, answering how many keys gave a version
+    /// back. This is how a statement refused with `WriteConflict` takes back
+    /// its own writes, and how the epoch of a dead ticket, which
+    /// `dead_tickets` names, is taken back before `free_dead_ticket`
+    /// releases its slot.
+    fn void_epoch(&self, epoch: u64) -> PyResult<usize> {
+        self.inner.void_epoch(epoch).map_err(|e| os_err("voiding an epoch", e))
+    }
+
+    /// The value of `key` the statement reading at `pin` sees, or the one
+    /// its own ticket `own` wrote; None when it sees none.
+    #[pyo3(signature = (key, pin, own = None))]
+    fn get_at(&self, key: u64, pin: PyRef<'_, IndexPin>, own: Option<PyRef<'_, IndexTicket>>) -> PyResult<Option<u64>> {
+        let at = pin.guard()?;
+        let mine = match &own {
+            Some(ticket) => Some(ticket.guard()?),
+            None => None,
+        };
+        self.inner.get_at(&key, at, mine).map_err(|e| os_err("reading", e))
+    }
+
+    /// The entries the statement reading at `pin` sees from `low` to
+    /// `high`, both inclusive and None for no bound there, those its own
+    /// ticket `own` wrote included, in key order, and the last key examined
+    /// when `limit` versions examined stopped the walk short of the end.
+    /// The next page passes that key plus one as `low`; None in its place
+    /// means the range is exhausted. A key's versions are never split across
+    /// two pages, every page examines at least one key, and bounds that
+    /// cross read as no rows.
+    #[pyo3(signature = (pin, low = None, high = None, limit = 1024, own = None))]
+    fn range_at(
+        &self,
+        pin: PyRef<'_, IndexPin>,
+        low: Option<u64>,
+        high: Option<u64>,
+        limit: usize,
+        own: Option<PyRef<'_, IndexTicket>>,
+    ) -> PyResult<ScanPage> {
+        let at = pin.guard()?;
+        let mine = match &own {
+            Some(ticket) => Some(ticket.guard()?),
+            None => None,
+        };
+        self.inner
+            .range_at(bound_of(&low), bound_of(&high), limit, at, mine)
+            .map_err(|e| os_err("reading a range", e))
+    }
+
+    /// Whether any key from `low` to `high` gained a version after `since`
+    /// from an epoch other than the one of `own`, a deletion included: what
+    /// a statement validates for each range it read before it publishes.
+    /// `pin` is held for the walk rather than read.
+    #[pyo3(signature = (pin, since, low = None, high = None, own = None))]
+    fn changed_since(
+        &self,
+        pin: PyRef<'_, IndexPin>,
+        since: u64,
+        low: Option<u64>,
+        high: Option<u64>,
+        own: Option<PyRef<'_, IndexTicket>>,
+    ) -> PyResult<bool> {
+        let at = pin.guard()?;
+        let mine = match &own {
+            Some(ticket) => Some(ticket.guard()?),
+            None => None,
+        };
+        self.inner
+            .changed_since(bound_of(&low), bound_of(&high), since, mine, at)
+            .map_err(|e| os_err("checking a range", e))
+    }
+
+    /// Drop every version superseded at or below the epoch table's reclaim
+    /// horizon and every key whose newest version is a deletion at or below
+    /// it, answering how many versions holding a value went. A held pin
+    /// keeps the horizon where it is, so what it can still see stays.
+    fn sweep(&self) -> PyResult<usize> {
+        self.inner.sweep().map_err(|e| os_err("sweeping", e))
+    }
+
+    /// The versions held, current and superseded, deletions included. It
+    /// walks every key.
+    fn version_count(&self) -> PyResult<usize> {
+        self.inner.version_count().map_err(|e| os_err("counting versions", e))
+    }
+
+    /// The keys whose newest version holds a value. It walks every key.
+    fn live_count(&self) -> PyResult<usize> {
+        self.inner.live_count().map_err(|e| os_err("counting keys", e))
+    }
+
+    /// The published epoch, held one below any open ticket's: the `since` a
+    /// statement records before it reads, for `changed_since`.
+    #[getter]
+    fn now(&self) -> u64 {
+        self.inner.epochs().now()
+    }
+
+    /// The epochs of tickets whose holders are gone: statements that will
+    /// never publish, each taken back with `void_epoch`.
+    fn dead_tickets(&self) -> Vec<u64> {
+        self.inner.epochs().dead_tickets()
+    }
+
+    /// Release a dead holder's ticket once `void_epoch` has taken its epoch
+    /// back. True when one was freed; a live holder's ticket is left alone.
+    fn free_dead_ticket(&self, epoch: u64) -> bool {
+        self.inner.epochs().free_dead_ticket(epoch)
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Leave the block without closing anything, and let an exception
+    /// through. A pin or ticket taken inside the block belongs in a `with`
+    /// block of its own.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        format!("<subetha.VersionedIndex at epoch {}>", self.inner.epochs().now())
+    }
+}
+
+/// The index inside a Python object, borrowed for as long as that object
+/// lives. It sits in a box the object owns, so its address does not change,
+/// and every holder of this reference also holds a handle on the object.
+fn index_of(slf: &Bound<'_, VersionedIndex>) -> &'static SharedVersionedIndex<u64, u64> {
+    let held = slf.borrow();
+    let index: *const SharedVersionedIndex<u64, u64> = &*held.inner;
+    drop(held);
+    unsafe { &*index }
+}
+
+/// A conflict raises [`WriteConflict`] with the refusing epoch as its
+/// `epoch`; every other failure raises as any SubEtha failure does.
+fn index_err(py: Python<'_>, doing: &str, e: IndexError) -> PyErr {
+    match e {
+        IndexError::Conflict { epoch } => {
+            let err = WriteConflict::new_err(format!("{doing}: {}", IndexError::Conflict { epoch }));
+            match err.value(py).setattr("epoch", epoch) {
+                Ok(()) => err,
+                Err(failed) => failed,
+            }
+        }
+        e => os_err(doing, e),
+    }
+}
+
+/// One fixed epoch for a statement to read a versioned index at. A pin held
+/// open stops reclaiming, so give it back when done; the block ending does
+/// that, and so does dropping it.
+#[pyclass(module = "subetha", unsendable)]
+struct IndexPin {
+    /// Declared first so it is dropped first, for the reason `SlabPin`
+    /// gives.
+    guard: Option<SubethaPinGuard<'static>>,
+    /// The index this came from, kept alive for as long as the pin is.
+    _owner: Py<VersionedIndex>,
+}
+
+#[pymethods]
+impl IndexPin {
+    /// The epoch this pin fixed.
+    #[getter]
+    fn epoch(&self) -> PyResult<u64> {
+        self.guard().map(|guard| guard.epoch())
+    }
+
+    #[getter]
+    fn held(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Give the pin back now rather than at the end of a block. Calling it
+    /// twice is harmless.
+    fn release(&mut self) {
+        self.guard = None;
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Give the pin back, and let an exception through.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        self.guard = None;
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.guard {
+            Some(guard) => format!("<subetha.IndexPin at epoch {}>", guard.epoch()),
+            None => "<subetha.IndexPin given back>".to_string(),
+        }
+    }
+}
+
+impl IndexPin {
+    fn guard(&self) -> PyResult<&SubethaPinGuard<'static>> {
+        self.guard
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("this pin has been given back"))
+    }
+}
+
+/// One statement's writes to a versioned index: the epoch each is stamped
+/// with, none seen until the ticket publishes. The block ending publishes
+/// it, and so do `publish` and dropping it, so a statement that must not
+/// be seen takes back what it wrote with `void_epoch` first.
+#[pyclass(module = "subetha", unsendable)]
+struct IndexTicket {
+    /// Declared first so it is dropped first, for the reason `SlabPin`
+    /// gives.
+    guard: Option<SubethaEpochTicket<'static>>,
+    /// The index this came from, kept alive for as long as the ticket is.
+    _owner: Py<VersionedIndex>,
+}
+
+#[pymethods]
+impl IndexTicket {
+    /// The epoch this statement's writes are stamped with.
+    #[getter]
+    fn epoch(&self) -> PyResult<u64> {
+        self.guard().map(|guard| guard.epoch())
+    }
+
+    #[getter]
+    fn held(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Publish now rather than at the end of a block: every write under the
+    /// ticket is seen by every pin taken from now on, all at once. Calling
+    /// it twice is harmless.
+    fn publish(&mut self) {
+        self.guard = None;
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Publish, and let an exception through.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        self.guard = None;
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        match &self.guard {
+            Some(guard) => format!("<subetha.IndexTicket at epoch {}>", guard.epoch()),
+            None => "<subetha.IndexTicket published>".to_string(),
+        }
+    }
+}
+
+impl IndexTicket {
+    fn guard(&self) -> PyResult<&SubethaEpochTicket<'static>> {
+        self.guard
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("this ticket has been published"))
+    }
+}
+
 /// Who sends to whom, counted, so the shape of the traffic can be read
 /// off it rather than guessed at.
 ///
@@ -7703,7 +8420,7 @@ impl TopologyMap {
         };
         built
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the topology", e))
+            .map_err(|e| open_err("opening the topology", path, e))
     }
 
     /// Attach to a topology another holder made, with the participant
@@ -7712,7 +8429,7 @@ impl TopologyMap {
     fn open(path: &str, participants: usize) -> PyResult<Self> {
         SharedTopologyMap::open(path, participants)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the topology", e))
+            .map_err(|e| open_err("attaching to the topology", path, e))
     }
 
     /// Empty the counts and remake the map at this size, throwing away
@@ -7885,7 +8602,7 @@ impl Graph {
         }
         SharedGraph::create(path, max_nodes, max_edges)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the graph", e))
+            .map_err(|e| open_err("opening the graph", path, e))
     }
 
     /// Attach to a graph another holder made, with the sizes it was made
@@ -7894,7 +8611,7 @@ impl Graph {
     fn open(path: &str, max_nodes: usize, max_edges: usize) -> PyResult<Self> {
         SharedGraph::open(path, max_nodes, max_edges)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the graph", e))
+            .map_err(|e| open_err("attaching to the graph", path, e))
     }
 
     /// Add a node carrying `value`, answering its index.
@@ -8029,12 +8746,14 @@ impl Graph {
     }
 }
 
-/// A set that changes how it stores itself as it grows.
+/// A set that can change how it stores itself as it grows.
 ///
 /// A small set is a plain list, which is the fastest thing to walk when
 /// there is little to walk. Past a point walking costs more than hashing
-/// does, and the set moves itself to a map. `strategy` says which it is
-/// using now, and `migrate_to` moves it by hand.
+/// does, and the set is better as a map. `strategy` says which it is
+/// using now, `op_counts` what it has been asked, and `migrate_to` moves
+/// it. Any number of threads and processes add to it at once, and none
+/// waits on another.
 #[pyclass(module = "subetha")]
 struct Universal {
     inner: Box<SharedUniversal<u64>>,
@@ -8050,8 +8769,9 @@ impl Universal {
         observe_instance(slf.as_any(), &*held.inner, policy)
     }
 
-    /// The set lives in files beside the path given, one per way of
-    /// storing it.
+    /// The set lives in files beside the path given: a state file, and a
+    /// table for each way of storing it. A new set starts empty as a list;
+    /// one that exists is attached to as it stands.
     #[new]
     fn new(path: &str, capacity: usize) -> PyResult<Self> {
         if capacity < 1 {
@@ -8059,7 +8779,7 @@ impl Universal {
         }
         SharedUniversal::create(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the set", e))
+            .map_err(|e| open_err("opening the set", path, e))
     }
 
     /// Attach to a set another holder made, with the capacity it was
@@ -8068,10 +8788,11 @@ impl Universal {
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
         SharedUniversal::open(path, capacity)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the set", e))
+            .map_err(|e| open_err("attaching to the set", path, e))
     }
 
-    /// Empty the set and remake it at this capacity.
+    /// Remove every table at `path` and start an empty set at this
+    /// capacity. For a caller that knows nobody else holds the set.
     #[staticmethod]
     fn reset(path: &str, capacity: usize) -> PyResult<Self> {
         SharedUniversal::reset(path, capacity)
@@ -8079,27 +8800,34 @@ impl Universal {
             .map_err(|e| os_err("resetting the set", e))
     }
 
-    /// Add a value to the set.
-    ///
-    /// This is a set, so adding a value already there changes nothing and
-    /// is not an error. The insert may be what tips the set from one
-    /// storage strategy to the other, which `strategy` and `migrations`
-    /// report; that happens underneath and nothing about the call says
-    /// so.
-    fn insert(&self, value: u64) -> PyResult<()> {
+    /// Remove every file of the set at `path`: its state file and each
+    /// table, answering how many were removed and how many were not
+    /// there. A removal the operating system refuses raises `OSError`
+    /// whose `filename` is the first file refused. A holder still open
+    /// keeps its mappings until it is dropped.
+    #[staticmethod]
+    fn unlink<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        unlink_outcome(py, "the set's files", SharedUniversal::<u64>::unlink(path))
+    }
+
+    /// Add a value, answering True when it was new and False when the
+    /// set already held it. Of several holders adding one value at once,
+    /// in any processes, exactly one is told it was new.
+    fn insert(&self, value: u64) -> PyResult<bool> {
         self.inner
             .insert(value)
             .map_err(|e| os_err("inserting", e))
     }
 
-    /// Add a run of values in one crossing.
+    /// Add a run of values in one crossing, answering how many were new.
     fn insert_many(&self, values: Vec<u64>) -> PyResult<usize> {
-        for value in &values {
-            self.inner
-                .insert(*value)
-                .map_err(|e| os_err("inserting", e))?;
+        let mut added = 0;
+        for value in values {
+            if self.inner.insert(value).map_err(|e| os_err("inserting", e))? {
+                added += 1;
+            }
         }
-        Ok(values.len())
+        Ok(added)
     }
 
     /// Whether the value is in the set. Exact, not probabilistic: unlike
@@ -8135,9 +8863,8 @@ impl Universal {
         self.inner.snapshot().map_err(|e| os_err("reading", e))
     }
 
-    /// Take every value out, so the set is empty again. The storage
-    /// strategy it had migrated to is kept rather than reset, and
-    /// `migrations` goes on counting from where it was.
+    /// Take every value out, so the set is empty again. It keeps the way
+    /// of storing itself it had, and `version` steps as for a migration.
     fn clear(&self) -> PyResult<()> {
         self.inner.clear().map_err(|e| os_err("clearing", e))
     }
@@ -8148,25 +8875,27 @@ impl Universal {
         strategy_name(self.inner.strategy())
     }
 
-    /// Steps each time the set moves to another way of storing itself,
-    /// so a holder can tell that what it read the shape of has changed.
+    /// Steps each time the set migrates or is cleared, so a holder that
+    /// reads it before and after a look at the set can tell whether the
+    /// set moved underneath.
     #[getter]
-    fn migrations(&self) -> u32 {
+    fn version(&self) -> u32 {
         self.inner.strategy_version()
     }
 
-    /// Steps only when `migrations` runs past what a thirty-two bit
-    /// count holds and starts again. A holder comparing what it saw
-    /// before has to compare this and `migrations` together, because on
-    /// its own `migrations` can come back round to a number already
-    /// seen.
+    /// Steps only when `version` runs past what a thirty-two bit count
+    /// holds and starts again. A holder comparing what it saw before has
+    /// to compare this and `version` together, because on its own
+    /// `version` can come back round to a number already seen.
     #[getter]
     fn generation(&self) -> u16 {
         self.inner.strategy_generation()
     }
 
-    /// Move the set to `list` or `map` by hand. Moving it to where it
-    /// already is does nothing.
+    /// Move the set to `list` or `map`, carrying every value across.
+    /// Moving it to where it already is does nothing. When another holder
+    /// moves the set first, that move is finished and this raises
+    /// `OSError` naming the state that stands.
     fn migrate_to(&self, strategy: &str) -> PyResult<()> {
         let target = match strategy {
             "list" => Strategy::Vec,
@@ -8182,8 +8911,8 @@ impl Universal {
             .map_err(|e| os_err("migrating", e))
     }
 
-    /// How many inserts and how many lookups have been made, in that
-    /// order, which is what the set weighs when deciding to move itself.
+    /// How many inserts and how many lookups every holder has made, in
+    /// that order: what a caller deciding whether to move the set weighs.
     #[getter]
     fn op_counts(&self) -> (u64, u64) {
         self.inner.op_histogram()
@@ -8259,7 +8988,7 @@ impl Tower {
         let levels = tower_levels(levels);
         RawKTower::create(path, capacity, value_size, &levels)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| tower_err("opening the tower", e))
+            .map_err(|e| open_err("opening the tower", path, e))
     }
 
     /// Attach to a tower another holder made, with the shape it was made
@@ -8274,7 +9003,7 @@ impl Tower {
         let levels = tower_levels(levels);
         RawKTower::open(path, capacity, value_size, &levels)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| tower_err("attaching to the tower", e))
+            .map_err(|e| open_err("attaching to the tower", path, e))
     }
 
     /// Store a value, taking a fresh place on the top level, and answer
@@ -8283,7 +9012,7 @@ impl Tower {
         let mut path = vec![0u32; self.inner.depth()];
         self.inner
             .append(value, &mut path)
-            .map_err(|e| tower_err("storing a value", e))?;
+            .map_err(|e| os_err("storing a value", e))?;
         Ok(path)
     }
 
@@ -8295,7 +9024,7 @@ impl Tower {
             let mut path = vec![0u32; depth];
             self.inner
                 .append(value, &mut path)
-                .map_err(|e| tower_err("storing a value", e))?;
+                .map_err(|e| os_err("storing a value", e))?;
             paths.push(path);
         }
         Ok(paths)
@@ -8311,7 +9040,7 @@ impl Tower {
         let mut path = vec![0u32; self.inner.depth()];
         self.inner
             .insert_at_top(top, value, &mut path)
-            .map_err(|e| tower_err("storing a value", e))?;
+            .map_err(|e| os_err("storing a value", e))?;
         Ok(path)
     }
 
@@ -8321,7 +9050,7 @@ impl Tower {
         let mut out = vec![0u8; self.inner.value_size()];
         self.inner
             .get(&path, &mut out)
-            .map_err(|e| tower_err("reading a value", e))?;
+            .map_err(|e| os_err("reading a value", e))?;
         Ok(out)
     }
 
@@ -8338,7 +9067,7 @@ impl Tower {
             let mut out = vec![0u8; size];
             self.inner
                 .get(path, &mut out)
-                .map_err(|e| tower_err(&format!("reading path {nth}"), e))?;
+                .map_err(|e| os_err(&format!("reading path {nth}"), e))?;
             found.push(out);
         }
         Ok(found)
@@ -8361,7 +9090,7 @@ impl Tower {
     /// Another process mapping the same file sees the values without
     /// this; flushing is about surviving a machine that stops.
     fn flush(&self) -> PyResult<()> {
-        self.inner.flush().map_err(|e| tower_err("flushing", e))
+        self.inner.flush().map_err(|e| os_err("flushing", e))
     }
 
     /// Values stored at the bottom level.
@@ -8397,18 +9126,6 @@ fn tower_levels(levels: Vec<(String, usize)>) -> Vec<(PathBuf, usize)> {
         .into_iter()
         .map(|(path, capacity)| (PathBuf::from(path), capacity))
         .collect()
-}
-
-fn tower_err(doing: &str, e: RawTowerError) -> PyErr {
-    match e {
-        RawTowerError::WrongSize { expected, found } => PyValueError::new_err(format!(
-            "{doing}: this tower wants {expected} where {found} was given"
-        )),
-        RawTowerError::ZeroDepth => {
-            PyValueError::new_err(format!("{doing}: a tower has at least one level"))
-        }
-        other => PyOSError::new_err(format!("{doing}: {other:?}")),
-    }
 }
 
 /// What a stream needs, written down, so the shape underneath it can be
@@ -8698,6 +9415,23 @@ fn duration_from(seconds: f64) -> PyResult<Duration> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
+/// A removal's counts as a dict of `removed` and `missing`, or its first
+/// refusal raised as `OSError` whose `filename` is the file refused.
+fn unlink_outcome<'py>(
+    py: Python<'py>,
+    what: &str,
+    found: UnlinkReport,
+) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+    if let Some((first, kind, text)) = found.first_failure {
+        let doing = format!("removing {what}, {} refused", found.failed);
+        return Err(open_err(&doing, first, std::io::Error::new(kind, text)));
+    }
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("removed", found.removed)?;
+    dict.set_item("missing", found.missing)?;
+    Ok(dict)
+}
+
 /// The sending end of a link across a network that keeps working as the
 /// network gets worse.
 ///
@@ -8747,7 +9481,7 @@ impl SensSender {
         config.policy = code_policy_from_name(code)?;
         UnifiedSensSender::connect((local.0.as_str(), local.1), peer, config)
             .map(|inner| Self { inner: Box::new(inner), max_item: max_item_size })
-            .map_err(|e| PyOSError::new_err(format!("opening the link: {e}")))
+            .map_err(|e| os_err("opening the link", e))
     }
 
     /// Send one item, of anything up to `max_item_size` bytes.
@@ -8755,7 +9489,7 @@ impl SensSender {
         self.check_fits(item)?;
         self.inner
             .send_item(item)
-            .map_err(|e| PyOSError::new_err(format!("sending: {e}")))
+            .map_err(|e| os_err("sending", e))
     }
 
     /// Send a run of items in one crossing, which is the shape to reach
@@ -8772,7 +9506,7 @@ impl SensSender {
         for item in &items {
             self.inner
                 .send_item(item)
-                .map_err(|e| PyOSError::new_err(format!("sending: {e}")))?;
+                .map_err(|e| os_err("sending", e))?;
         }
         Ok(items.len())
     }
@@ -8790,7 +9524,7 @@ impl SensSender {
         self.inner
             .local_addr()
             .map(|addr| (addr.ip().to_string(), addr.port()))
-            .map_err(|e| PyOSError::new_err(format!("reading the address: {e}")))
+            .map_err(|e| os_err("reading the address", e))
     }
 
     /// Which way of working out the extra traffic is in use now, `rlc`
@@ -8862,7 +9596,7 @@ impl SensReceiver {
         config.policy = code_policy_from_name(code)?;
         UnifiedSensReceiver::bind((local.0.as_str(), local.1), config)
             .map(|inner| Self { inner: Box::new(inner), max_item: max_item_size })
-            .map_err(|e| PyOSError::new_err(format!("opening the link: {e}")))
+            .map_err(|e| os_err("opening the link", e))
     }
 
     /// The largest an item may be on this link.
@@ -8877,7 +9611,7 @@ impl SensReceiver {
     fn poll(&mut self) -> PyResult<Vec<Vec<u8>>> {
         self.inner
             .poll()
-            .map_err(|e| PyOSError::new_err(format!("reading: {e}")))
+            .map_err(|e| os_err("reading", e))
     }
 
     /// As `poll`, and also which sender each item came from, for a
@@ -8885,7 +9619,7 @@ impl SensReceiver {
     fn poll_from(&mut self) -> PyResult<Vec<(u64, Vec<u8>)>> {
         self.inner
             .poll_from()
-            .map_err(|e| PyOSError::new_err(format!("reading: {e}")))
+            .map_err(|e| os_err("reading", e))
     }
 
     /// The address this listens on, which is worth reading when the port
@@ -8895,7 +9629,7 @@ impl SensReceiver {
         self.inner
             .local_addr()
             .map(|addr| (addr.ip().to_string(), addr.port()))
-            .map_err(|e| PyOSError::new_err(format!("reading the address: {e}")))
+            .map_err(|e| os_err("reading the address", e))
     }
 
     /// Which way of working out the extra traffic is in use now, `rlc`
@@ -9003,7 +9737,7 @@ fn bridge_runtime() -> PyResult<&'static tokio::runtime::Runtime> {
         return Ok(running);
     }
     let built = tokio::runtime::Runtime::new()
-        .map_err(|e| PyOSError::new_err(format!("starting the bridge runtime: {e}")))?;
+        .map_err(|e| os_err("starting the bridge runtime", e))?;
     // A set that fails hands back the runtime it could not store,
     // because another thread published one first. Both are equally
     // good, so the one that lost the race is shut down here and every
@@ -9013,7 +9747,7 @@ fn bridge_runtime() -> PyResult<&'static tokio::runtime::Runtime> {
     }
     BRIDGE_RUNTIME
         .get()
-        .ok_or_else(|| PyOSError::new_err("the bridge runtime could not be started"))
+        .ok_or_else(|| pyo3::exceptions::PyOSError::new_err("the bridge runtime could not be started"))
 }
 
 /// The sending end of a bridge carrying a ring's items over a TCP
@@ -9050,7 +9784,7 @@ impl TcpBridgeClient {
         let bridge = SubethaTcpClient::new(Arc::clone(&self.ring), self.server);
         let runtime = bridge_runtime()?;
         py.detach(|| runtime.block_on(bridge.run(items)))
-            .map_err(|e| PyOSError::new_err(format!("shipping: {e:?}")))
+            .map_err(|e| os_err("shipping", e))
     }
 
     fn __repr__(&self) -> String {
@@ -9079,7 +9813,7 @@ impl TcpBridgeServer {
         let runtime = bridge_runtime()?;
         let inner = py
             .detach(|| runtime.block_on(SubethaTcpServer::bind(shared, addr)))
-            .map_err(|e| PyOSError::new_err(format!("listening: {e:?}")))?;
+            .map_err(|e| os_err("listening", e))?;
         Ok(Self { inner: Arc::new(inner) })
     }
 
@@ -9090,7 +9824,7 @@ impl TcpBridgeServer {
         self.inner
             .local_addr()
             .map(|addr| (addr.ip().to_string(), addr.port()))
-            .map_err(|e| PyOSError::new_err(format!("reading the address: {e}")))
+            .map_err(|e| os_err("reading the address", e))
     }
 
     /// Take one connection, read it to its end, and answer how many
@@ -9102,7 +9836,7 @@ impl TcpBridgeServer {
         let listening = Arc::clone(&self.inner);
         let runtime = bridge_runtime()?;
         py.detach(|| runtime.block_on(listening.accept_one()))
-            .map_err(|e| PyOSError::new_err(format!("reading: {e:?}")))
+            .map_err(|e| os_err("reading", e))
     }
 
     fn __repr__(&self) -> String {
@@ -9127,7 +9861,7 @@ impl TcpBridgeServer {
 #[pyfunction]
 fn generate_self_signed_cert(name: &str) -> PyResult<(Vec<u8>, Vec<u8>)> {
     quic_bridge::generate_self_signed_cert(name)
-        .map_err(|e| PyOSError::new_err(format!("making a certificate: {e:?}")))
+        .map_err(|e| os_err("making a certificate", e))
 }
 
 /// The sending end of a bridge carrying a ring's items over QUIC.
@@ -9169,7 +9903,7 @@ impl QuicBridgeClient {
         // read is refused when the client is made, rather than on the
         // first attempt to send.
         quic_bridge::make_client_config_from_der(cert)
-            .map_err(|e| PyOSError::new_err(format!("trusting the certificate: {e:?}")))?;
+            .map_err(|e| os_err("trusting the certificate", e))?;
         let bind = match local {
             Some(addr) => socket_addr_of(&addr)?,
             None => SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -9187,7 +9921,7 @@ impl QuicBridgeClient {
     /// has acknowledged the last of them.
     fn run(&self, py: Python<'_>, items: u64) -> PyResult<()> {
         let config = quic_bridge::make_client_config_from_der(&self.cert)
-            .map_err(|e| PyOSError::new_err(format!("trusting the certificate: {e:?}")))?;
+            .map_err(|e| os_err("trusting the certificate", e))?;
         let bridge = SubethaQuicClient::new(
             Arc::clone(&self.ring),
             self.server,
@@ -9197,7 +9931,7 @@ impl QuicBridgeClient {
         let runtime = bridge_runtime()?;
         let name = self.server_name.clone();
         py.detach(|| runtime.block_on(bridge.run(items, &name)))
-            .map_err(|e| PyOSError::new_err(format!("shipping: {e:?}")))
+            .map_err(|e| os_err("shipping", e))
     }
 
     fn __repr__(&self) -> String {
@@ -9224,14 +9958,14 @@ impl QuicBridgeServer {
     fn new(ring: &Ring, local: (String, u16), cert: &[u8], key: &[u8]) -> PyResult<Self> {
         quic_bridge::install_default_crypto_provider();
         let config = quic_bridge::make_server_config_from_der(cert, key)
-            .map_err(|e| PyOSError::new_err(format!("reading the certificate: {e:?}")))?;
+            .map_err(|e| os_err("reading the certificate", e))?;
         let addr = socket_addr_of(&local)?;
         // Binding is not an async call but it builds an endpoint that
         // registers with the runtime, so it has to happen inside one.
         let runtime = bridge_runtime()?;
         let entered = runtime.enter();
         let bound = SubethaQuicServer::bind(Arc::clone(&ring.inner), addr, config)
-            .map_err(|e| PyOSError::new_err(format!("listening: {e:?}")));
+            .map_err(|e| os_err("listening", e));
         drop(entered);
         Ok(Self { inner: Arc::new(bound?) })
     }
@@ -9242,7 +9976,7 @@ impl QuicBridgeServer {
         self.inner
             .local_addr()
             .map(|addr| (addr.ip().to_string(), addr.port()))
-            .map_err(|e| PyOSError::new_err(format!("reading the address: {e}")))
+            .map_err(|e| os_err("reading the address", e))
     }
 
     /// Take one connection, read it to its end, and answer how many
@@ -9251,7 +9985,7 @@ impl QuicBridgeServer {
         let listening = Arc::clone(&self.inner);
         let runtime = bridge_runtime()?;
         py.detach(|| runtime.block_on(listening.accept_one()))
-            .map_err(|e| PyOSError::new_err(format!("reading: {e:?}")))
+            .map_err(|e| os_err("reading", e))
     }
 
     fn __repr__(&self) -> String {
@@ -9278,6 +10012,15 @@ fn transports_built() -> Vec<&'static str> {
         built.push("quic");
     }
     built
+}
+
+/// The ring capacity a channel's `capacity` makes: at least 2 and a power
+/// of two, rounded up as the C ABI and PowerShell round it, so a channel
+/// made with one number is attached to with the same number anywhere.
+fn in_flight(capacity: usize) -> PyResult<usize> {
+    capacity.max(2).checked_next_power_of_two().ok_or_else(|| {
+        PyValueError::new_err(format!("a capacity of {capacity} rounds past what this platform addresses"))
+    })
 }
 
 /// The front door: a queue between processes that can be waited on.
@@ -9316,9 +10059,9 @@ impl Channel {
             n_producers: senders,
             n_consumers: readers,
         };
-        SubethaChannel::create(path, shape, capacity)
+        SubethaChannel::create(path, shape, in_flight(capacity)?)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| api_err("opening the channel", e))
+            .map_err(|e| open_err("opening the channel", path, e))
     }
 
     /// Attach to a channel another holder made, with the capacity it
@@ -9326,18 +10069,18 @@ impl Channel {
     #[staticmethod]
     #[pyo3(signature = (path, capacity = 1024))]
     fn open(path: &str, capacity: usize) -> PyResult<Self> {
-        SubethaChannel::open(path, capacity)
+        SubethaChannel::open(path, in_flight(capacity)?)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| api_err("attaching to the channel", e))
+            .map_err(|e| open_err("attaching to the channel", path, e))
     }
 
     /// Send one item, answering False when the channel is full.
     fn send(&self, item: &[u8]) -> PyResult<bool> {
-        let held = SlotValue::from_bytes(item)?;
+        let held = SlotValue::from_item(item)?;
         match self.inner.send(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
-            Err(e) => Err(api_err("sending", e)),
+            Err(e) => Err(os_err("sending", e)),
         }
     }
 
@@ -9346,11 +10089,11 @@ impl Channel {
     fn send_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut sent = 0;
         for item in &items {
-            let held = SlotValue::from_bytes(item)?;
+            let held = SlotValue::from_item(item)?;
             match self.inner.send(&held) {
                 Ok(()) => sent += 1,
                 Err(e) if is_full(&e) => break,
-                Err(e) => return Err(api_err("sending", e)),
+                Err(e) => return Err(os_err("sending", e)),
             }
         }
         Ok(sent)
@@ -9363,21 +10106,21 @@ impl Channel {
     /// Other Python threads run while this waits.
     #[pyo3(signature = (item, timeout = None))]
     fn send_for(&self, py: Python<'_>, item: &[u8], timeout: Option<f64>) -> PyResult<bool> {
-        let held = SlotValue::from_bytes(item)?;
+        let held = SlotValue::from_item(item)?;
         let wait = optional_duration(timeout)?;
         match py.detach(|| self.inner.send_blocking(&held, wait)) {
             Ok(()) => Ok(true),
             Err(e) if is_timeout(&e) => Ok(false),
-            Err(e) => Err(api_err("sending", e)),
+            Err(e) => Err(os_err("sending", e)),
         }
     }
 
     /// The next item, or None when there is nothing there.
     fn recv(&self) -> PyResult<Option<Vec<u8>>> {
         match self.inner.recv() {
-            Ok(held) => Ok(Some(held.as_bytes())),
+            Ok(held) => Ok(Some(held.to_item())),
             Err(e) if is_empty(&e) => Ok(None),
-            Err(e) => Err(api_err("receiving", e)),
+            Err(e) => Err(os_err("receiving", e)),
         }
     }
 
@@ -9387,9 +10130,9 @@ impl Channel {
         let mut taken = Vec::new();
         for _ in 0..max_items {
             match self.inner.recv() {
-                Ok(held) => taken.push(held.as_bytes()),
+                Ok(held) => taken.push(held.to_item()),
                 Err(e) if is_empty(&e) => break,
-                Err(e) => return Err(api_err("receiving", e)),
+                Err(e) => return Err(os_err("receiving", e)),
             }
         }
         Ok(taken)
@@ -9404,9 +10147,9 @@ impl Channel {
     fn recv_for(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Vec<u8>>> {
         let wait = optional_duration(timeout)?;
         match py.detach(|| self.inner.recv_blocking(wait)) {
-            Ok(held) => Ok(Some(held.as_bytes())),
+            Ok(held) => Ok(Some(held.to_item())),
             Err(e) if is_timeout(&e) || is_empty(&e) => Ok(None),
-            Err(e) => Err(api_err("receiving", e)),
+            Err(e) => Err(os_err("receiving", e)),
         }
     }
 
@@ -9504,46 +10247,43 @@ impl AdaptiveQueue {
         SubethaAdaptiveIpc::create_with_ordering(
             path,
             shape,
-            capacity,
+            in_flight(capacity)?,
             readers,
             ordering_need_from_name(ordering)?,
             auto_order,
         )
         .map(|inner| Self { inner: Box::new(inner) })
-        .map_err(|e| api_err("opening the queue", e))
+        .map_err(|e| open_err("opening the queue", path, e))
     }
 
     /// Send one item, answering False when it is full.
     fn send(&self, item: &[u8]) -> PyResult<bool> {
-        let held = SlotValue::from_bytes(item)?;
+        let held = SlotValue::from_item(item)?;
         match self.inner.send(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
-            Err(e) => Err(api_err("sending", e)),
+            Err(e) => Err(os_err("sending", e)),
         }
     }
 
-    /// Send a run of items as one batch, which is also what tells the
-    /// queue the traffic comes in batches and may be worth a different
-    /// shape.
+    /// Send a run of items as one batch without waiting, answering how
+    /// many went in: it stops at the first item a full queue refuses. The
+    /// run is also what tells the queue its traffic comes in batches and
+    /// may be worth a different shape.
     fn send_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut held = Vec::with_capacity(items.len());
         for item in &items {
-            held.push(SlotValue::from_bytes(item)?);
+            held.push(SlotValue::from_item(item)?);
         }
-        match self.inner.send_batch(&held) {
-            Ok(()) => Ok(held.len()),
-            Err(e) if is_full(&e) => Ok(0),
-            Err(e) => Err(api_err("sending", e)),
-        }
+        self.inner.try_send_batch(&held).map_err(|e| os_err("sending", e))
     }
 
     /// The next item, or None when there is nothing there.
     fn recv(&self) -> PyResult<Option<Vec<u8>>> {
         match self.inner.recv() {
-            Ok(held) => Ok(Some(held.as_bytes())),
+            Ok(held) => Ok(Some(held.to_item())),
             Err(e) if is_empty(&e) => Ok(None),
-            Err(e) => Err(api_err("receiving", e)),
+            Err(e) => Err(os_err("receiving", e)),
         }
     }
 
@@ -9553,9 +10293,9 @@ impl AdaptiveQueue {
         let mut taken = Vec::new();
         for _ in 0..max_items {
             match self.inner.recv() {
-                Ok(held) => taken.push(held.as_bytes()),
+                Ok(held) => taken.push(held.to_item()),
                 Err(e) if is_empty(&e) => break,
-                Err(e) => return Err(api_err("receiving", e)),
+                Err(e) => return Err(os_err("receiving", e)),
             }
         }
         Ok(taken)
@@ -9565,12 +10305,12 @@ impl AdaptiveQueue {
     /// passed. Answers False on a timeout.
     #[pyo3(signature = (item, timeout = None))]
     fn send_for(&self, py: Python<'_>, item: &[u8], timeout: Option<f64>) -> PyResult<bool> {
-        let held = SlotValue::from_bytes(item)?;
+        let held = SlotValue::from_item(item)?;
         let wait = optional_duration(timeout)?;
         match py.detach(|| self.inner.send_blocking(&held, wait)) {
             Ok(()) => Ok(true),
             Err(e) if is_timeout(&e) => Ok(false),
-            Err(e) => Err(api_err("sending", e)),
+            Err(e) => Err(os_err("sending", e)),
         }
     }
 
@@ -9580,9 +10320,9 @@ impl AdaptiveQueue {
     fn recv_for(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<Option<Vec<u8>>> {
         let wait = optional_duration(timeout)?;
         match py.detach(|| self.inner.recv_blocking(wait)) {
-            Ok(held) => Ok(Some(held.as_bytes())),
+            Ok(held) => Ok(Some(held.to_item())),
             Err(e) if is_timeout(&e) || is_empty(&e) => Ok(None),
-            Err(e) => Err(api_err("receiving", e)),
+            Err(e) => Err(os_err("receiving", e)),
         }
     }
 
@@ -9599,7 +10339,7 @@ impl AdaptiveQueue {
         self.inner
             .maybe_promote()
             .map(|moved| moved.map(family_name))
-            .map_err(|e| api_err("changing shape", e))
+            .map_err(|e| os_err("changing shape", e))
     }
 
     /// Move to a named shape, whatever the traffic says.
@@ -9607,7 +10347,7 @@ impl AdaptiveQueue {
         let target = family_from_name(shape)?;
         self.inner
             .migrate_to(target)
-            .map_err(|e| api_err("changing shape", e))
+            .map_err(|e| os_err("changing shape", e))
     }
 
     /// Steps every time the shape changes, so a holder can tell that
@@ -9636,7 +10376,7 @@ impl AdaptiveQueue {
     fn set_ordering(&self, ordering: &str) -> PyResult<()> {
         self.inner
             .set_ordering(ordering_need_from_name(ordering)?)
-            .map_err(|e| api_err("setting the ordering", e))
+            .map_err(|e| os_err("setting the ordering", e))
     }
 
     /// Cross-sender inversions seen so far, which is what says whether
@@ -9727,7 +10467,7 @@ impl WorkQueue {
             .capacity(capacity)
             .build_work_steal_queue::<SlotValue>()
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| api_err("opening the queue", e))
+            .map_err(|e| open_err("opening the queue", path, e))
     }
 
     /// Attach to a queue somebody else owns, to take from it.
@@ -9735,16 +10475,16 @@ impl WorkQueue {
     fn steal_from(path: &str) -> PyResult<Self> {
         SubethaWorkStealQueue::open_as_thief(path)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| api_err("attaching to the queue", e))
+            .map_err(|e| open_err("attaching to the queue", path, e))
     }
 
     /// Add work, at the owner's end.
     fn push(&self, item: &[u8]) -> PyResult<bool> {
-        let held = SlotValue::from_bytes(item)?;
+        let held = SlotValue::from_item(item)?;
         match self.inner.push(&held) {
             Ok(()) => Ok(true),
             Err(e) if is_full(&e) => Ok(false),
-            Err(e) => Err(api_err("pushing", e)),
+            Err(e) => Err(os_err("pushing", e)),
         }
     }
 
@@ -9752,11 +10492,11 @@ impl WorkQueue {
     fn push_many(&self, items: Vec<Vec<u8>>) -> PyResult<usize> {
         let mut pushed = 0;
         for item in &items {
-            let held = SlotValue::from_bytes(item)?;
+            let held = SlotValue::from_item(item)?;
             match self.inner.push(&held) {
                 Ok(()) => pushed += 1,
                 Err(e) if is_full(&e) => break,
-                Err(e) => return Err(api_err("pushing", e)),
+                Err(e) => return Err(os_err("pushing", e)),
             }
         }
         Ok(pushed)
@@ -9765,13 +10505,13 @@ impl WorkQueue {
     /// Take the owner's own next piece of work, the most recent one it
     /// added, or None when there is none.
     fn pop(&self) -> Option<Vec<u8>> {
-        self.inner.pop().map(|held| held.as_bytes())
+        self.inner.pop().map(|held| held.to_item())
     }
 
     /// Take a piece of work from the far end, which is what a thief
     /// does, or None when there is none to take.
     fn steal(&self) -> Option<Vec<u8>> {
-        self.inner.steal().map(|held| held.as_bytes())
+        self.inner.steal().map(|held| held.to_item())
     }
 
     /// Take up to `max_items` by stealing, in one crossing.
@@ -9780,7 +10520,7 @@ impl WorkQueue {
         let mut taken = Vec::new();
         for _ in 0..max_items {
             match self.inner.steal() {
-                Some(held) => taken.push(held.as_bytes()),
+                Some(held) => taken.push(held.to_item()),
                 None => break,
             }
         }
@@ -9844,7 +10584,7 @@ impl KvMap {
             .capacity(capacity)
             .build_kv_map::<u64, u64>()
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| api_err("opening the map", e))
+            .map_err(|e| open_err("opening the map", path, e))
     }
 
     /// Put an entry in, answering True when the key was not there
@@ -9857,7 +10597,7 @@ impl KvMap {
         self.inner
             .insert(key, value)
             .map(|outcome| matches!(outcome, InsertOutcome::Inserted))
-            .map_err(|e| api_err("inserting", e))
+            .map_err(|e| os_err("inserting", e))
     }
 
     /// Put a run of entries in, in one crossing, answering True for
@@ -9869,7 +10609,7 @@ impl KvMap {
                 self.inner
                     .insert(key, value)
                     .map(|outcome| matches!(outcome, InsertOutcome::Inserted))
-                    .map_err(|e| api_err("inserting", e))?,
+                    .map_err(|e| os_err("inserting", e))?,
             );
         }
         Ok(fresh)
@@ -9941,15 +10681,6 @@ fn is_empty(e: &ApiError) -> bool {
 /// going wrong.
 fn is_timeout(e: &ApiError) -> bool {
     matches!(e, ApiError::Timeout)
-}
-
-fn api_err(doing: &str, e: ApiError) -> PyErr {
-    match e {
-        ApiError::PayloadTooLarge => {
-            PyValueError::new_err(format!("{doing}: the item does not fit a slot"))
-        }
-        other => PyOSError::new_err(format!("{doing}: {other}")),
-    }
 }
 
 /// A whole bloom filter in a single sixty-four bit word.
@@ -10179,15 +10910,23 @@ impl Clock {
 
     /// The next reading given a new physical time. The count steps
     /// rather than resetting when the physical time has not moved.
-    fn advance(&self, physical: u64) -> Self {
-        Self { inner: self.inner.advance(physical) }
+    /// Raises `OverflowError` when the count would step from 2**64 - 1.
+    fn advance(&self, physical: u64) -> PyResult<Self> {
+        let inner = self.inner.checked_advance(physical).ok_or_else(|| {
+            PyOverflowError::new_err("the logical count is at 2**64 - 1, so no reading orders after it")
+        })?;
+        Ok(Self { inner })
     }
 
     /// The reading a receiver should take, given what arrived and what
     /// its own clock says. Orders the received event after whatever
-    /// caused it.
-    fn merge(&self, received: &Clock, physical: u64) -> Self {
-        Self { inner: self.inner.merge(&received.inner, physical) }
+    /// caused it. Raises `OverflowError` when the count the merge steps is
+    /// already 2**64 - 1, which a received reading can carry.
+    fn merge(&self, received: &Clock, physical: u64) -> PyResult<Self> {
+        let inner = self.inner.checked_merge(&received.inner, physical).ok_or_else(|| {
+            PyOverflowError::new_err("the logical count the merge steps is at 2**64 - 1, so no reading orders after it")
+        })?;
+        Ok(Self { inner })
     }
 
     fn __lt__(&self, other: &Clock) -> bool {
@@ -10254,12 +10993,16 @@ impl CausalClock {
     }
 
     /// Step this participant's own count, which is what it does when
-    /// something happens to it.
+    /// something happens to it. Raises `OverflowError` when that count is
+    /// already 2**64 - 1.
     fn tick(&self, node: usize) -> PyResult<Self> {
         check_causal_node(node)?;
-        let mut stepped = self.inner;
-        stepped.increment(node);
-        Ok(Self { inner: stepped })
+        let inner = self.inner.checked_increment(node).ok_or_else(|| {
+            PyOverflowError::new_err(format!(
+                "participant {node}'s count is at 2**64 - 1, so no clock orders after it"
+            ))
+        })?;
+        Ok(Self { inner })
     }
 
     /// One participant's count.
@@ -10500,9 +11243,14 @@ impl Timing {
     }
 
     /// Feed one item's send and receive times, in microseconds. The two
-    /// clocks need not agree with each other.
-    fn observe(&mut self, sent: u64, received: u64) {
-        self.inner.observe(sent, received);
+    /// clocks need not agree with each other, and a send time may go back
+    /// for an item that arrived out of order. A receive time earlier than
+    /// the previous one raises `ValueError` and is not counted: it is the
+    /// receiving clock stepping back, not the link.
+    fn observe(&mut self, sent: u64, received: u64) -> PyResult<()> {
+        self.inner
+            .checked_observe(sent, received)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     /// The variation between arrivals, in microseconds.
@@ -10532,7 +11280,8 @@ impl Timing {
         self.inner.owd_trend_debiased()
     }
 
-    /// How far the two clocks differ, in microseconds.
+    /// How fast the receiving clock runs against the sending one, in
+    /// microseconds gained per microsecond, the units `trend` is in.
     #[getter]
     fn clock_skew(&self) -> f64 {
         self.inner.skew()
@@ -10777,13 +11526,15 @@ impl Forecast {
         Ok(())
     }
 
-    /// The average rate so far, in bits a second.
+    /// The average rate so far, in bytes a second.
     #[getter]
     fn mean_rate(&self) -> f64 {
         self.inner.mean_bps()
     }
 
-    /// What the next interval is likely to carry, in bits a second.
+    /// What the next interval is likely to carry, in bytes a second: a
+    /// conservative lower bound, the rate it falls below one interval in
+    /// twenty.
     #[getter]
     fn next_rate(&self) -> f64 {
         self.inner.forecast_bps()
@@ -10862,213 +11613,6 @@ fn check_measurement(value: f64, what: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// A counting semaphore in a mapped file, limiting how many processes
-/// work at once.
-/// Frozen for the same reason `RWLock` is: a permit reaches it through
-/// `get`, including from `Drop`.
-#[pyclass(module = "subetha", frozen)]
-/// Held through the parking wrapper, which is the same semaphore file
-/// with a small one beside it carrying the wakeups. `inner` reaches the
-/// semaphore itself, so the waiting form that spins and the one that
-/// sleeps are two ways at one semaphore rather than two.
-struct Semaphore {
-    parked: Box<BlockingSemaphore>,
-}
-
-impl Semaphore {
-    /// The semaphore underneath the parking wrapper.
-    fn inner(&self) -> &SharedSemaphore {
-        self.parked.inner()
-    }
-}
-
-#[pymethods]
-impl Semaphore {
-    /// Register this object with the process's sidecar; see
-    /// `Registration`.
-    #[pyo3(signature = (policy = None))]
-    fn observe(slf: &Bound<'_, Self>, policy: Option<Bound<'_, PyAny>>) -> PyResult<Registration> {
-        let held = slf.borrow();
-        observe_instance(slf.as_any(), &**held.parked.inner(), policy)
-    }
-
-    /// The constructor asserts that the initial count fits the maximum,
-    /// so that is refused here first rather than reaching Python as a
-    /// panic.
-    #[new]
-    #[pyo3(signature = (path, initial, max_permits = None))]
-    fn new(path: &str, initial: u32, max_permits: Option<u32>) -> PyResult<Self> {
-        let max = max_permits.unwrap_or(initial);
-        if initial > max {
-            return Err(PyValueError::new_err(
-                "the initial count cannot exceed max_permits",
-            ));
-        }
-        BlockingSemaphore::create(path, max, initial)
-            .map(|parked| Self { parked: Box::new(parked) })
-            .map_err(|e| PyOSError::new_err(format!("opening the semaphore: {e:?}")))
-    }
-
-    /// Attach to a semaphore that already exists, raising `OSError` when
-    /// it does not. `max_permits` must be the one it was created with,
-    /// and attaching takes no permit: `acquire` is what does.
-    #[staticmethod]
-    fn open(path: &str, max_permits: u32) -> PyResult<Self> {
-        BlockingSemaphore::open(path, max_permits)
-            .map(|parked| Self { parked: Box::new(parked) })
-            .map_err(|e| PyOSError::new_err(format!("attaching to the semaphore: {e:?}")))
-    }
-
-    #[getter]
-    fn available(&self) -> u32 {
-        self.inner().available()
-    }
-
-    #[getter]
-    fn waiters(&self) -> u32 {
-        self.inner().waiters()
-    }
-
-    #[getter]
-    fn max_permits(&self) -> u32 {
-        self.inner().max_permits()
-    }
-
-    /// Take a permit, waiting for one. The interpreter is detached while
-    /// this waits.
-    fn acquire(slf: Bound<'_, Self>, py: Python<'_>) -> PermitHold {
-        let owner = slf.clone().unbind();
-        let semaphore: &SharedSemaphore = slf.get().inner();
-        py.detach(|| {
-            let permit = semaphore.acquire();
-            std::mem::forget(permit);
-        });
-        PermitHold { owner, released: false }
-    }
-
-    /// Take a permit, giving up after `timeout` seconds and answering
-    /// None.
-    ///
-    /// This one sleeps rather than spinning, so a long wait costs no
-    /// processor, and it never waits past the deadline even if whoever
-    /// holds the permits never gives one back.
-    fn acquire_for(
-        slf: Bound<'_, Self>,
-        py: Python<'_>,
-        timeout: f64,
-    ) -> PyResult<Option<PermitHold>> {
-        let owner = slf.clone().unbind();
-        let wait = duration_from(timeout)?;
-        let parked: &BlockingSemaphore = &slf.get().parked;
-        match py.detach(|| parked.acquire_park_timeout(wait)) {
-            Ok(permit) => {
-                std::mem::forget(permit);
-                Ok(Some(PermitHold { owner, released: false }))
-            }
-            Err(BlockingSemaphoreError::Timeout) => Ok(None),
-            Err(e) => Err(PyOSError::new_err(format!("taking a permit: {e:?}"))),
-        }
-    }
-
-    /// Take a permit if one is free, or answer `None`. Only an exhausted
-    /// semaphore answers `None`; anything else raises.
-    fn try_acquire(slf: Bound<'_, Self>) -> PyResult<Option<PermitHold>> {
-        let owner = slf.clone().unbind();
-        match slf.get().inner().try_acquire() {
-            Ok(permit) => {
-                std::mem::forget(permit);
-                Ok(Some(PermitHold { owner, released: false }))
-            }
-            Err(SemaphoreError::WouldBlock) => Ok(None),
-            Err(e) => Err(os_err("taking a permit", e)),
-        }
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "<subetha.Semaphore available={} of {}>",
-            self.inner().available(),
-            self.inner().max_permits()
-        )
-    }
-}
-
-/// A permit, given back when its `with` block ends.
-#[pyclass(module = "subetha", unsendable)]
-struct PermitHold {
-    /// The semaphore this came from, kept alive while the permit is.
-    owner: Py<Semaphore>,
-    released: bool,
-}
-
-#[pymethods]
-impl PermitHold {
-    /// Answer the same object, which is why a permit is normally taken as
-    /// `with semaphore.acquire() as permit:` rather than bound to a name.
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    /// Give the permit back. A refusal here is reported rather than
-    /// dropped: releasing more permits than the semaphore allows is a
-    /// real fault in the caller's bookkeeping.
-    #[pyo3(signature = (*_args))]
-    fn __exit__(&mut self, _args: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<bool> {
-        self.give_back()
-            .map_err(|e| PyOSError::new_err(format!("releasing the permit: {e:?}")))?;
-        Ok(false)
-    }
-
-    /// Give the permit back now rather than at the end of a block.
-    /// Calling it twice is harmless, and `held` says whether it is still
-    /// out. A genuine failure is raised rather than dropped: releasing
-    /// more permits than the semaphore allows is a fault in the caller's
-    /// bookkeeping, not a condition to ignore.
-    fn release(&mut self) -> PyResult<()> {
-        self.give_back()
-            .map_err(|e| PyOSError::new_err(format!("releasing the permit: {e:?}")))
-    }
-
-    #[getter]
-    fn held(&self) -> bool {
-        !self.released
-    }
-
-    fn __repr__(&self) -> String {
-        format!(
-            "<subetha.Permit {}>",
-            if self.released { "released" } else { "held" }
-        )
-    }
-}
-
-impl PermitHold {
-    fn give_back(&mut self) -> Result<(), BlockingSemaphoreError> {
-        if self.released {
-            return Ok(());
-        }
-        // Released through the parking wrapper rather than the
-        // semaphore itself, because that is what wakes a thread waiting
-        // in `acquire_for`. Releasing underneath it would leave that
-        // thread asleep to its deadline with a permit free.
-        let outcome = Python::attach(|py| self.owner.bind(py).get().parked.release());
-        self.released = true;
-        outcome
-    }
-}
-
-impl Drop for PermitHold {
-    /// A permit that reaches here unreleased is given back. Drop cannot
-    /// raise, so a refusal is reported on stderr rather than discarded:
-    /// it means the count is wrong, which the next acquirer will feel.
-    fn drop(&mut self) {
-        match self.give_back() {
-            Ok(()) => {}
-            Err(e) => eprintln!("subetha: releasing a permit on drop failed: {e:?}"),
-        }
-    }
-}
-
 /// An append-only arena of interned strings in a mapped file.
 ///
 /// Interning returns a 64-bit reference that every process resolves the
@@ -11100,7 +11644,7 @@ impl Arena {
     fn new(path: &str, capacity_bytes: usize) -> PyResult<Self> {
         SharedStringArena::create(path, capacity_bytes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the arena", e))
+            .map_err(|e| open_err("opening the arena", path, e))
     }
 
     /// Attach to an arena that already exists, able to intern into it.
@@ -11110,7 +11654,7 @@ impl Arena {
     fn open(path: &str, capacity_bytes: usize) -> PyResult<Self> {
         SharedStringArena::open(path, capacity_bytes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the arena", e))
+            .map_err(|e| open_err("attaching to the arena", path, e))
     }
 
     /// Attach for reading only, so `intern` cannot be called and
@@ -11123,7 +11667,7 @@ impl Arena {
     fn open_read_only(path: &str, capacity_bytes: usize) -> PyResult<Self> {
         SharedStringArena::open_read_only(path, capacity_bytes)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the arena", e))
+            .map_err(|e| open_err("attaching to the arena", path, e))
     }
 
     #[getter]
@@ -11231,8 +11775,835 @@ impl Arena {
     }
 }
 
-/// A doubly linked list of equal-sized elements in a mapped file, where
-/// a node is named by an index that stays valid until it is removed.
+/// How a fork arena's elements cross into Python: bytes of the declared
+/// size, or, under a `struct` format, the numbers it packs.
+struct ElementForm {
+    size: usize,
+    /// A `struct.Struct` of the format the arena was obtained with, if any.
+    format: Option<Py<PyAny>>,
+}
+
+impl ElementForm {
+    /// The form for `element_size` bytes or for a `format`, which agree when
+    /// both are given.
+    fn new(py: Python<'_>, element_size: Option<usize>, format: Option<&str>) -> PyResult<Self> {
+        let Some(format) = format else {
+            return match element_size {
+                Some(size) => Ok(Self { size, format: None }),
+                None => Err(PyValueError::new_err("an element_size or a format names the element")),
+            };
+        };
+        let packer = py.import("struct")?.getattr("Struct")?.call1((format,))?;
+        let packs: usize = packer.getattr("size")?.extract()?;
+        if let Some(size) = element_size
+            && size != packs
+        {
+            return Err(PyValueError::new_err(format!(
+                "element_size {size}, where the format {format:?} packs {packs} bytes"
+            )));
+        }
+        Ok(Self { size: packs, format: Some(packer.unbind()) })
+    }
+
+    /// The format, as the arena was obtained with it.
+    fn format(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        match &self.format {
+            Some(packer) => Ok(Some(packer.bind(py).getattr("format")?.extract()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// An element as Python reads it: its bytes, or the one value its format
+    /// packs, or the tuple of several.
+    fn to_py<'py>(&self, py: Python<'py>, element: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+        let bytes = pyo3::types::PyBytes::new(py, element);
+        let Some(packer) = &self.format else {
+            return Ok(bytes.into_any());
+        };
+        let fields = packer.bind(py).call_method1("unpack", (bytes,))?.cast_into::<pyo3::types::PyTuple>()?;
+        if fields.len() == 1 { fields.get_item(0) } else { Ok(fields.into_any()) }
+    }
+
+    /// The bytes of an element a caller gave: bytes of the element's size,
+    /// or a value or a tuple of values the format packs.
+    fn to_bytes(&self, value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let packed = match &self.format {
+            None => value.clone(),
+            Some(packer) if value.is_instance_of::<pyo3::types::PyTuple>() => {
+                packer.bind(value.py()).call_method1("pack", value.cast::<pyo3::types::PyTuple>()?.clone())?
+            }
+            Some(packer) => packer.bind(value.py()).call_method1("pack", (value,))?,
+        };
+        let bytes = packed.cast::<pyo3::types::PyBytes>()?.as_bytes();
+        if bytes.len() != self.size {
+            return Err(PyValueError::new_err(format!(
+                "{} bytes for an element of {}",
+                bytes.len(),
+                self.size
+            )));
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// The bytes of each element of a run a caller gave.
+    fn many(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<u8>>> {
+        let mut items = Vec::new();
+        for value in values.try_iter()? {
+            items.push(self.to_bytes(&value?)?);
+        }
+        Ok(items)
+    }
+}
+
+/// What a fork arena is made with or must match, beside its element.
+struct ForkShape {
+    alignment: usize,
+    shared: bool,
+    chunk_bytes: usize,
+    fanout: usize,
+    root_slots: usize,
+    max_records: usize,
+    max_nodes: usize,
+    max_chunks: usize,
+    compact_percent: u32,
+}
+
+impl ForkShape {
+    fn config(&self, element_size: usize) -> ArenaConfig {
+        ArenaConfig {
+            element_size,
+            element_align: self.alignment,
+            chunk_bytes: self.chunk_bytes,
+            fanout: self.fanout,
+            root_slots: self.root_slots,
+            max_records: self.max_records,
+            max_nodes: self.max_nodes,
+            max_chunks: self.max_chunks,
+            compact_percent: self.compact_percent,
+            shared: self.shared,
+        }
+    }
+}
+
+/// An element count as Python takes it.
+fn element_count(n: u64) -> PyResult<usize> {
+    usize::try_from(n).map_err(|e| PyOverflowError::new_err(format!("{n} elements: {e}")))
+}
+
+/// The elements from `start` for `count` positions below `len`, packed end to
+/// end, each read through `get`.
+fn packed_range<'a>(
+    start: u64,
+    count: u64,
+    len: u64,
+    mut get: impl FnMut(u64) -> Result<Option<&'a [u8]>, ForkArenaError>,
+) -> PyResult<Vec<u8>> {
+    let end = start.saturating_add(count).min(len);
+    let mut packed = Vec::new();
+    for i in start..end {
+        match get(i) {
+            Ok(Some(element)) => packed.extend_from_slice(element),
+            Ok(None) => break,
+            Err(e) => return Err(os_err("reading the elements", e)),
+        }
+    }
+    Ok(packed)
+}
+
+/// Append one element to a fork handle: its index, or `None` when the arena
+/// is full.
+fn fork_push(h: &mut RawHandle, bytes: &[u8]) -> PyResult<Option<u64>> {
+    let index = h.len();
+    match h.push(bytes) {
+        Ok(()) => Ok(Some(index)),
+        Err(ForkArenaError::Full(_)) => Ok(None),
+        Err(e) => Err(os_err("appending", e)),
+    }
+}
+
+/// Fixed-size elements in shared memory behind handles that fork in one
+/// step, so a snapshot of everything a handle holds costs one 16-byte swap
+/// whatever it holds.
+///
+/// `handle()` makes a `ForkHandle`, which one caller writes; its `fork()`
+/// splits it in two that share every element until one of them writes, and
+/// neither sees what the other writes after. `freeze()` turns a handle into
+/// a `ForkSnapshot` nobody writes, which `publish(slot)` names in a root
+/// slot for any process to `attach(slot)`. An arena made with `shared=True`
+/// also takes `SharedForkHandle`s, several of which write the same elements
+/// at once across threads and processes.
+///
+/// Elements are bytes of `element_size`, or, given a `struct` format such
+/// as `"<q"` or `"<dI"`, the values it packs: `get` returns a number for a
+/// one-field format and a tuple for more, and `set` and `push` take the
+/// same. The format is this object's reading of the bytes and is not stored
+/// in the files, so every process must name the same one.
+///
+/// Every handle, snapshot and attached reader holds a record in the arena
+/// until it is closed or collected; `with` closes it at the end of a block.
+/// A record a killed process held is released by `sweep()`.
+#[pyclass(module = "subetha", frozen)]
+struct ForkArena {
+    inner: Box<RawForkArena>,
+    element: Arc<ElementForm>,
+}
+
+impl ForkArena {
+    fn obtain(
+        py: Python<'_>,
+        path: &str,
+        doing: &str,
+        element_size: Option<usize>,
+        format: Option<&str>,
+        shape: ForkShape,
+        make: fn(&str, ArenaConfig) -> Result<RawForkArena, ForkArenaError>,
+    ) -> PyResult<Self> {
+        let element = ElementForm::new(py, element_size, format)?;
+        let inner = make(path, shape.config(element.size)).map_err(|e| open_err(doing, path, e))?;
+        Ok(Self { inner: Box::new(inner), element: Arc::new(element) })
+    }
+}
+
+#[pymethods]
+impl ForkArena {
+    /// Obtain the arena at `path`: an empty one is made when none is there,
+    /// and an existing one is attached with everything in it. A file laid
+    /// out with another element size, alignment, chunk size, fanout, root
+    /// slots, ceilings or `shared` raises `LayoutMismatch`.
+    ///
+    /// `element_size` may be left out when `format` names the element.
+    /// `compact_percent` is this process's own setting: the copies a handle
+    /// has made of what its ancestors own, as a percentage of the chunks it
+    /// reaches, at which its next write compacts it.
+    #[new]
+    #[pyo3(signature = (path, element_size = None, alignment = 1, *, format = None, shared = false, chunk_bytes = 4096, fanout = 64, root_slots = 8, max_records = 65536, max_nodes = 1048576, max_chunks = 1048576, compact_percent = 100))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        path: &str,
+        element_size: Option<usize>,
+        alignment: usize,
+        format: Option<&str>,
+        shared: bool,
+        chunk_bytes: usize,
+        fanout: usize,
+        root_slots: usize,
+        max_records: usize,
+        max_nodes: usize,
+        max_chunks: usize,
+        compact_percent: u32,
+    ) -> PyResult<Self> {
+        let shape = ForkShape { alignment, shared, chunk_bytes, fanout, root_slots, max_records, max_nodes, max_chunks, compact_percent };
+        Self::obtain(py, path, "obtaining the fork arena", element_size, format, shape, |p, c| RawForkArena::create(p, c))
+    }
+
+    /// Attach to the arena at `path`, which must exist: `FileNotFoundError`
+    /// when it does not. The arguments are the constructor's.
+    #[staticmethod]
+    #[pyo3(signature = (path, element_size = None, alignment = 1, *, format = None, shared = false, chunk_bytes = 4096, fanout = 64, root_slots = 8, max_records = 65536, max_nodes = 1048576, max_chunks = 1048576, compact_percent = 100))]
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        py: Python<'_>,
+        path: &str,
+        element_size: Option<usize>,
+        alignment: usize,
+        format: Option<&str>,
+        shared: bool,
+        chunk_bytes: usize,
+        fanout: usize,
+        root_slots: usize,
+        max_records: usize,
+        max_nodes: usize,
+        max_chunks: usize,
+        compact_percent: u32,
+    ) -> PyResult<Self> {
+        let shape = ForkShape { alignment, shared, chunk_bytes, fanout, root_slots, max_records, max_nodes, max_chunks, compact_percent };
+        Self::obtain(py, path, "attaching to the fork arena", element_size, format, shape, |p, c| RawForkArena::open(p, c))
+    }
+
+    /// Make the arena at `path` afresh, removing whatever was there, for a
+    /// caller that knows no other handle is using it. On Windows this fails
+    /// while any process still maps the files. The arguments are the
+    /// constructor's.
+    #[staticmethod]
+    #[pyo3(signature = (path, element_size = None, alignment = 1, *, format = None, shared = false, chunk_bytes = 4096, fanout = 64, root_slots = 8, max_records = 65536, max_nodes = 1048576, max_chunks = 1048576, compact_percent = 100))]
+    #[allow(clippy::too_many_arguments)]
+    fn reset(
+        py: Python<'_>,
+        path: &str,
+        element_size: Option<usize>,
+        alignment: usize,
+        format: Option<&str>,
+        shared: bool,
+        chunk_bytes: usize,
+        fanout: usize,
+        root_slots: usize,
+        max_records: usize,
+        max_nodes: usize,
+        max_chunks: usize,
+        compact_percent: u32,
+    ) -> PyResult<Self> {
+        let shape = ForkShape { alignment, shared, chunk_bytes, fanout, root_slots, max_records, max_nodes, max_chunks, compact_percent };
+        Self::obtain(py, path, "resetting the fork arena", element_size, format, shape, |p, c| RawForkArena::reset(p, c))
+    }
+
+    /// Remove the arena's header file at `path` and its pools' files beside
+    /// it, returning a dict of how many were `removed` and how many were
+    /// `missing`; a refusal raises `OSError` naming the file.
+    #[staticmethod]
+    fn unlink<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        unlink_outcome(py, "the fork arena's files", RawForkArena::unlink(path))
+    }
+
+    /// The path the arena was obtained at.
+    #[getter]
+    fn path(&self) -> String {
+        self.inner.path().display().to_string()
+    }
+
+    /// Bytes per element.
+    #[getter]
+    fn element_size(&self) -> usize {
+        self.element.size
+    }
+
+    /// The `struct` format elements cross as, or `None` for bytes.
+    #[getter]
+    fn format(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.element.format(py)
+    }
+
+    /// Whether the arena takes shared fork handles.
+    #[getter]
+    fn shared(&self) -> bool {
+        self.inner.is_shared()
+    }
+
+    /// The root slots snapshots and shared handles are published in.
+    #[getter]
+    fn root_slots(&self) -> usize {
+        self.inner.root_slots()
+    }
+
+    /// Releases that failed while Python collected a handle in this process.
+    #[getter]
+    fn drop_failures(&self) -> u64 {
+        self.inner.drop_failures()
+    }
+
+    /// A new, empty fork handle with a record of its own.
+    fn handle(&self) -> PyResult<ForkHandle> {
+        let raw = self.inner.handle().map_err(|e| os_err("making a fork handle", e))?;
+        Ok(ForkHandle::wrap(raw, &self.element))
+    }
+
+    /// A reader of the snapshot published in root slot `slot`, or `None`
+    /// when nothing is published there. A slot holding a shared handle is a
+    /// `ValueError`: `attach_shared` takes one.
+    fn attach(&self, slot: usize) -> PyResult<Option<ForkSnapshot>> {
+        let found = self.inner.attach(slot).map_err(|e| os_err("attaching to the snapshot", e))?;
+        Ok(found.map(|raw| ForkSnapshot::wrap(raw, &self.element)))
+    }
+
+    /// A shared fork handle of this process on the shared handle published
+    /// in root slot `slot`, or `None` when nothing is published there. A
+    /// slot holding a snapshot is a `ValueError`: `attach` reads one.
+    fn attach_shared(&self, slot: usize) -> PyResult<Option<SharedForkHandle>> {
+        let found = self.inner.attach_shared(slot).map_err(|e| os_err("attaching to the shared handle", e))?;
+        Ok(found.map(|raw| SharedForkHandle::wrap(raw, &self.element)))
+    }
+
+    /// Release what dead processes held, free what nothing live reaches, and
+    /// free nodes and chunks whose owner record has gone, returning a dict
+    /// of `dead_holders`, `walks_finished`, `unreachable` and `orphans`.
+    fn sweep<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let found = self.inner.sweep().map_err(|e| os_err("sweeping the fork arena", e))?;
+        let report = pyo3::types::PyDict::new(py);
+        report.set_item("dead_holders", found.dead_holders)?;
+        report.set_item("walks_finished", found.walks_finished)?;
+        report.set_item("unreachable", found.unreachable)?;
+        report.set_item("orphans", found.orphans)?;
+        Ok(report)
+    }
+
+    /// The records, nodes and chunks in use right now. The counts walk the
+    /// pools, so this is for watching what the arena retains, not a fast
+    /// path.
+    fn in_use(&self) -> PyResult<(usize, usize, usize)> {
+        self.inner.in_use().map_err(|e| os_err("counting the fork arena", e))
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Leave the block without closing anything, and let an exception
+    /// through. The arena's files stay for every handle on them.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        let shared = if self.inner.is_shared() { "True" } else { "False" };
+        format!("<subetha.ForkArena element_size={} shared={shared}>", self.element.size)
+    }
+}
+
+/// A writable view of a fork arena's elements, written by one caller at a
+/// time: calls from several threads take turns.
+///
+/// `fork()` splits it in two that share every element until one of them
+/// writes; a write copies only the chunk it lands in and the table nodes
+/// above it. `freeze()` and `share()` turn it into a snapshot or a shared
+/// handle, after which this one is closed, as it is after `close()` or at
+/// the end of a `with` block, and every other call raises `ValueError`.
+#[pyclass(module = "subetha", frozen)]
+struct ForkHandle {
+    /// The handle, `None` once closed, frozen or shared.
+    inner: Box<Claim<Option<RawHandle>>>,
+    element: Arc<ElementForm>,
+}
+
+impl ForkHandle {
+    fn wrap(raw: RawHandle, element: &Arc<ElementForm>) -> Self {
+        Self { inner: Box::new(Claim::new(Some(raw))), element: Arc::clone(element) }
+    }
+
+    /// Run `f` on the open handle, one call at a time. Nothing in `f` calls
+    /// into Python, since a call waiting on the claim would hold a
+    /// free-threaded interpreter's collector off.
+    fn with<T>(&self, f: impl FnOnce(&mut RawHandle) -> PyResult<T>) -> PyResult<T> {
+        match self.inner.claim().as_mut() {
+            Some(raw) => f(raw),
+            None => Err(PyValueError::new_err("the fork handle is closed, frozen or shared")),
+        }
+    }
+
+    /// The handle, leaving this object closed.
+    fn take(&self) -> PyResult<RawHandle> {
+        self.inner.claim().take().ok_or_else(|| PyValueError::new_err("the fork handle is closed, frozen or shared"))
+    }
+}
+
+#[pymethods]
+impl ForkHandle {
+    /// Elements this handle holds.
+    fn __len__(&self) -> PyResult<usize> {
+        self.with(|h| element_count(h.len()))
+    }
+
+    /// Bytes per element.
+    #[getter]
+    fn element_size(&self) -> usize {
+        self.element.size
+    }
+
+    /// Whether the handle was closed, frozen or shared.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.claim().is_none()
+    }
+
+    /// Element `index`, or `None` at or past the length.
+    fn get<'py>(&self, py: Python<'py>, index: u64) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let found = self.with(|h| Ok(h.get(index).map_err(|e| os_err("reading the element", e))?.map(<[u8]>::to_vec)))?;
+        found.map(|bytes| self.element.to_py(py, &bytes)).transpose()
+    }
+
+    /// Write `value` over element `index`, for this handle alone: what it
+    /// shares with a fork is copied first. An index at or past the length
+    /// is an `IndexError`.
+    fn set(&self, index: u64, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let bytes = self.element.to_bytes(value)?;
+        self.with(|h| match h.set(index, &bytes) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PyIndexError::new_err(format!("index {index} is at or past the length {}", h.len()))),
+            Err(e) => Err(os_err("writing the element", e)),
+        })
+    }
+
+    /// Append `value`, returning its index, or `None` when the arena is full.
+    fn push(&self, value: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+        let bytes = self.element.to_bytes(value)?;
+        self.with(|h| fork_push(h, &bytes))
+    }
+
+    /// Append a run of values in one crossing, stopping when the arena is
+    /// full, and return how many landed.
+    fn push_many(&self, values: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let items = self.element.many(values)?;
+        self.with(|h| {
+            for (landed, item) in items.iter().enumerate() {
+                if fork_push(h, item)?.is_none() {
+                    return Ok(landed);
+                }
+            }
+            Ok(items.len())
+        })
+    }
+
+    /// Take the last element off and return it, or `None` when there is
+    /// none.
+    fn pop<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let taken = self.with(|h| {
+            let Some(last) = h.len().checked_sub(1) else {
+                return Ok(None);
+            };
+            let element = h.get(last).map_err(|e| os_err("reading the element", e))?.map(<[u8]>::to_vec);
+            h.pop();
+            Ok(element)
+        })?;
+        taken.map(|bytes| self.element.to_py(py, &bytes)).transpose()
+    }
+
+    /// Keep the first `len` elements; a longer `len` changes nothing.
+    fn truncate(&self, len: u64) -> PyResult<()> {
+        self.with(|h| {
+            h.truncate(len);
+            Ok(())
+        })
+    }
+
+    /// The elements of the `count` positions from `start`, packed end to end
+    /// into one bytes object, stopping at the length. One crossing and no
+    /// Python object per element; under a format, `struct.iter_unpack`
+    /// reads it.
+    fn read_range(&self, start: u64, count: u64) -> PyResult<Vec<u8>> {
+        self.with(|h| {
+            let h: &RawHandle = h;
+            packed_range(start, count, h.len(), |i| h.get(i))
+        })
+    }
+
+    /// Split into two handles holding the same elements, by one 16-byte
+    /// swap: nothing is copied until either writes, and neither sees what
+    /// the other writes after this.
+    fn fork(&self) -> PyResult<ForkHandle> {
+        let forked = self.with(|h| h.fork().map_err(|e| os_err("forking", e)))?;
+        Ok(ForkHandle::wrap(forked, &self.element))
+    }
+
+    /// Stop writing: what this handle holds becomes a snapshot, which any
+    /// process attaches to once it is published, and this handle is closed.
+    fn freeze(&self) -> PyResult<ForkSnapshot> {
+        let frozen = self.take()?.freeze().map_err(|e| os_err("freezing", e))?;
+        Ok(ForkSnapshot::wrap(frozen, &self.element))
+    }
+
+    /// Turn this handle into a shared one, which several threads and
+    /// processes write at once, in an arena made with `shared=True`; this
+    /// handle is closed. In an arena made without it this raises
+    /// `ValueError` and the handle is kept.
+    fn share(&self) -> PyResult<SharedForkHandle> {
+        let taken = {
+            let mut held = self.inner.claim();
+            if held.as_ref().is_some_and(|raw| !raw.is_shared()) {
+                return Err(PyValueError::new_err("the arena was made without shared=True; the handle is kept"));
+            }
+            held.take()
+        };
+        let raw = taken.ok_or_else(|| PyValueError::new_err("the fork handle is closed, frozen or shared"))?;
+        let shared = raw.share().map_err(|e| os_err("sharing", e))?;
+        Ok(SharedForkHandle::wrap(shared, &self.element))
+    }
+
+    /// Take elements `start` up to `end` of `source`, another handle of the
+    /// same arena, as this handle's own; both must hold `end` elements.
+    fn merge(&self, source: &Bound<'_, ForkHandle>, start: u64, end: u64) -> PyResult<()> {
+        let source = source.get();
+        if std::ptr::eq(self, source) {
+            return Err(PyValueError::new_err("a handle merges from another handle"));
+        }
+        // Two merges in opposite directions claim the pair in one order.
+        let (mut into, held) = if std::ptr::from_ref(&*self.inner) < std::ptr::from_ref(&*source.inner) {
+            let into = self.inner.claim();
+            (into, source.inner.claim())
+        } else {
+            let held = source.inner.claim();
+            (self.inner.claim(), held)
+        };
+        let (Some(into), Some(held)) = (into.as_mut(), held.as_ref()) else {
+            return Err(PyValueError::new_err("a handle of the merge is closed, frozen or shared"));
+        };
+        into.merge(held, start, end).map_err(|e| os_err("merging", e))
+    }
+
+    /// Copy what this handle reaches into nodes and chunks of a fresh
+    /// record, so ancestors nothing else keeps are freed. A handle does this
+    /// on its own at the arena's `compact_percent`.
+    fn compact(&self) -> PyResult<()> {
+        self.with(|h| h.compact().map_err(|e| os_err("compacting", e)))
+    }
+
+    /// Release the handle's record now rather than when Python collects
+    /// it. Calling it twice is harmless.
+    fn close(&self) {
+        drop(self.inner.claim().take());
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Close the handle, and let an exception through.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        self.close();
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner.claim().as_ref() {
+            Some(h) => format!("<subetha.ForkHandle len={} element_size={}>", h.len(), self.element.size),
+            None => "<subetha.ForkHandle closed>".to_string(),
+        }
+    }
+}
+
+/// What a fork handle held when it froze, written by nobody: a frozen
+/// handle, or a reader of one another process published.
+///
+/// `thaw()` starts a writable handle from it, and `publish(slot)` names it
+/// in a root slot, where any process's `ForkArena.attach(slot)` reads it.
+/// `close()`, or the end of a `with` block, releases its record.
+#[pyclass(module = "subetha", frozen)]
+struct ForkSnapshot {
+    /// The snapshot, `None` once closed.
+    inner: Box<Claim<Option<RawFrozen>>>,
+    element: Arc<ElementForm>,
+}
+
+impl ForkSnapshot {
+    fn wrap(raw: RawFrozen, element: &Arc<ElementForm>) -> Self {
+        Self { inner: Box::new(Claim::new(Some(raw))), element: Arc::clone(element) }
+    }
+
+    /// Run `f` on the open snapshot, one call at a time, as `ForkHandle`
+    /// does.
+    fn with<T>(&self, f: impl FnOnce(&RawFrozen) -> PyResult<T>) -> PyResult<T> {
+        match self.inner.claim().as_ref() {
+            Some(raw) => f(raw),
+            None => Err(PyValueError::new_err("the fork snapshot is closed")),
+        }
+    }
+}
+
+#[pymethods]
+impl ForkSnapshot {
+    /// Elements the snapshot holds.
+    fn __len__(&self) -> PyResult<usize> {
+        self.with(|s| element_count(s.len()))
+    }
+
+    /// Bytes per element.
+    #[getter]
+    fn element_size(&self) -> usize {
+        self.element.size
+    }
+
+    /// Whether the snapshot was closed.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.claim().is_none()
+    }
+
+    /// Element `index`, or `None` at or past the length.
+    fn get<'py>(&self, py: Python<'py>, index: u64) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let found = self.with(|s| Ok(s.get(index).map_err(|e| os_err("reading the element", e))?.map(<[u8]>::to_vec)))?;
+        found.map(|bytes| self.element.to_py(py, &bytes)).transpose()
+    }
+
+    /// The elements of the `count` positions from `start`, packed end to end
+    /// into one bytes object, as `ForkHandle.read_range` reads them.
+    fn read_range(&self, start: u64, count: u64) -> PyResult<Vec<u8>> {
+        self.with(|s| packed_range(start, count, s.len(), |i| s.get(i)))
+    }
+
+    /// A writable fork handle starting from this snapshot, under a record of
+    /// its own.
+    fn thaw(&self) -> PyResult<ForkHandle> {
+        let thawed = self.with(|s| s.thaw().map_err(|e| os_err("thawing", e)))?;
+        Ok(ForkHandle::wrap(thawed, &self.element))
+    }
+
+    /// Publish this snapshot in root slot `slot`, where any process attaches
+    /// to it. The slot holds it until the next publish there, past this
+    /// object's close.
+    fn publish(&self, slot: usize) -> PyResult<()> {
+        self.with(|s| s.publish(slot).map_err(|e| os_err("publishing the snapshot", e)))
+    }
+
+    /// Release the snapshot's record now rather than when Python collects
+    /// it. Calling it twice is harmless.
+    fn close(&self) {
+        drop(self.inner.claim().take());
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Close the snapshot, and let an exception through.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        self.close();
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner.claim().as_ref() {
+            Some(s) => format!("<subetha.ForkSnapshot len={} element_size={}>", s.len(), self.element.size),
+            None => "<subetha.ForkSnapshot closed>".to_string(),
+        }
+    }
+}
+
+/// One of several handles that write the same elements of a shared fork
+/// arena at once, across threads and processes, each under a record of its
+/// own.
+///
+/// A write claims the chunk it lands in and waits only on another writer's
+/// one write there; a read never waits. Give each thread its own handle
+/// with `share_again()`: calls on one handle take turns. `publish(slot)`
+/// names the elements in a root slot, where another process's
+/// `ForkArena.attach_shared(slot)` takes a handle on them, and `fork()`
+/// hands out a `ForkHandle` holding what they held once the writes in
+/// flight had finished.
+#[pyclass(module = "subetha", frozen)]
+struct SharedForkHandle {
+    /// The handle, `None` once closed.
+    inner: Box<Claim<Option<RawSharedHandle>>>,
+    element: Arc<ElementForm>,
+}
+
+impl SharedForkHandle {
+    fn wrap(raw: RawSharedHandle, element: &Arc<ElementForm>) -> Self {
+        Self { inner: Box::new(Claim::new(Some(raw))), element: Arc::clone(element) }
+    }
+
+    /// Run `f` on the open handle, one call at a time, as `ForkHandle` does.
+    fn with<T>(&self, f: impl FnOnce(&mut RawSharedHandle) -> PyResult<T>) -> PyResult<T> {
+        match self.inner.claim().as_mut() {
+            Some(raw) => f(raw),
+            None => Err(PyValueError::new_err("the shared fork handle is closed")),
+        }
+    }
+}
+
+#[pymethods]
+impl SharedForkHandle {
+    /// Elements the shared handle holds.
+    fn __len__(&self) -> PyResult<usize> {
+        self.with(|h| element_count(h.len().map_err(|e| os_err("reading the length", e))?))
+    }
+
+    /// Bytes per element.
+    #[getter]
+    fn element_size(&self) -> usize {
+        self.element.size
+    }
+
+    /// Whether the handle was closed.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.claim().is_none()
+    }
+
+    /// Element `index`, or `None` at or past the length, read without
+    /// waiting on a writer.
+    fn get<'py>(&self, py: Python<'py>, index: u64) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let size = self.element.size;
+        let found = self.with(|h| {
+            let mut out = vec![0u8; size];
+            match h.get(index, &mut out) {
+                Ok(true) => Ok(Some(out)),
+                Ok(false) => Ok(None),
+                Err(e) => Err(os_err("reading the element", e)),
+            }
+        })?;
+        found.map(|bytes| self.element.to_py(py, &bytes)).transpose()
+    }
+
+    /// Write `value` over element `index`, for every handle on these
+    /// elements. An index at or past the length is an `IndexError`.
+    fn set(&self, index: u64, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let bytes = self.element.to_bytes(value)?;
+        self.with(|h| match h.set(index, &bytes) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PyIndexError::new_err(format!("index {index} is at or past the length"))),
+            Err(e) => Err(os_err("writing the element", e)),
+        })
+    }
+
+    /// Append `value`, returning its index, or `None` when the arena is full.
+    fn push(&self, value: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+        let bytes = self.element.to_bytes(value)?;
+        self.with(|h| match h.push(&bytes) {
+            Ok(index) => Ok(Some(index)),
+            Err(ForkArenaError::Full(_)) => Ok(None),
+            Err(e) => Err(os_err("appending", e)),
+        })
+    }
+
+    /// A fork handle holding what these elements held once every write in
+    /// flight had finished; the shared handle goes on.
+    fn fork(&self) -> PyResult<ForkHandle> {
+        let forked = self.with(|h| h.fork().map_err(|e| os_err("forking", e)))?;
+        Ok(ForkHandle::wrap(forked, &self.element))
+    }
+
+    /// Another shared fork handle on the same elements, under a record of
+    /// its own, for another thread.
+    fn share_again(&self) -> PyResult<SharedForkHandle> {
+        let again = self.with(|h| h.share_again().map_err(|e| os_err("sharing again", e)))?;
+        Ok(SharedForkHandle::wrap(again, &self.element))
+    }
+
+    /// Publish the shared handle in root slot `slot`, where another process
+    /// takes a handle on it with `ForkArena.attach_shared`.
+    fn publish(&self, slot: usize) -> PyResult<()> {
+        self.with(|h| h.publish(slot).map_err(|e| os_err("publishing the shared handle", e)))
+    }
+
+    /// Copy into the shared record what its ancestors own and it reaches,
+    /// so ancestors nothing else holds are freed. Writers go on throughout.
+    fn compact(&self) -> PyResult<()> {
+        self.with(|h| h.compact().map_err(|e| os_err("compacting", e)))
+    }
+
+    /// Release the handle's record now rather than when Python collects
+    /// it. Calling it twice is harmless.
+    fn close(&self) {
+        drop(self.inner.claim().take());
+    }
+
+    /// Answer the same object, so a `with` block can give it a name.
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Close the handle, and let an exception through.
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) -> bool {
+        self.close();
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        if self.closed() {
+            return "<subetha.SharedForkHandle closed>".to_string();
+        }
+        format!("<subetha.SharedForkHandle element_size={}>", self.element.size)
+    }
+}
+
+/// A doubly linked list of equal-sized elements in a mapped file that any
+/// number of threads and processes change at once, where a node is named
+/// by a handle that stays valid until it is removed.
 #[pyclass(module = "subetha")]
 struct LinkedList {
     inner: Box<RawLinkedList>,
@@ -11243,17 +12614,18 @@ impl LinkedList {
     /// Obtain the list at `path` with room for `capacity` nodes of
     /// `element_size` bytes, creating it when the file does not exist.
     ///
-    /// The capacity counts nodes and is fixed at creation. A node index
-    /// is a position in that fixed array rather than a pointer, which is
-    /// what makes an index handed to another process mean the same node
-    /// there.
+    /// The capacity counts nodes and is fixed at creation. A node handle is
+    /// a position in that fixed array and the node's generation rather than
+    /// a pointer, which is what makes a handle handed to another process
+    /// mean the same node there, and a handle kept past its node's removal
+    /// name nothing.
     #[new]
     #[pyo3(signature = (path, capacity, element_size, alignment = 1, tag = 0))]
     fn new(path: &str, capacity: usize, element_size: usize, alignment: usize, tag: u64) -> PyResult<Self> {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         RawLinkedList::create(path, capacity, layout)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the list", e))
+            .map_err(|e| open_err("opening the list", path, e))
     }
 
     /// Attach to a list that already exists, raising `OSError` when it
@@ -11265,7 +12637,7 @@ impl LinkedList {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         RawLinkedList::open(path, capacity, layout)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the list", e))
+            .map_err(|e| open_err("attaching to the list", path, e))
     }
 
     #[getter]
@@ -11278,34 +12650,48 @@ impl LinkedList {
         self.inner.layout().slot_size
     }
 
+    /// The alignment of each element, a power of two, as the layout written
+    /// into the file records it; `open` must be given the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.inner.layout().alignment
+    }
+
+    /// The tag the layout written into the file records; `open` must be
+    /// given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.inner.layout().tag
+    }
+
     /// How many nodes the list holds, which is not the capacity. An empty
     /// list is falsy, so `if not list:` works.
     fn __len__(&self) -> usize {
         self.inner.len()
     }
 
-    /// Add at the front and return the index of the node holding it.
-    fn push_front(&self, value: &[u8]) -> PyResult<u32> {
+    /// Add at the front and return the handle of the node holding it.
+    fn push_front(&self, value: &[u8]) -> PyResult<u64> {
         self.inner
             .push_front(value)
             .map_err(|e| os_err("adding at the front", e))
     }
 
-    /// Add at the back and return the index of the node holding it.
-    fn push_back(&self, value: &[u8]) -> PyResult<u32> {
+    /// Add at the back and return the handle of the node holding it.
+    fn push_back(&self, value: &[u8]) -> PyResult<u64> {
         self.inner
             .push_back(value)
             .map_err(|e| os_err("adding at the back", e))
     }
 
     /// Add a run of values at the back in one crossing, and answer the
-    /// node index of each, in order.
+    /// node handle of each, in order.
     ///
     /// Unlike the ring batch forms this does not stop early and answer a
-    /// count: a full list raises, so a short list of indices never
+    /// count: a full list raises, so a short list of handles never
     /// happens and every value handed in is either placed or the call
     /// fails.
-    fn push_back_many(&self, values: Vec<Vec<u8>>) -> PyResult<Vec<u32>> {
+    fn push_back_many(&self, values: Vec<Vec<u8>>) -> PyResult<Vec<u64>> {
         let mut indices = Vec::with_capacity(values.len());
         for value in &values {
             indices.push(
@@ -11337,22 +12723,30 @@ impl LinkedList {
         }
     }
 
-    /// Read the node at `index`.
-    fn get(&self, index: u32) -> PyResult<Vec<u8>> {
+    /// Read the node `handle` names.
+    fn get(&self, handle: u64) -> PyResult<Vec<u8>> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
         self.inner
-            .get(index, &mut out)
+            .get(handle, &mut out)
             .map_err(|e| os_err("reading a node", e))?;
         Ok(out)
     }
 
-    /// Unlink the node at `index` and return what it held.
-    fn remove(&self, index: u32) -> PyResult<Vec<u8>> {
+    /// Unlink the node `handle` names and return what it held.
+    fn remove(&self, handle: u64) -> PyResult<Vec<u8>> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
         self.inner
-            .remove(index, &mut out)
+            .remove(handle, &mut out)
             .map_err(|e| os_err("removing a node", e))?;
         Ok(out)
+    }
+
+    /// Free what processes killed mid-operation left in the list now, and
+    /// answer how many nodes and value frames came back. Attaching does the
+    /// same, and so does the next push into a full list once the operating
+    /// system reports that a registered process exited.
+    fn reclaim(&self) -> usize {
+        self.inner.reclaim()
     }
 
     /// Answer the same object, so a `with` block can give it a name.
@@ -11380,9 +12774,10 @@ impl LinkedList {
 /// A fixed-capacity array of equal-sized slots addressed by index, in a
 /// mapped file.
 ///
-/// Like `Vec`, each slot is under a seqlock, so the bulk path is
-/// `read_range` rather than a buffer; `slot_version` is the seqlock's
-/// own counter, which a reader can use to tell a change from a repeat.
+/// Like `Vec`, each slot holds two copies and a head a read checks, so the
+/// bulk path is `read_range` rather than a buffer; `slot_version` counts
+/// the writes a slot has taken, which a reader can use to tell a change
+/// from a repeat.
 #[pyclass(module = "subetha")]
 struct Slab {
     inner: Box<RawSlab>,
@@ -11403,7 +12798,7 @@ impl Slab {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         RawSlab::create(path, capacity, layout)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the slab", e))
+            .map_err(|e| open_err("opening the slab", path, e))
     }
 
     /// Attach to a slab that already exists, able to write into it.
@@ -11415,7 +12810,7 @@ impl Slab {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         RawSlab::open(path, capacity, layout)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the slab", e))
+            .map_err(|e| open_err("attaching to the slab", path, e))
     }
 
     /// Attach for reading only, so `set` and `write_range` raise and
@@ -11430,7 +12825,7 @@ impl Slab {
         let layout = ElementLayout { slot_size: element_size, alignment, tag };
         RawSlab::open_read_only(path, capacity, layout)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the slab", e))
+            .map_err(|e| open_err("attaching to the slab", path, e))
     }
 
     #[getter]
@@ -11441,6 +12836,21 @@ impl Slab {
     #[getter]
     fn element_size(&self) -> usize {
         self.inner.layout().slot_size
+    }
+
+    /// The alignment of each slot, a power of two, as the layout written
+    /// into the file records it; `open` and `open_read_only` must be given
+    /// the same.
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.inner.layout().alignment
+    }
+
+    /// The tag the layout written into the file records; `open` and
+    /// `open_read_only` must be given the same.
+    #[getter]
+    fn tag(&self) -> u64 {
+        self.inner.layout().tag
     }
 
     #[getter]
@@ -11457,10 +12867,11 @@ impl Slab {
 
     /// Read slot `index`, always `element_size` bytes. A slot nobody has
     /// written to reads as zeros rather than raising, because it exists
-    /// from creation. An index past the capacity is an `OSError`.
+    /// from creation. An index past the capacity is an `IndexError`.
     ///
-    /// The read goes through the slot's seqlock, so a writer racing it
-    /// loses to a retry rather than handing back a torn element.
+    /// The read is checked against the slot's head, so a writer racing it
+    /// costs a retry rather than handing back a torn element, and the read
+    /// never waits on a writer.
     fn get(&self, index: usize) -> PyResult<Vec<u8>> {
         let mut out = vec![0u8; self.inner.layout().slot_size];
         self.inner
@@ -11469,23 +12880,23 @@ impl Slab {
         Ok(out)
     }
 
-    /// Overwrite slot `index`, stepping its seqlock either side so a
-    /// reader racing this retries instead of seeing half of each value.
-    /// An index past the capacity, or a slab opened read-only, is an
-    /// `OSError`.
+    /// Overwrite slot `index`: the slot's other copy is filled and made
+    /// current with one compare-and-swap, so a reader racing this retries
+    /// instead of seeing half of each value. An index past the capacity is
+    /// an `IndexError`, and a write to a slab opened read-only an
+    /// `io.UnsupportedOperation`.
     ///
-    /// One writer per slot. The seqlock makes a torn read detectable but
-    /// does nothing to make a torn write safe, so two processes writing
-    /// the same slot at once corrupt it and nothing reports that. Give
-    /// each writer its own slots, or put a lock over the shared ones.
+    /// Any number of processes may write one slot: writers take its claim
+    /// in turn and each lands whole, the last one staying.
     fn set(&self, index: usize, value: &[u8]) -> PyResult<()> {
         self.inner
             .set(index, value)
             .map_err(|e| os_err("writing a slot", e))
     }
 
-    /// The seqlock counter for a slot. Even means nobody is writing; the
-    /// same value twice means no write landed between the two reads.
+    /// Twice the writes a slot has taken, plus one while a writer holds it.
+    /// Even means nobody is writing; the same value twice means no write
+    /// landed between the two reads.
     fn slot_version(&self, index: usize) -> PyResult<u32> {
         self.inner
             .slot_version(index)
@@ -11493,7 +12904,7 @@ impl Slab {
     }
 
     /// Read `count` slots from `start` packed end to end, one crossing
-    /// and one object, each slot read through its seqlock.
+    /// and one object, each slot's read checked against its head.
     fn read_range(&self, start: usize, count: usize) -> PyResult<Vec<u8>> {
         let size = self.inner.layout().slot_size;
         let mut packed = vec![0u8; count * size];
@@ -11578,7 +12989,7 @@ impl BTreeMap_ {
         }
         RawBTreeMap::create(path, capacity, key_size, value_size, tag)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the map", e))
+            .map_err(|e| open_err("opening the map", path, e))
     }
 
     /// Attach to a map that already exists, raising `OSError` when it
@@ -11589,7 +13000,7 @@ impl BTreeMap_ {
     fn open(path: &str, capacity: usize, key_size: usize, value_size: usize, tag: u64) -> PyResult<Self> {
         RawBTreeMap::open(path, capacity, key_size, value_size, tag)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the map", e))
+            .map_err(|e| open_err("attaching to the map", path, e))
     }
 
     #[getter]
@@ -11767,7 +13178,7 @@ impl HashMap_ {
     fn new(path: &str, capacity: usize, key_size: usize, value_size: usize) -> PyResult<Self> {
         RawHashMap::create(path, capacity, key_size, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("opening the map", e))
+            .map_err(|e| open_err("opening the map", path, e))
     }
 
     /// Attach to a map that already exists, raising `OSError` when it
@@ -11777,7 +13188,7 @@ impl HashMap_ {
     fn open(path: &str, capacity: usize, key_size: usize, value_size: usize) -> PyResult<Self> {
         RawHashMap::open(path, capacity, key_size, value_size)
             .map(|inner| Self { inner: Box::new(inner) })
-            .map_err(|e| os_err("attaching to the map", e))
+            .map_err(|e| open_err("attaching to the map", path, e))
     }
 
     #[getter]
@@ -11797,7 +13208,8 @@ impl HashMap_ {
 
     /// How many entries the map holds, which is not the capacity and does
     /// not count tombstones: a removed key stops being counted here while
-    /// its marker still occupies a slot. Read `tombstones` for those.
+    /// its marker still occupies a slot. Read `tombstones` for those. A map
+    /// whose key and value take 8 bytes or fewer together leaves no marker.
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -11896,6 +13308,9 @@ impl HashMap_ {
         self.inner.clear();
     }
 
+    /// Slots a removed key's marker still occupies; always 0 for a map
+    /// whose key and value take 8 bytes or fewer together, whose removes
+    /// free their slots at once.
     #[getter]
     fn tombstones(&self) -> usize {
         self.inner.tombstone_count()
@@ -12076,7 +13491,7 @@ fn mpsc_pool(path: &str, producers: usize, capacity: usize) -> PyResult<(Vec<Mps
         return Err(PyValueError::new_err("a pool needs at least one producer"));
     }
     let (ps, c) = subetha_cxc::mpsc_ring::SharedRingMpsc::create_pool(path, producers, capacity)
-        .map_err(|e| os_err("building the pool", e))?;
+        .map_err(|e| open_err("building the pool", path, e))?;
     Ok((
         ps.into_iter().map(|p| MpscProducer { inner: Box::new(p) }).collect(),
         MpscConsumer { inner: Box::new(c) },
@@ -12091,7 +13506,7 @@ fn mpsc_pool_open(path: &str, producers: usize, capacity: usize) -> PyResult<(Ve
         return Err(PyValueError::new_err("a pool needs at least one producer"));
     }
     let (ps, c) = subetha_cxc::mpsc_ring::SharedRingMpsc::open_pool(path, producers, capacity)
-        .map_err(|e| os_err("attaching to the pool", e))?;
+        .map_err(|e| open_err("attaching to the pool", path, e))?;
     Ok((
         ps.into_iter().map(|p| MpscProducer { inner: Box::new(p) }).collect(),
         MpscConsumer { inner: Box::new(c) },
@@ -12226,7 +13641,7 @@ fn mpmc_grid(
     }
     let (ps, cs) =
         subetha_cxc::mpmc_ring::SharedRingMpmc::create_grid(path, producers, consumers, capacity)
-            .map_err(|e| os_err("building the grid", e))?;
+            .map_err(|e| open_err("building the grid", path, e))?;
     Ok((
         ps.into_iter().map(|p| MpmcProducer { inner: Box::new(p) }).collect(),
         cs.into_iter().map(|c| MpmcConsumer { inner: Box::new(c) }).collect(),
@@ -12252,7 +13667,7 @@ fn mpmc_grid_open(
     }
     let (ps, cs) =
         subetha_cxc::mpmc_ring::SharedRingMpmc::open_grid(path, producers, consumers, capacity)
-            .map_err(|e| os_err("attaching to the grid", e))?;
+            .map_err(|e| open_err("attaching to the grid", path, e))?;
     Ok((
         ps.into_iter().map(|p| MpmcProducer { inner: Box::new(p) }).collect(),
         cs.into_iter().map(|c| MpmcConsumer { inner: Box::new(c) }).collect(),
@@ -12377,7 +13792,7 @@ static PYTHON_POLICY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Set as the interpreter begins to exit; no policy call enters Python
 /// after it.
-static PYTHON_POLICIES_STOPPED: AtomicBool = AtomicBool::new(false);
+static PYTHON_POLICIES_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Counts a policy call out as it returns.
 struct PolicyCallCounted;
@@ -12609,7 +14024,7 @@ struct Registration {
     id: InstanceId,
     ring: usize,
     header: HeaderAt,
-    closed: AtomicBool,
+    closed: std::sync::atomic::AtomicBool,
     failures: Arc<PolicyFailures>,
     /// The registered object, held so its header and ring outlive the
     /// registration. `Drop` unregisters before the fields drop.
@@ -12784,7 +14199,7 @@ fn observe_instance<T: AdaptiveInstance>(
         id,
         ring,
         header: HeaderAt(header),
-        closed: AtomicBool::new(false),
+        closed: std::sync::atomic::AtomicBool::new(false),
         failures,
         _owner: owner.clone().unbind(),
     })
@@ -12929,9 +14344,12 @@ macro_rules! classes_fit_python_allocation {
 
 classes_fit_python_allocation!(
     Atomic,
+    AtomicU32,
+    AtomicBool,
     Region,
     SpscRing,
     BroadcastRing,
+    VyukovRing,
     MpscProducer,
     MpscConsumer,
     MpmcProducer,
@@ -12942,11 +14360,11 @@ classes_fit_python_allocation!(
     Slab,
     BTreeMap_,
     Arena,
+    ForkArena,
+    ForkHandle,
+    ForkSnapshot,
+    SharedForkHandle,
     LinkedList,
-    RWLock,
-    Hold,
-    Semaphore,
-    PermitHold,
     FrameRegion,
     LamportProducer,
     LamportConsumer,
@@ -12976,7 +14394,6 @@ classes_fit_python_allocation!(
     CapacityRing,
     LocaleRing,
     OrderedReceiver,
-    OwnerLease,
     Reservoir,
     BlockedBloomFilter,
     HandleTable,
@@ -13022,17 +14439,19 @@ fn boundary_note() -> &'static str {
 /// It is a claim that every call here is safe with several threads
 /// inside it at once, and it is made because tests/test_threading.py
 /// passes on an interpreter with no lock: every call that releases the
-/// interpreter, both kinds of lock hold, the semaphore's permits, a
-/// shared ring, a pinned scan running beside writers, and a buffer view
-/// held across other threads' work. Anything added here that is not safe
-/// that way makes this declaration wrong, so add the threading test
-/// with it.
+/// interpreter, a shared ring, a set several threads add to, a pinned
+/// scan running beside writers, and a buffer view held across other
+/// threads' work. Anything added here that is not safe that way makes
+/// this declaration wrong, so add the threading test with it.
 #[pymodule(gil_used = false)]
 fn _subetha(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Atomic>()?;
+    m.add_class::<AtomicU32>()?;
+    m.add_class::<AtomicBool>()?;
     m.add_class::<Region>()?;
     m.add_class::<SpscRing>()?;
     m.add_class::<BroadcastRing>()?;
+    m.add_class::<VyukovRing>()?;
     m.add_class::<MpscProducer>()?;
     m.add_class::<MpscConsumer>()?;
     m.add_class::<MpmcProducer>()?;
@@ -13043,11 +14462,11 @@ fn _subetha(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Slab>()?;
     m.add_class::<BTreeMap_>()?;
     m.add_class::<Arena>()?;
+    m.add_class::<ForkArena>()?;
+    m.add_class::<ForkHandle>()?;
+    m.add_class::<ForkSnapshot>()?;
+    m.add_class::<SharedForkHandle>()?;
     m.add_class::<LinkedList>()?;
-    m.add_class::<RWLock>()?;
-    m.add_class::<Hold>()?;
-    m.add_class::<Semaphore>()?;
-    m.add_class::<PermitHold>()?;
     m.add_class::<FrameRegion>()?;
     m.add_class::<LamportProducer>()?;
     m.add_class::<LamportConsumer>()?;
@@ -13078,8 +14497,6 @@ fn _subetha(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LocaleRing>()?;
     m.add_class::<OrderedReceiver>()?;
     m.add_class::<ReorderWindow>()?;
-    m.add_class::<OwnerLease>()?;
-    m.add_class::<LeaseHold>()?;
     m.add_class::<Reservoir>()?;
     m.add_class::<BlockedBloomFilter>()?;
     m.add_class::<HandleTable>()?;
@@ -13093,6 +14510,10 @@ fn _subetha(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LaneClaim>()?;
     m.add_class::<LanedPin>()?;
     m.add("WrongLane", m.py().get_type::<WrongLane>())?;
+    m.add_class::<VersionedIndex>()?;
+    m.add_class::<IndexPin>()?;
+    m.add_class::<IndexTicket>()?;
+    m.add("WriteConflict", m.py().get_type::<WriteConflict>())?;
     m.add_class::<TopologyMap>()?;
     m.add_class::<Graph>()?;
     m.add_class::<Universal>()?;
@@ -13145,13 +14566,18 @@ fn _subetha(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // absent because the feature was left out from one that never
     // existed.
     m.add("transports", transports_built())?;
-    // Whether this extension was built against an interpreter with no
-    // lock. A caller writing threaded code needs to know which it has,
-    // and so does the threading suite, which only means what it says on
-    // the build that runs its threads at the same time.
-    m.add("free_threaded", cfg!(Py_GIL_DISABLED))?;
+    // Whether the interpreter running this extension has no lock, as that
+    // interpreter's own build says: the abi3t wheel runs on both kinds of
+    // 3.15 and later, so what this extension was built against does not
+    // answer it. A caller writing threaded code needs to know which it
+    // has, and so does the threading suite, which only means what it says
+    // on the build that runs its threads at the same time.
+    let free_threaded = m.py().import("sysconfig")?.call_method1("get_config_var", ("Py_GIL_DISABLED",))?.is_truthy()?;
+    m.add("free_threaded", free_threaded)?;
     m.add("Lagged", m.py().get_type::<Lagged>())?;
     m.add("Contended", m.py().get_type::<Contended>())?;
+    m.add("LayoutMismatch", m.py().get_type::<LayoutMismatch>())?;
+    m.add("NotAFrame", m.py().get_type::<NotAFrame>())?;
     m.add_function(wrap_pyfunction!(lamport_pair, m)?)?;
     m.add_function(wrap_pyfunction!(lamport_pair_open, m)?)?;
     m.add_function(wrap_pyfunction!(mpsc_pool, m)?)?;

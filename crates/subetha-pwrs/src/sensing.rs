@@ -96,9 +96,6 @@ fn socket_addr_of(host: &str, port: u16) -> PsResult<SocketAddr> {
 /// that record how long it is, so a short item arrives short rather
 /// than padded out to the full size.
 fn symbol_len_for(max_item_size: u64) -> PsResult<usize> {
-    if max_item_size < 1 {
-        return Err(arg_err("an item is at least one byte"));
-    }
     Ok(size(max_item_size, "the item size")? + 2)
 }
 
@@ -223,7 +220,7 @@ pub struct NewSubEthaSensSender {
     #[param(mandatory, position = 1)]
     pub peer_port: u16,
     /// The largest an item may be; the same at both ends.
-    #[param(mandatory, position = 2)]
+    #[param(mandatory, position = 2, validate_range(1, 9223372036854775807))]
     pub max_item_size: u64,
     /// The host to send from; every address when absent.
     #[param]
@@ -328,7 +325,7 @@ pub struct NewSubEthaSensReceiver {
     #[param(mandatory, position = 0)]
     pub local_port: u16,
     /// The largest an item may be; the same at both ends.
-    #[param(mandatory, position = 1)]
+    #[param(mandatory, position = 1, validate_range(1, 9223372036854775807))]
     pub max_item_size: u64,
     /// The host to listen on; every address when absent.
     #[param]
@@ -531,10 +528,12 @@ pub struct Timing {
 #[psmethods]
 impl Timing {
     /// Feeds one item's send and receive times, in microseconds. The
-    /// two clocks need not agree with each other.
+    /// two clocks need not agree with each other, and a send time may go
+    /// back for an item that arrived out of order. A receive time earlier
+    /// than the previous one is refused and not counted: it is the
+    /// receiving clock stepping back, not the link.
     pub fn observe(&mut self, sent: u64, received: u64) -> PsResult<()> {
-        self.inner.observe(sent, received);
-        Ok(())
+        self.inner.checked_observe(sent, received).map_err(|e| arg_err(e.to_string()))
     }
 
     /// The variation between arrivals, in microseconds.
@@ -560,7 +559,8 @@ impl Timing {
         Ok(self.inner.owd_trend_debiased())
     }
 
-    /// How far the two clocks differ, in microseconds.
+    /// How fast the receiving clock runs against the sending one, in
+    /// microseconds gained per microsecond, the units Trend is in.
     pub fn clock_skew(&self) -> PsResult<f64> {
         Ok(self.inner.skew())
     }
@@ -581,16 +581,13 @@ impl Timing {
 #[derive(Default)]
 pub struct NewSubEthaTiming {
     /// How many recent items the answers are taken over, at least two.
-    #[param]
+    #[param(validate_range(2, 9223372036854775807))]
     pub window: Option<u64>,
 }
 
 impl Cmdlet for NewSubEthaTiming {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let window = self.window.unwrap_or(64);
-        if window < 2 {
-            return Err(arg_err("a window covers at least two items"));
-        }
         ps.write(Timing { window, inner: TemporalSensor::new(size(window, "the window")?) })
     }
 }
@@ -795,16 +792,13 @@ impl Capacity {
 #[derive(Default)]
 pub struct NewSubEthaCapacity {
     /// How big each probe is, in bytes.
-    #[param]
+    #[param(validate_range(1, 9223372036854775807))]
     pub probe_bytes: Option<u64>,
 }
 
 impl Cmdlet for NewSubEthaCapacity {
     fn process(&mut self, ps: &Pipeline<'_>) -> PsResult<()> {
         let probe_bytes = self.probe_bytes.unwrap_or(1400);
-        if probe_bytes < 1 {
-            return Err(arg_err("a probe is at least one byte"));
-        }
         ps.write(Capacity { probe_bytes, inner: WBestEstimator::new(size(probe_bytes, "the probe size")?) })
     }
 }
@@ -830,12 +824,14 @@ impl Forecast {
         Ok(())
     }
 
-    /// The average rate so far, in bits a second.
+    /// The average rate so far, in bytes a second.
     pub fn mean_rate(&self) -> PsResult<f64> {
         Ok(self.inner.mean_bps())
     }
 
-    /// What the next interval is likely to carry, in bits a second.
+    /// What the next interval is likely to carry, in bytes a second: a
+    /// conservative lower bound, the rate it falls below one interval in
+    /// twenty.
     pub fn next_rate(&self) -> PsResult<f64> {
         Ok(self.inner.forecast_bps())
     }

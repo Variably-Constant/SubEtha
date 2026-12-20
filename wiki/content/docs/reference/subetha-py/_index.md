@@ -24,7 +24,7 @@ two pages:
 - [What the values look like](values/) - real output, captured from a
   run against the built extension, for the shapes a type name cannot
   convey.
-- [Every class, in full](classes/) - all 94 classes, with every
+- [Every class, in full](classes/) - all 96 classes, with every
   attribute and every method signature.
 - [Module functions, attributes and exceptions](module/) - what
   `import subetha` gives you besides the classes, and the
@@ -83,11 +83,18 @@ reader's own machine.
 - **Anything holding a resource is a context manager**, and gives the
   resource back when its block ends, including on the way out of an
   exception, and again if it is dropped without a block.
-- **Exceptions in place of error codes.** `ValueError` for an argument
-  that cannot be right, `OSError` for a failure underneath, plus two of
-  the package's own: `Lagged` when a subscriber fell far enough behind
-  that what it asked for was overwritten, and `Contended` when a lease
-  or a lane is held by somebody else.
+- **Python's own exceptions in place of error codes.** A failure the
+  operating system reported is an `OSError` carrying `errno`, and
+  `filename` when the call opened a path, so `FileNotFoundError` and
+  `PermissionError` match on their own. `ValueError` is an argument that
+  cannot be right, `IndexError` an index or a range past the end,
+  `KeyError` an absent key, `TimeoutError` a wait that ran out, and
+  `io.UnsupportedOperation` a write to a structure opened read-only. The
+  package adds four of its own: `LayoutMismatch`, an `OSError`, when the
+  file holds a structure of another shape; `Lagged` when a subscriber
+  fell far enough behind that what it asked for was overwritten;
+  `Contended` when a lane is held by somebody else, or every lane is; and
+  `WrongLane` when a key belongs to another lane.
 - **A value that is not measured yet is `None`**, which is a different
   answer from zero.
 - **The package ships `py.typed` and a full stub**, and
@@ -163,13 +170,13 @@ should run at.
 | `Adaptive` | An adaptive object of the caller's own: `record` puts an operation in its ring, and `tag` is what its policy last answered. |
 | `subetha.sidecar` | The sidecar as a whole: `scan_now()` has every scan thread scan and waits for it, `instance_count()`, `max_instances()` and `set_max_instances()` read and move the cap of 10,000 objects, and `node_count()` counts the scan threads. |
 
-Twenty-six classes have `observe`: `Arena`, `Atomic`, `BitVec`,
-`BlockedBloomFilter`, `BloomFilter`, `BroadcastRing`, `CountMinSketch`,
+Twenty-six classes have `observe`: `Arena`, `Atomic`, `AtomicBool`,
+`AtomicU32`, `BitVec`, `BlockedBloomFilter`, `BloomFilter`,
+`BroadcastRing`, `CountMinSketch`,
 `EpochBarrier`, `FenceClock`, `Graph`, `HandleTable`, `HashMap`,
-`Heartbeat`, `Histogram`, `HyperLogLog`, `LeaderElection`, `OwnerLease`,
-`RWLock`, `RateLimiter`, `Reservoir`, `Ring`, `Semaphore`,
-`TimePointTile`, `TopologyMap`, `Universal` and `VersionChain`, and
-`Adaptive` does too. Every structure keeps its own layout whatever tag
+`Heartbeat`, `Histogram`, `HyperLogLog`, `LeaderElection`,
+`RateLimiter`, `Reservoir`, `Ring`, `TimePointTile`, `TopologyMap`,
+`Universal`, `VersionChain` and `VyukovRing`, and `Adaptive` does too. Every structure keeps its own layout whatever tag
 a policy answers, so on a structure a policy moves a tag nothing reads;
 a policy that decides something is one on an `Adaptive`, whose caller
 reads `tag` to choose how it works.
@@ -195,9 +202,14 @@ to reach for: it takes the ring and the held-back tail in one crossing.
 ## Shared state
 
 `Atomic` (load, store, add, subtract, the bitwise operations, swap and
-compare-and-exchange, each taking a named memory ordering), `Cell`,
-`Vec`, `Slab`, `HashMap`, `BTreeMap`, `LinkedList`, `Deque`, `Stack`,
-`Arena`, `Region` and `FrameRegion`.
+compare-and-exchange, each taking a named memory ordering), `AtomicU32`
+(the same at 32 bits, without `fetch_add_many`), `AtomicBool` (load,
+store and swap), `Cell`, `Vec`, `Slab`, `HashMap`, `BTreeMap`,
+`LinkedList`, `Deque`, `Stack`, `Arena`, `Region` and `FrameRegion`.
+
+A file holds one width of atomic: opening it at another raises
+`LayoutMismatch` naming both widths, and an atomic class's `reset`
+remakes the file at that class's width, whatever it held.
 
 `Region` is the one that carries a buffer: `memoryview(region)` is the
 mapping itself. It is the only family that does, because the others
@@ -230,21 +242,18 @@ has stopped seeing.
 
 | Class | What it is |
 |---|---|
-| `RWLock`, `Hold` | Read and write holds, as context managers rather than tokens. `read_for` and `write_for` give up after a timeout and answer None. |
-| `Semaphore`, `PermitHold` | A counting semaphore across processes. `acquire_for` gives up after a timeout. |
 | `Condvar` | Whose predicate really is called from inside the wait. |
 | `LazyValue` | Computed once across every process. |
-| `OwnerLease`, `LeaseHold` | One process owns a small value and another takes it over when that one dies. |
-| `Heartbeat`, `EpochBarrier`, `LeaderElection`, `HolderTable`, `FenceClock`, `SharedArc`, `Notifier`, `NotifierSet` | The rest of the coordination surface. |
+| `LeaderElection` | One process holds a role and another takes it over once that one stops beating. |
+| `Heartbeat`, `EpochBarrier`, `HolderTable`, `FenceClock`, `SharedArc`, `Notifier`, `NotifierSet` | The rest of the coordination surface. |
 
 The waiting forms that take a timeout sleep rather than spin, so a long
-wait costs no processor, and they never wait past the deadline even if
-whoever holds the lock never gives it back. Only the bounded forms are
-here: an unbounded park sleeps until something signals it, which against
-a peer that releases without signaling would never wake.
+wait costs no processor, and they never wait past the deadline. Only the
+bounded forms are here: an unbounded park sleeps until something signals
+it, which against a peer that never signals would never wake.
 
-A lease changes hands two ways and a caller has to know them apart. A
-process whose id is lower than the owner's takes it on the spot,
+A role changes hands two ways and a caller has to know them apart. A
+process whose id is lower than the leader's takes it on the spot,
 beaten or not, which is what settles who leads when several processes
 start together. A process whose id is higher waits out the grace
 period, counted in epochs the holders step themselves with
@@ -380,15 +389,13 @@ without blocking its loop.
 from subetha import aio
 
 item = await aio.recv(channel, timeout=5)
-answer = await aio.with_write_lock(lock, lambda: do_the_work())
+arrived = await aio.wait(notifier, timeout=5)
 ```
 
 Only some of the surface can be awaited soundly, and the module says
-which. A queue can, because what comes back is bytes. A hold cannot be
-handed back, because it belongs to the thread that took it, so
-`with_permit`, `with_read_lock` and `with_write_lock` run the caller's
-work on that same thread instead. A `SensReceiver` cannot leave its
-thread at all, so `poll` asks on this one and yields between tries.
+which. A queue can, because what comes back is bytes. A `SensReceiver`
+cannot leave its thread at all, so `poll` asks on this one and yields
+between tries.
 
 ## Threads
 
@@ -398,16 +405,21 @@ several threads really do run inside these calls at once.
 
 That declaration is backed by `tests/test_threading.py`, which runs
 every call that releases the interpreter under eight threads: the
-counters, both kinds of lock hold, the semaphore's permits, a ring
-several senders share, a pinned scan running beside writers, and a
-buffer view held across other threads' work. It passes on CPython
-3.14 free-threaded with the lock reported off.
+counters, a ring several senders share, a map, a filter, a pinned scan
+running beside writers, and a buffer view held across other threads'
+work. It passes on CPython 3.14 free-threaded with the lock reported
+off.
 
-`subetha.free_threaded` says which build is installed. A wheel for a
-free-threaded interpreter is a separate wheel, because the stable ABI
-does not cover free-threading until 3.15:
+`subetha.free_threaded` says whether the interpreter running the module
+has no lock. Three wheels cover the interpreters. The default build
+targets the stable ABI and serves every interpreter with the lock from
+3.11 up. The `abi3t` build targets the free-threaded stable ABI and
+serves every interpreter from 3.15 up, with the lock or without it. A
+free-threaded interpreter before 3.15 has no stable ABI, so it takes a
+wheel built for its one version, with neither feature:
 
 ```bash
+maturin build --release --no-default-features --features abi3t
 maturin build --release --no-default-features
 ```
 

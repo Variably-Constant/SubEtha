@@ -40,7 +40,7 @@ pub struct VersionedPointer<T> {
 impl<T> VersionedPointer<T> {
     /// Direction signature of `VersionedPointer<T>`. Engages the
     /// `K_version` axis (u64 version counter stored at slot for
-    /// ABA-safe CAS and MVCC visibility checks).
+    /// MVCC visibility checks).
     pub const SIGNATURE: subetha_core::AxisMask = subetha_core::AxisMask::from_axes(
         &[subetha_core::Axis::Version],
     );
@@ -133,28 +133,56 @@ impl HybridLogicalClock {
     /// Advance: increment logical counter (same physical) or jump to
     /// `new_physical` if larger. Used by an HLC source to record a
     /// new event.
+    ///
+    /// # Panics
+    ///
+    /// When the logical counter is already `u64::MAX` and `new_physical`
+    /// does not move the physical part on, since no reading orders after
+    /// this one. [`checked_advance`](Self::checked_advance) returns
+    /// `None` instead.
     pub fn advance(&self, new_physical: u64) -> Self {
+        self.checked_advance(new_physical)
+            .expect("the logical counter is at u64::MAX, so no reading orders after this one")
+    }
+
+    /// [`advance`](Self::advance), or `None` when the logical counter is
+    /// already `u64::MAX` and `new_physical` does not move the physical
+    /// part on: no reading orders after this one.
+    pub fn checked_advance(&self, new_physical: u64) -> Option<Self> {
         if new_physical > self.physical {
-            Self { physical: new_physical, logical: 0 }
+            Some(Self { physical: new_physical, logical: 0 })
         } else {
-            Self { physical: self.physical, logical: self.logical + 1 }
+            Some(Self { physical: self.physical, logical: self.logical.checked_add(1)? })
         }
     }
 
     /// Merge with a received event: take max physical; advance logical
     /// if needed. This is the receiver-side HLC update.
+    ///
+    /// # Panics
+    ///
+    /// When the logical counter the merge steps is already `u64::MAX`,
+    /// which a received clock can carry, since no reading orders after
+    /// it. [`checked_merge`](Self::checked_merge) returns `None` instead.
     pub fn merge(&self, received: &Self, local_physical: u64) -> Self {
+        self.checked_merge(received, local_physical)
+            .expect("the logical counter is at u64::MAX, so no reading orders after the merged one")
+    }
+
+    /// [`merge`](Self::merge), or `None` when the logical counter it steps
+    /// is already `u64::MAX`: no reading orders after it.
+    pub fn checked_merge(&self, received: &Self, local_physical: u64) -> Option<Self> {
         let max_phys = self.physical.max(received.physical).max(local_physical);
         let new_logical = if max_phys == self.physical && max_phys == received.physical {
-            self.logical.max(received.logical) + 1
+            self.logical.max(received.logical).checked_add(1)?
         } else if max_phys == self.physical {
-            self.logical + 1
+            self.logical.checked_add(1)?
         } else if max_phys == received.physical {
-            received.logical + 1
+            received.logical.checked_add(1)?
         } else {
             0
         };
-        Self { physical: max_phys, logical: new_logical }
+        Some(Self { physical: max_phys, logical: new_logical })
     }
 }
 
@@ -172,10 +200,9 @@ impl Ord for HybridLogicalClock {
     }
 }
 
-/// Pointer + HLC. Composes [`VersionedPointer`] with the cascade
-/// structure of `(physical, logical)`. Two-level rejection on
-/// `visible_at`: physical mismatch rejects fast, logical compares
-/// only when physical ties.
+/// Pointer + HLC: [`VersionedPointer`]'s shape with a `(physical,
+/// logical)` clock for its counter. `visible_at` compares
+/// lexicographically: logical compares only when physical ties.
 #[derive(Debug, Clone)]
 pub struct HlcVersionedPointer<T> {
     clock: HybridLogicalClock,
@@ -226,8 +253,31 @@ pub struct VectorClock<const N: usize> {
 impl<const N: usize> VectorClock<N> {
     pub const fn zero() -> Self { Self { clock: [0; N] } }
 
+    /// Step node `node_idx`'s count, which is what a participant does when
+    /// something happens to it.
+    ///
+    /// # Panics
+    ///
+    /// When `node_idx` is not below `N`, or that count is already
+    /// `u64::MAX`, since no clock orders after it.
+    /// [`checked_increment`](Self::checked_increment) returns `None` at
+    /// the ceiling instead.
     pub fn increment(&mut self, node_idx: usize) {
-        self.clock[node_idx] += 1;
+        *self = self
+            .checked_increment(node_idx)
+            .expect("the count is at u64::MAX, so no clock orders after this one");
+    }
+
+    /// The clock with node `node_idx`'s count stepped, or `None` when that
+    /// count is already `u64::MAX`: no clock orders after it.
+    ///
+    /// # Panics
+    ///
+    /// When `node_idx` is not below `N`.
+    pub fn checked_increment(&self, node_idx: usize) -> Option<Self> {
+        let mut stepped = *self;
+        stepped.clock[node_idx] = stepped.clock[node_idx].checked_add(1)?;
+        Some(stepped)
     }
 
     /// Causal-order check: returns `Less` when self happens-before
@@ -262,9 +312,10 @@ impl<const N: usize> VectorClock<N> {
     }
 }
 
-/// Pointer + vector clock. Useful for distributed CRDT-style
-/// snapshot reads where causal-but-concurrent updates must be
-/// surfaced rather than ordered.
+/// Pointer + vector clock, for distributed CRDT-style snapshot reads
+/// that tell concurrent updates from ordered ones:
+/// [`read_at`](Self::read_at) gives `None` for a clock concurrent with
+/// the snapshot.
 #[derive(Debug, Clone)]
 pub struct VectorClockPointer<T, const N: usize> {
     clock: VectorClock<N>,
@@ -272,6 +323,13 @@ pub struct VectorClockPointer<T, const N: usize> {
 }
 
 impl<T, const N: usize> VectorClockPointer<T, N> {
+    /// Direction signature of `VectorClockPointer<T, N>`. Engages the
+    /// `K_version` axis (per-node vector clock stored at slot for
+    /// causal visibility checks).
+    pub const SIGNATURE: subetha_core::AxisMask = subetha_core::AxisMask::from_axes(
+        &[subetha_core::Axis::Version],
+    );
+
     pub const fn new(target: Arc<T>, clock: VectorClock<N>) -> Self {
         Self { clock, target }
     }
@@ -311,9 +369,28 @@ struct VersionNode<T> {
     older: Option<Arc<VersionNode<T>>>,
 }
 
+impl<T> Drop for VersionNode<T> {
+    /// Frees the older nodes only this one reaches in a loop, so a chain
+    /// of any length drops on a fixed stack.
+    fn drop(&mut self) {
+        let mut next = self.older.take();
+        while let Some(mut node) = next.and_then(Arc::into_inner) {
+            next = node.older.take();
+        }
+    }
+}
+
 impl<T: Clone> VersionedChain<T> {
     pub fn new() -> Self {
         Self { head: SwapCellOption::empty() }
+    }
+
+    /// A second chain sharing this one's history up to the head it
+    /// loaded, at the cost of one reference-count step. A push to either
+    /// chain does not reach the other, and the shared nodes live until
+    /// the last chain reaching them drops.
+    pub fn fork(&self) -> Self {
+        Self { head: SwapCellOption::new(self.head.load_full()) }
     }
 
     /// Add a new version to the head. `new_version` must strictly
@@ -443,6 +520,35 @@ mod tests {
     }
 
     #[test]
+    fn hlc_steps_return_none_at_the_logical_ceiling() {
+        let top = HybridLogicalClock::new(5, u64::MAX);
+        assert_eq!(top.checked_advance(5), None);
+        assert_eq!(top.checked_advance(4), None);
+        assert_eq!(top.checked_advance(6), Some(HybridLogicalClock::new(6, 0)));
+
+        let low = HybridLogicalClock::new(5, 0);
+        assert_eq!(low.checked_merge(&top, 0), None);
+        assert_eq!(top.checked_merge(&HybridLogicalClock::new(4, 0), 0), None);
+        assert_eq!(low.checked_merge(&top, 6), Some(HybridLogicalClock::new(6, 0)));
+        assert_eq!(
+            low.checked_merge(&HybridLogicalClock::new(5, u64::MAX - 1), 0),
+            Some(HybridLogicalClock::new(5, u64::MAX)),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "u64::MAX")]
+    fn hlc_advance_panics_at_the_logical_ceiling() {
+        let _stepped = HybridLogicalClock::new(5, u64::MAX).advance(5);
+    }
+
+    #[test]
+    #[should_panic(expected = "u64::MAX")]
+    fn hlc_merge_panics_at_the_logical_ceiling() {
+        let _merged = HybridLogicalClock::new(5, 0).merge(&HybridLogicalClock::new(5, u64::MAX), 0);
+    }
+
+    #[test]
     fn hlc_pointer_visibility() {
         let snapshot = HybridLogicalClock::new(1000, 5);
         let p1 = HlcVersionedPointer::new(Arc::new(1u64), HybridLogicalClock::new(999, 99));
@@ -475,6 +581,22 @@ mod tests {
         let b = VectorClock::<3> { clock: [0, 0, 1] };
         let m = a.merge(&b);
         assert_eq!(m.clock, [1, 0, 1]);
+    }
+
+    #[test]
+    fn vector_clock_increment_returns_none_at_the_ceiling() {
+        let mut clock = VectorClock::<3> { clock: [1, u64::MAX, 0] };
+        assert_eq!(clock.checked_increment(1), None);
+        assert_eq!(clock.checked_increment(0), Some(VectorClock::<3> { clock: [2, u64::MAX, 0] }));
+        clock.increment(2);
+        assert_eq!(clock.clock, [1, u64::MAX, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "u64::MAX")]
+    fn vector_clock_increment_panics_at_the_ceiling() {
+        let mut clock = VectorClock::<3> { clock: [0, u64::MAX, 0] };
+        clock.increment(1);
     }
 
     #[test]
@@ -517,8 +639,66 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_shares_history_and_diverges() {
+        let main = VersionedChain::<u64>::new();
+        main.push(10, 1);
+        main.push(20, 2);
+        let branch = main.fork();
+        main.push(30, 3);
+        branch.push(31, 3);
+        branch.push(41, 4);
+        assert_eq!(main.read_at(2), Some(20));
+        assert_eq!(branch.read_at(2), Some(20));
+        assert_eq!(main.current(), Some((3, 30)));
+        assert_eq!(branch.current(), Some((4, 41)));
+        assert_eq!(branch.read_at(3), Some(31));
+        assert_eq!((main.len(), branch.len()), (3, 4));
+        drop(main);
+        assert_eq!(branch.read_at(1), Some(10));
+    }
+
+    #[test]
+    fn forks_of_a_long_chain_drop_on_a_small_stack_from_two_threads() {
+        let chain = VersionedChain::<u64>::new();
+        for v in 1..=200_000u64 {
+            chain.push(v, v);
+        }
+        let branch = chain.fork();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let drop_on_a_small_stack = |held: VersionedChain<u64>, barrier: Arc<std::sync::Barrier>| {
+            std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    barrier.wait();
+                    drop(held);
+                })
+                .unwrap()
+        };
+        let one = drop_on_a_small_stack(chain, barrier.clone());
+        let other = drop_on_a_small_stack(branch, barrier);
+        one.join().unwrap();
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn a_long_chain_drops_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let chain = VersionedChain::<u64>::new();
+                for v in 1..=200_000u64 {
+                    chain.push(v, v);
+                }
+                drop(chain);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn versioned_cascade_outer_inner_pattern() {
-        // K_cascade=2 demonstration: VersionedPointer<VersionedPointer<T>>.
+        // Two nested versions: VersionedPointer<VersionedPointer<T>>.
         // Outer carries a coarse version, inner carries a finer version
         // (same shape as HLC but using monotonic instead of (phys, logic)).
         let inner = VersionedPointer::new(Arc::new(42u64), 100);

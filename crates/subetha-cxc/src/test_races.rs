@@ -3,16 +3,16 @@
 //! A write path in the shared maps, typed and raw, calls [`pause_point`]
 //! where a test needs to stop it: an update or a remove once it has
 //! matched its key and before its write lands, a compare_exchange once its
-//! hash has matched and before it takes the slot's lock. The region
-//! election calls it between its look at the region and its first marker
-//! create. A thread a test has stopped there waits until the test releases
-//! it, so the test can run a competing operation inside that window and
-//! read what it did.
+//! hash has matched and before it takes the slot's lock. Publishing a
+//! region calls it between building its staging region and linking it
+//! into place. A thread a test has stopped there waits until the test
+//! releases it, so the test can run a competing operation inside that
+//! window and read what it did.
 //!
-//! The election's marker create can also be armed, with
+//! The link that publishes a region can also be armed, with
 //! [`refuse_next_create`], to be refused the way a create racing the
-//! marker's removal is refused by the file system, which a test cannot
-//! make the file system do on cue.
+//! removal of the same name is refused by the file system, which a test
+//! cannot make the file system do on cue.
 //!
 //! The next wake window a thread runs can be armed, with
 //! [`hold_next_waiter`], to keep its waiter from reporting ready for a
@@ -52,6 +52,8 @@ pub(crate) fn within_lost(mut holds: impl FnMut() -> bool) -> bool {
 
 thread_local! {
     static ARMED: RefCell<Option<Arc<Pause>>> = const { RefCell::new(None) };
+    static PASSING: Cell<usize> = const { Cell::new(0) };
+    static THEN: RefCell<Option<(usize, Arc<Pause>)>> = const { RefCell::new(None) };
     static REFUSE_CREATE: Cell<bool> = const { Cell::new(false) };
     static WAITER_HOLD: Cell<Option<Duration>> = const { Cell::new(None) };
 }
@@ -68,9 +70,9 @@ pub(crate) fn take_waiter_hold() -> Option<Duration> {
     WAITER_HOLD.with(|armed| armed.take())
 }
 
-/// Arms this thread's next marker create in the region election to be
-/// refused with `PermissionDenied`, the answer a create that races a
-/// removal of the same name gets.
+/// Arms this thread's next link of a region into place to be refused with
+/// `PermissionDenied`, the answer a create that races a removal of the
+/// same name gets.
 pub(crate) fn refuse_next_create() {
     REFUSE_CREATE.with(|armed| armed.set(true));
 }
@@ -97,8 +99,8 @@ impl Pause {
     /// point: false when it finished, or the time passed, without reaching
     /// one. A loaded host can leave a thread it has just started unrun for
     /// longer than [`PARK`], so reaching the point is waited for as a lost
-    /// wake is; one that finishes without reaching it answers at once.
-    fn reached<T>(&self, armed: &JoinHandle<T>) -> bool {
+    /// wake is; one that finishes without reaching it returns at once.
+    pub(crate) fn reached<T>(&self, armed: &JoinHandle<T>) -> bool {
         let deadline = Instant::now() + LOST;
         while !self.reached.load(Ordering::SeqCst) {
             if armed.is_finished() || Instant::now() >= deadline {
@@ -121,9 +123,16 @@ impl Pause {
 /// Runs `op` on a thread of its own, stopped at the first pause point it
 /// reaches, and hands back the stop and the thread.
 pub(crate) fn stopped<T: Send + 'static>(op: impl FnOnce() -> T + Send + 'static) -> (Arc<Pause>, JoinHandle<T>) {
+    stopped_after(0, op)
+}
+
+/// [`stopped`], but the thread goes on past the first `passed` pause points
+/// it reaches and stops at the one after them.
+pub(crate) fn stopped_after<T: Send + 'static>(passed: usize, op: impl FnOnce() -> T + Send + 'static) -> (Arc<Pause>, JoinHandle<T>) {
     let pause = Arc::new(Pause::default());
     let armed = Arc::clone(&pause);
     let handle = thread::spawn(move || {
+        PASSING.with(|count| count.set(passed));
         ARMED.with(|slot| *slot.borrow_mut() = Some(armed));
         op()
     });
@@ -131,9 +140,40 @@ pub(crate) fn stopped<T: Send + 'static>(op: impl FnOnce() -> T + Send + 'static
     (pause, handle)
 }
 
-/// Stops the calling thread here, once, if a test armed it, until the test
-/// releases it; on any other thread it does nothing.
+/// [`stopped_after`], with a second stop armed for once the first is
+/// released: the thread then goes on past `then_passed` more pause points
+/// and stops at the one after them. Hands back both stops and the thread;
+/// the second is waited for with [`Pause::reached`].
+pub(crate) fn stopped_twice<T: Send + 'static>(
+    passed: usize,
+    then_passed: usize,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (Arc<Pause>, Arc<Pause>, JoinHandle<T>) {
+    let (first, second) = (Arc::new(Pause::default()), Arc::new(Pause::default()));
+    let (armed, then) = (Arc::clone(&first), Arc::clone(&second));
+    let handle = thread::spawn(move || {
+        PASSING.with(|count| count.set(passed));
+        ARMED.with(|slot| *slot.borrow_mut() = Some(armed));
+        THEN.with(|slot| *slot.borrow_mut() = Some((then_passed, then)));
+        op()
+    });
+    assert!(first.reached(&handle), "the stopped operation reaches its first pause point");
+    (first, second, handle)
+}
+
+/// Stops the calling thread here, if a test armed it, until the test
+/// releases it; on any other thread it does nothing. An armed thread still
+/// passing pause points goes on past this one, and a thread armed for a
+/// second stop is armed for it as the first releases it.
 pub(crate) fn pause_point() {
+    let passing = PASSING.with(|count| {
+        let left = count.get();
+        count.set(left.saturating_sub(1));
+        left > 0
+    });
+    if passing {
+        return;
+    }
     let Some(pause) = ARMED.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
@@ -141,6 +181,10 @@ pub(crate) fn pause_point() {
     pause.reached.store(true, Ordering::SeqCst);
     while !pause.released.load(Ordering::SeqCst) {
         thread::park();
+    }
+    if let Some((passed, then)) = THEN.with(|slot| slot.borrow_mut().take()) {
+        PASSING.with(|count| count.set(passed));
+        ARMED.with(|slot| *slot.borrow_mut() = Some(then));
     }
 }
 

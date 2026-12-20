@@ -3,27 +3,28 @@
 //! run time instead of by a type parameter, for a caller reaching the cell
 //! from another language.
 //!
-//! It reads and writes the same file format under the same version
-//! protocol, and records the caller's size in the header where the typed
-//! cell records its type's, so the two open each other's regions when the
-//! sizes agree and refuse each other when they do not. A `RawCell` of four
-//! bytes and a `SharedCell<u32>` are the same region.
+//! It reads and writes the same file format through the same protocol, and
+//! records the caller's size in the header where the typed cell records its
+//! type's, so the two open each other's regions when the sizes agree and
+//! refuse each other when they do not. A `RawCell` of four bytes and a
+//! `SharedCell<u32>` are the same region.
 //!
-//! One writer, any number of readers. A write bumps the version to odd,
-//! copies the bytes and bumps it to even; a read takes the version,
-//! copies, and takes it again, retrying while the two differ. Two writers
-//! race: the protocol makes a torn read detectable, not a torn write safe.
+//! Any number of writers and readers, none waiting on another: a write
+//! fills a buffer no reader is copying and publishes it with one
+//! compare-and-swap of the cell's head, and a read retries only when a
+//! publish landed while it copied. The cell's module documentation has the
+//! whole protocol.
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use memmap2::{MmapMut, MmapOptions};
 
-use crate::shared_cell::{CellHeader, SharedCellError, CELL_FILE_SIZE, CELL_MAGIC, PAYLOAD_BYTES};
+use crate::shared_cell::{CellCore, CellHeader, SharedCellError, CELL_FILE_SIZE, CELL_MAGIC, PAYLOAD_BYTES};
 
 pub struct RawCell {
-    _file: File,
+    core: CellCore,
+    _file: crate::region_file::MappedFile,
     mmap: MmapMut,
     value_size: usize,
 }
@@ -49,15 +50,17 @@ impl RawCell {
 
     /// Obtain the cell at `path` for a `value_size`-byte value,
     /// initializing an empty one if the path does not yet exist and
-    /// attaching to it if it does. Attaching leaves the value and version
-    /// in place; a region built for another size is a `LayoutMismatch`.
+    /// attaching to it if it does. Attaching leaves the value and
+    /// generation in place; a region built for another size is a
+    /// `LayoutMismatch`.
     pub fn create(path: impl AsRef<Path>, value_size: usize) -> Result<Self, SharedCellError> {
         Self::check_size(value_size)?;
         let (file, mmap) = crate::mmf_attach::create_or_attach(
             path.as_ref(),
             CELL_FILE_SIZE,
-            |ptr| unsafe { Self::init_region(ptr, value_size) },
-            |ptr| unsafe { (*(ptr as *const CellHeader)).magic == CELL_MAGIC },
+            |ptr| unsafe { crate::shared_cell::init_region(ptr, value_size) },
+            |ptr| unsafe { u64::from((*(ptr as *const CellHeader)).magic) },
+            u64::from(CELL_MAGIC),
         )
         .map_err(|e| crate::mmf_attach::attach_error(e, SharedCellError::LayoutMismatch))?;
         Self::from_region(file, mmap, value_size)
@@ -68,7 +71,7 @@ impl RawCell {
     pub fn reset(path: impl AsRef<Path>, value_size: usize) -> Result<Self, SharedCellError> {
         Self::check_size(value_size)?;
         let (file, mmap) = crate::mmf_attach::reset(path.as_ref(), CELL_FILE_SIZE, |ptr| unsafe {
-            Self::init_region(ptr, value_size)
+            crate::shared_cell::init_region(ptr, value_size)
         })?;
         Self::from_region(file, mmap, value_size)
     }
@@ -77,46 +80,19 @@ impl RawCell {
     pub fn open(path: impl AsRef<Path>, value_size: usize) -> Result<Self, SharedCellError> {
         Self::check_size(value_size)?;
         let file = crate::region_file::open_existing(path.as_ref())?;
-        if (file.metadata()?.len() as usize) < CELL_FILE_SIZE {
-            return Err(SharedCellError::LayoutMismatch);
-        }
+        crate::shared_cell::long_enough(&file)?;
         let mmap = unsafe { MmapOptions::new().len(CELL_FILE_SIZE).map_mut(&file)? };
         Self::from_region(file, mmap, value_size)
     }
 
-    /// Lay out a fresh cell: the size first, magic last, because attachers
-    /// spin on it.
-    ///
-    /// # Safety
-    /// `ptr` addresses at least `CELL_FILE_SIZE` writable zeroed bytes.
-    unsafe fn init_region(ptr: *mut u8, value_size: usize) {
-        let hdr = ptr as *mut CellHeader;
-        unsafe {
-            (*hdr).size = value_size as u32;
-            std::ptr::write_volatile(&raw mut (*hdr).magic, CELL_MAGIC);
-        }
-    }
-
     /// Wrap an initialized region, refusing one built for another size.
-    fn from_region(file: File, mmap: MmapMut, value_size: usize) -> Result<Self, SharedCellError> {
+    fn from_region(file: File, mut mmap: MmapMut, value_size: usize) -> Result<Self, SharedCellError> {
         let header = unsafe { &*(mmap.as_ptr() as *const CellHeader) };
-        if header.magic != CELL_MAGIC || header.size as usize != value_size {
-            return Err(SharedCellError::LayoutMismatch);
-        }
-        Ok(Self { _file: file, mmap, value_size })
-    }
-
-    #[inline]
-    fn header(&self) -> &CellHeader {
-        unsafe { &*(self.mmap.as_ptr() as *const CellHeader) }
-    }
-
-    /// Where the value sits. The header is cache-line aligned, so its size
-    /// rounds up past its fields and the payload is nowhere near the end
-    /// of it.
-    #[inline]
-    fn payload(&self) -> *mut u8 {
-        unsafe { self.mmap.as_ptr().add(std::mem::offset_of!(CellHeader, payload)) as *mut u8 }
+        crate::shared_cell::header_matches(header, value_size)?;
+        // SAFETY: the mapping is a laid-out cell of CELL_FILE_SIZE bytes for
+        // values of `value_size` bytes, held as long as the core.
+        let core = unsafe { CellCore::new(mmap.as_mut_ptr(), value_size) };
+        Ok(Self { core, _file: crate::region_file::MappedFile::kept(file), mmap, value_size })
     }
 
     /// Bytes the value takes.
@@ -124,52 +100,45 @@ impl RawCell {
         self.value_size
     }
 
-    /// Twice the writes the cell has taken, and odd while one is in
-    /// flight.
-    pub fn version(&self) -> u32 {
-        self.header().version.load(Ordering::Acquire)
+    /// The generation: how many writes have landed.
+    pub fn version(&self) -> u64 {
+        self.core.generation()
     }
 
-    /// Replace the value with `value`, exactly the value size. The bytes
-    /// past it stay zero, so a shorter value never leaves a longer one's
-    /// tail behind.
-    pub fn set(&self, value: &[u8]) -> Result<(), SharedCellError> {
+    /// Make `value`, exactly the value size, current after any write that
+    /// lands first, and answer its generation.
+    pub fn set(&self, value: &[u8]) -> Result<u64, SharedCellError> {
         if value.len() != self.value_size {
             return Err(SharedCellError::PayloadTooLarge);
         }
-        let version: &AtomicU32 = &self.header().version;
-        version.fetch_add(1, Ordering::AcqRel);
-        // SAFETY: the payload spans PAYLOAD_BYTES and the value fits it;
-        // readers spin while the version is odd.
-        unsafe {
-            std::ptr::copy_nonoverlapping(value.as_ptr(), self.payload(), self.value_size);
-            std::ptr::write_bytes(self.payload().add(self.value_size), 0, PAYLOAD_BYTES - self.value_size);
-        }
-        version.fetch_add(1, Ordering::Release);
-        Ok(())
+        // SAFETY: `value` holds the value size, the core's value size.
+        Ok(unsafe { self.core.set(value.as_ptr()) })
     }
 
-    /// Copy the value into `out`, at least the value size, retrying while
-    /// a write is in flight.
-    pub fn get(&self, out: &mut [u8]) -> Result<(), SharedCellError> {
+    /// Make `value`, exactly the value size, current if the generation is
+    /// still `seen`: the new generation, or the generation a write that
+    /// landed first left, in which case `value` was never visible.
+    pub fn compare_and_set(&self, seen: u64, value: &[u8]) -> Result<Result<u64, u64>, SharedCellError> {
+        if value.len() != self.value_size {
+            return Err(SharedCellError::PayloadTooLarge);
+        }
+        // SAFETY: `value` holds the value size, the core's value size.
+        Ok(unsafe { self.core.compare_and_set(seen, value.as_ptr()) })
+    }
+
+    /// Copy the value into `out`, at least the value size, and answer the
+    /// generation that made it current.
+    pub fn load(&self, out: &mut [u8]) -> Result<u64, SharedCellError> {
         if out.len() < self.value_size {
             return Err(SharedCellError::PayloadTooLarge);
         }
-        let version = &self.header().version;
-        loop {
-            let before = version.load(Ordering::Acquire);
-            if before & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            // SAFETY: the payload spans the value, and the version check
-            // below rejects a copy a writer was changing under.
-            unsafe { std::ptr::copy_nonoverlapping(self.payload(), out.as_mut_ptr(), self.value_size) };
-            if version.load(Ordering::Acquire) == before {
-                return Ok(());
-            }
-            std::hint::spin_loop();
-        }
+        // SAFETY: `out` holds at least the value size.
+        Ok(unsafe { self.core.load(out.as_mut_ptr()) }.0)
+    }
+
+    /// Copy the value into `out`, at least the value size.
+    pub fn get(&self, out: &mut [u8]) -> Result<(), SharedCellError> {
+        self.load(out).map(|_| ())
     }
 
     pub fn flush(&self) -> Result<(), SharedCellError> {
@@ -190,15 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn the_payload_sits_where_the_typed_cell_puts_it() {
-        // The header is cache-line aligned, so its size rounds up well
-        // past its fields and is not where the payload ends.
-        assert_eq!(std::mem::offset_of!(CellHeader, payload), 16);
-        assert!(CELL_FILE_SIZE >= std::mem::offset_of!(CellHeader, payload) + PAYLOAD_BYTES);
-    }
-
-    #[test]
-    fn a_value_round_trips_and_the_version_counts_the_writes() {
+    fn a_value_round_trips_and_the_generation_counts_the_writes() {
         let path = tmp("round-trip");
         let cell = RawCell::create(&path, 8).unwrap();
         assert_eq!(cell.value_size(), 8);
@@ -206,16 +167,15 @@ mod tests {
         let mut out = [0u8; 8];
         cell.get(&mut out).unwrap();
         assert_eq!(out, [0u8; 8], "a fresh cell reads as zeros");
-        cell.set(&[7u8; 8]).unwrap();
-        assert_eq!(cell.version(), 2, "one write, counted twice");
+        assert_eq!(cell.set(&[7u8; 8]).unwrap(), 1);
+        assert_eq!(cell.version(), 1, "one write, counted once");
         cell.get(&mut out).unwrap();
         assert_eq!(out, [7u8; 8]);
         cell.set(&[9u8; 8]).unwrap();
-        assert_eq!(cell.version(), 4);
-        cell.get(&mut out).unwrap();
+        assert_eq!(cell.load(&mut out).unwrap(), 2);
         assert_eq!(out, [9u8; 8]);
-        assert_eq!(cell.set(&[0u8; 7]).unwrap_err(), SharedCellError::PayloadTooLarge);
-        assert_eq!(cell.get(&mut [0u8; 7]).unwrap_err(), SharedCellError::PayloadTooLarge);
+        assert!(matches!(cell.set(&[0u8; 7]).unwrap_err(), SharedCellError::PayloadTooLarge));
+        assert!(matches!(cell.get(&mut [0u8; 7]).unwrap_err(), SharedCellError::PayloadTooLarge));
     }
 
     #[test]
@@ -232,11 +192,39 @@ mod tests {
         assert_eq!(typed.version(), raw.version());
         // A size the region was not built for is refused, in both
         // directions.
-        assert_eq!(RawCell::open(&path, 8).unwrap_err(), SharedCellError::LayoutMismatch);
+        let four_where_eight = crate::layout::Mismatch::new("value size", 4, 8);
+        assert!(matches!(
+            RawCell::open(&path, 8).unwrap_err(),
+            SharedCellError::LayoutMismatch(m) if m == four_where_eight,
+        ));
         match SharedCell::<[u8; 8]>::open(&path) {
             Ok(_) => panic!("a typed cell of another size must be refused this region"),
-            Err(e) => assert_eq!(e, SharedCellError::LayoutMismatch),
+            Err(e) => assert!(
+                matches!(e, SharedCellError::LayoutMismatch(m) if m == four_where_eight),
+                "{e:?}",
+            ),
         }
+    }
+
+    /// A compare-and-set lands on the generation it saw and loses to one a
+    /// write made since, through either handle.
+    #[test]
+    fn compare_and_set_lands_only_on_the_generation_it_saw() {
+        let path = tmp("cas");
+        let a = RawCell::create(&path, 4).unwrap();
+        let b = RawCell::open(&path, 4).unwrap();
+        let mut out = [0u8; 4];
+        let seen = a.load(&mut out).unwrap();
+        match b.compare_and_set(seen, b"won!").unwrap() {
+            Ok(generation) => assert_eq!(generation, seen + 1),
+            Err(now) => panic!("a write on the current generation lost to {now}"),
+        }
+        match a.compare_and_set(seen, b"lost").unwrap() {
+            Ok(generation) => panic!("a write on a stale generation landed as {generation}"),
+            Err(now) => assert_eq!(now, seen + 1),
+        }
+        assert_eq!(a.load(&mut out).unwrap(), seen + 1);
+        assert_eq!(&out, b"won!");
     }
 
     #[test]
@@ -247,8 +235,6 @@ mod tests {
         let mut out = [0u8; 52];
         cell.get(&mut out).unwrap();
         assert_eq!(out, [0xAA; 52]);
-        // The same region opened at its own size: the write zeroes what it
-        // does not use, so nothing of the previous value survives past it.
         let mut short = [0u8; 52];
         cell.set(&{
             let mut v = [0u8; 52];
@@ -264,8 +250,8 @@ mod tests {
     #[test]
     fn a_size_no_cell_can_hold_is_refused_before_any_file_is_touched() {
         let path = tmp("too-big");
-        assert_eq!(RawCell::create(&path, 0).unwrap_err(), SharedCellError::PayloadTooLarge);
-        assert_eq!(RawCell::create(&path, PAYLOAD_BYTES + 1).unwrap_err(), SharedCellError::PayloadTooLarge);
+        assert!(matches!(RawCell::create(&path, 0).unwrap_err(), SharedCellError::PayloadTooLarge));
+        assert!(matches!(RawCell::create(&path, PAYLOAD_BYTES + 1).unwrap_err(), SharedCellError::PayloadTooLarge));
         assert!(!path.exists());
     }
 }

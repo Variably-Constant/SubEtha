@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use subetha_cxc::claim::Claim;
 use subetha_cxc::adaptive_ring::UnlinkReport;
 use subetha_cxc::blocking_mpmc_ring::{BlockingMpmcConsumer, BlockingMpmcProducer, BlockingMpmcRing};
 use subetha_cxc::cross_process_waker::CrossProcessWaker;
@@ -64,14 +64,14 @@ pub struct subetha_mpmc_consumer_stats {
 }
 
 pub(crate) struct MpmcProducerObject {
-    producer: Mutex<BlockingMpmcProducer>,
+    producer: Claim<BlockingMpmcProducer>,
     waker: Arc<CrossProcessWaker>,
     mode: u32,
     waiting: Waiting,
 }
 
 pub(crate) struct MpmcConsumerObject {
-    consumer: Mutex<BlockingMpmcConsumer>,
+    consumer: Claim<BlockingMpmcConsumer>,
     waker: Arc<CrossProcessWaker>,
     mode: u32,
     waiting: Waiting,
@@ -81,7 +81,7 @@ impl MpmcProducerObject {
     fn new(producer: BlockingMpmcProducer, mode: u32) -> Self {
         let waker = Arc::clone(producer.own_waker());
         Self {
-            producer: Mutex::new(producer),
+            producer: Claim::new(producer),
             waker,
             mode,
             waiting: Waiting::new(),
@@ -96,7 +96,7 @@ impl MpmcProducerObject {
     }
 
     fn try_push(&self, payload: &[u8]) -> Result<(), i32> {
-        self.producer.lock().try_push(payload).map_err(ring_code)
+        self.producer.claim().try_push(payload).map_err(ring_code)
     }
 
     fn push_wait(&self, payload: &[u8], deadline: Option<Instant>) -> Result<(), i32> {
@@ -104,7 +104,7 @@ impl MpmcProducerObject {
     }
 
     fn stats(&self) -> subetha_mpmc_producer_stats {
-        let p = self.producer.lock();
+        let p = self.producer.claim();
         subetha_mpmc_producer_stats {
             mode: self.mode,
             capacity: p.capacity() as u64,
@@ -118,7 +118,7 @@ impl MpmcConsumerObject {
     fn new(consumer: BlockingMpmcConsumer, mode: u32) -> Self {
         let waker = Arc::clone(consumer.own_waker());
         Self {
-            consumer: Mutex::new(consumer),
+            consumer: Claim::new(consumer),
             waker,
             mode,
             waiting: Waiting::new(),
@@ -133,7 +133,7 @@ impl MpmcConsumerObject {
     }
 
     fn try_pop(&self, out: &mut [u8]) -> Result<usize, i32> {
-        self.consumer.lock().try_pop(out).map_err(ring_code)
+        self.consumer.claim().try_pop(out).map_err(ring_code)
     }
 
     fn pop_wait(&self, out: &mut [u8], deadline: Option<Instant>) -> Result<usize, i32> {
@@ -141,7 +141,7 @@ impl MpmcConsumerObject {
     }
 
     fn stats(&self) -> subetha_mpmc_consumer_stats {
-        let c = self.consumer.lock();
+        let c = self.consumer.claim();
         subetha_mpmc_consumer_stats {
             mode: self.mode,
             n_rings: c.n_rings() as u32,
